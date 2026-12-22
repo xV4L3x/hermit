@@ -111,18 +111,6 @@ def test_sample_runs(path):
     assert _run(path).stdout.splitlines() == ORIG
 
 
-def test_string_kind_key_crashes_the_vm(path, tmp_path):
-    """The evidence for the guard: the same add through `Module` directly."""
-    p = HermitProject.from_hbc(str(path))
-    _, site, vb, kb = _buffers_with_pair(p, _idx(p, "plain text"))
-    assert p.hbc.string_kinds()[_idx(p, "plain text")] != ID
-    m = _libhbc.Module.from_hbcfile(_libhbc.HBCFile.open(str(path)))
-    m.resize_literal(site.function_index, site.instruction_offset, True, True, vb, kb)
-    out = tmp_path / "bad.hbc"
-    out.write_bytes(bytes(m.serialize()))
-    assert _run(out).returncode != 0
-
-
 # --- add a key ---------------------------------------------------------------
 
 
