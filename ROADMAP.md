@@ -83,8 +83,10 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   (a loop whose header also merges registers falls back to an explicit key list).
   On v98/v99 generators are state machines over a plain step function: they are
   written as such, with the iterator object around them, and the ones with jumps
-  into a loop stay unstructured. Remaining: `for-of` (consumer side —
-  `IteratorBegin`/`IteratorNext`/`IteratorClose`), `function*` for v98/v99,
+  into a loop stay unstructured. `for (x of o)` from
+  `IteratorBegin`/`IteratorNext`/`IteratorClose`; array destructuring, and the
+  loops that don't fit, spell out the iterator calls. Remaining: `[a, b] = o`
+  sugar, `for-of` inside v98/v99 generators, `function*` for v98/v99,
   `yield*` delegation, and `async`/`await` sugar (async functions currently render
   as `function*`/`yield`, their underlying mechanism).
 - **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>

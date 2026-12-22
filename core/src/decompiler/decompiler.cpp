@@ -340,7 +340,18 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
 
     // ---- Objects / arrays ----
     if (mn == "NewObject") return reg(0) + " = {};";
-    if (mn == "NewObjectWithParent" && op.size() >= 2) return reg(0) + " = Object.create(" + reg(1) + ");";
+    // Like the opcode, `__proto__:` ignores a parent that is neither an object nor
+    // null, where Object.create would throw.
+    if (mn == "NewObjectWithParent" && op.size() >= 2) return reg(0) + " = {__proto__: " + reg(1) + "};";
+    if (mn == "NewObjectWithBufferAndParent" && op.size() >= 2) {
+        const std::string proto = reg(0) + " = {__proto__: " + reg(1);
+        if (annot && annot->literal) {
+            const LiteralRef& l = *annot->literal;
+            const std::string lit = renderObjectLiteral(l.keys, l.values, l.count, ctx);
+            if (lit.size() > 2) return proto + ", " + lit.substr(1) + ";";
+        }
+        return proto + "}; /* buffer literal, content not resolved */";
+    }
     if (mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") {
         if (annot && annot->literal) {
             const LiteralRef& l = *annot->literal;
@@ -484,6 +495,19 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "GetNextPName" && op.size() >= 5)
         return "do { " + reg(0) + " = " + reg(1) + "?.shift(); } while (" + reg(0) + " !== undefined && !(" +
                reg(0) + " in Object(" + reg(2) + ")));";
+    // The iterator protocol, spelled out where no for-of was found (see
+    // Structurer::findForOf), e.g. in array destructuring. `undefined` in the
+    // iterator register means "done", as in the VM. The register that holds the
+    // source is left alone: the VM caches `next` in it.
+    if (mn == "IteratorBegin" && op.size() >= 2)
+        return reg(0) + " = " + reg(1) + "[Symbol.iterator]();";
+    if (mn == "IteratorNext" && op.size() >= 3)
+        return reg(0) + " = " + reg(1) + ".next(); if (" + reg(0) + ".done) " + reg(0) + " = " + reg(1) +
+               " = undefined; else " + reg(0) + " = " + reg(0) + ".value;";
+    if (mn == "IteratorClose" && op.size() >= 2) {
+        const std::string close = reg(0) + "?.return?.();";
+        return op[1].u32 ? "try { " + close + " } catch (ignored) {}" : close;
+    }
     if (mn == "SelectObject" && op.size() >= 3)
         return reg(0) + " = (" + reg(2) + " instanceof Object) ? " + reg(2) + " : " + reg(1) + ";";
     if (mn == "GetGlobalObject") return reg(0) + " = globalThis;";
@@ -664,10 +688,24 @@ constexpr uint32_t FUNCTION_END = NO_BLOCK - 1;  // "control falls off the end o
 class Structurer {
 public:
     Structurer(const CFGData& cfg, const std::vector<ExceptionHandlerInfo>& handlers,
-               const DecompileContext& ctx, const SrcLookup& src, bool isGenerator)
-        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator) { build(handlers); }
+               const DecompileContext& ctx, const SrcLookup& src, bool isGenerator,
+               std::set<uint32_t>& notForOf)
+        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator), notForOf_(notForOf) {
+        build(handlers);
+    }
 
-    std::string run() {
+    // nullopt: a loop written as for-of got in the way. It is in `notForOf` now,
+    // so the next attempt spells it out.
+    std::optional<std::string> run() {
+        std::string out = attempts();
+        if (!gaveUp_ || forOf_.empty()) return out;
+        if (badForOf_ != NO_BLOCK) notForOf_.insert(nodes_[badForOf_].start);
+        else for (const auto& kv : forOf_) notForOf_.insert(nodes_[kv.first].start);
+        return std::nullopt;
+    }
+
+private:
+    std::string attempts() {
         if (!ok_) return rawDump();
         for (int attempt = 0;; attempt++) {
             if (attempt == 64) chaining_ = false;  // give up on `case` fall-through
@@ -692,7 +730,6 @@ public:
         }
     }
 
-private:
     enum class Term : uint8_t { Exit, Jump, Cond, Switch, Yield };
     enum class Place : uint8_t { Inline, Merge, After, Catch };
 
@@ -806,6 +843,7 @@ private:
         }
 
         findForIn(catchStart);
+        findForOf(catchStart);
         if (!computeDominators(catchStart)) return;
         if (!computeRegions(catchStart)) return;
         ok_ = computePlacement();
@@ -816,15 +854,31 @@ private:
                            [&](const Instruction* i) { return i->mnemonic == mnemonic; });
     }
 
-    // The resume dispatch of a generator branches to a completion block on
-    // .return()/.throw(): drop that edge, and the completion blocks behind it.
+    // The register tested by the branch that ends `n`, before any copy made in `n`.
+    static uint32_t testedRegister(const Node& n) {
+        uint32_t r = n.ins.back()->operands.at(1).u32;
+        for (size_t k = n.ins.size() - 1; k-- > 0;)
+            if (isMov(*n.ins[k]) && n.ins[k]->operands[0].u32 == r) r = n.ins[k]->operands[1].u32;
+        return r;
+    }
+
+    // After a yield, a branch on the second output of ResumeGenerator leaves when
+    // the caller used .return(). A JS yield does that by itself: drop that edge,
+    // and the completion blocks behind it.
     void dropCompletionGuards() {
         std::vector<uint32_t> work;
         for (auto& n : nodes_)
-            if (n.term == Term::Cond && has(n, "ResumeGenerator") &&
-                has(nodes_[n.succ[0]], "CompleteGenerator")) {
-                work.push_back(n.succ[0]);
-                n.succ = {n.succ[1]};
+            if (n.term == Term::Cond && has(n, "ResumeGenerator")) {
+                const bool ifFalse = n.ins.back()->mnemonic.rfind("JmpFalse", 0) == 0;
+                if (!ifFalse && n.ins.back()->mnemonic.rfind("JmpTrue", 0) != 0) continue;
+                const uint32_t flag = testedRegister(n);
+                if (std::none_of(n.ins.begin(), n.ins.end(), [&](const Instruction* i) {
+                        return i->mnemonic == "ResumeGenerator" && i->operands.size() >= 2 &&
+                               i->operands[1].u32 == flag;
+                    })) continue;
+                const size_t done = ifFalse ? 1 : 0;
+                if (has(nodes_[n.succ[done]], "CompleteGenerator")) work.push_back(n.succ[done]);
+                n.succ = {n.succ[1 - done]};
                 n.term = Term::Jump;
             }
         while (!work.empty()) {
@@ -912,6 +966,338 @@ private:
         }
     }
 
+    // A `for (v of source)` found in the graph.
+    struct ForOf {
+        std::string text;        // "v of source"
+        std::vector<bool> body;  // nodes that run before the iterator is closed
+    };
+
+    // No effect and no exception: may run before or after the iterator is touched.
+    static bool isPure(const Instruction& i) {
+        const std::string& m = i.mnemonic;
+        return m.rfind("Mov", 0) == 0 || m.rfind("LoadConst", 0) == 0 || m.rfind("LoadParam", 0) == 0 ||
+               m == "NewArray" || m == "NewObject" || m == "CreateEnvironment" || m == "GetEnvironment" ||
+               m == "GetParentEnvironment" || m == "GetGlobalObject" || m == "Ret" || m == "CompleteGenerator" ||
+               m == "Jmp" || m == "JmpLong";
+    }
+
+    bool isPure(const Node& n) const {
+        return std::all_of(n.ins.begin(), n.ins.end(),
+                           [&](const Instruction* i) { return isPure(*i) || dropped_.count(i); });
+    }
+
+    // Can't throw, so it does not matter that no handler covers it.
+    static bool isSafe(const Instruction& i) {
+        static const std::unordered_set<std::string> SAFE = {
+            "StrictEq", "StrictNeq", "Not", "TypeOf", "CreateClosure", "Catch", "SaveGenerator",
+            "SaveGeneratorLong"};
+        const std::string& m = i.mnemonic;
+        return isPure(i) || SAFE.count(m) || m.rfind("JStrict", 0) == 0 || m.rfind("JmpTrue", 0) == 0 ||
+               m.rfind("JmpFalse", 0) == 0 || m.rfind("JmpUndefined", 0) == 0 ||
+               m.rfind("LoadFromEnvironment", 0) == 0 || m.rfind("StoreToEnvironment", 0) == 0 ||
+               m.rfind("StoreNPToEnvironment", 0) == 0;
+    }
+
+    static bool isMov(const Instruction& i) { return i.mnemonic.rfind("Mov", 0) == 0 && i.operands.size() == 2; }
+
+    // True if `r` is undefined whenever control enters `at`.
+    bool isUndefinedAt(uint32_t at, uint32_t r, const std::vector<uint32_t>& catchStart) const {
+        std::vector<bool> seen(nodes_.size(), false);
+        std::vector<uint32_t> work{at};
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            if (b == entry_) return false;
+            for (uint32_t p = 0; p < nodes_.size(); p++) {
+                const Node& n = nodes_[p];
+                if (seen[p]) continue;
+                const bool throws = std::any_of(n.catches.begin(), n.catches.end(),
+                                                [&](uint32_t k) { return catchStart[k] == b; });
+                if (!throws && std::find(n.succ.begin(), n.succ.end(), b) == n.succ.end()) continue;
+                bool any = false, last = true, all = true;  // the writes of `r` in n
+                for (const Instruction* i : n.ins) {
+                    const auto w = writtenRegisters(*i);
+                    if (std::find(w.begin(), w.end(), r) == w.end()) continue;
+                    any = true;
+                    last = i->mnemonic == "LoadConstUndefined";
+                    all &= last;
+                }
+                if (throws ? !all : !last) return false;
+                seen[p] = true;
+                if (!any || throws) work.push_back(p);
+            }
+        }
+        return true;
+    }
+
+    // Finds the loops Hermes makes of `for (v of source)`:
+    //     it = IteratorBegin source; ...
+    //     H: v = IteratorNext it, source; if (it === undefined) goto end; body; goto H;
+    // where every way out of the body closes the iterator first, and a handler
+    // over the body does it for exceptions: `catch (e) { IteratorClose it; throw e; }`.
+    // A JS for-of does all of that by itself, so those parts are dropped.
+    void findForOf(const std::vector<uint32_t>& catchStart) {
+        for (uint32_t h = 0; h < nodes_.size(); h++)
+            if (has(nodes_[h], "IteratorNext") && !notForOf_.count(nodes_[h].start))
+                tryForOf(h, catchStart);
+    }
+
+    void tryForOf(uint32_t h, const std::vector<uint32_t>& catchStart) {
+        auto reg = [](const Instruction& i, size_t k) { return i.operands[k].u32; };
+        const Node head = nodes_[h];  // a copy: nodes_ grows below
+        if (h == entry_ || head.term != Term::Cond || head.succ[0] == head.succ[1]) return;
+
+        // ---- The header: next, then the test ----
+        std::map<uint32_t, uint32_t> copyOf;
+        std::set<uint32_t> undef, tests, written;
+        auto root = [&](uint32_t r) { auto it = copyOf.find(r); return it == copyOf.end() ? r : it->second; };
+        const Instruction* next = nullptr;
+        uint32_t source = 0;
+        auto isDoneTest = [&](uint32_t a, uint32_t b) {
+            return next && root(a) == reg(*next, 1) && (undef.count(b) || isUndefinedAt(h, b, catchStart));
+        };
+        for (size_t k = 0; k + 1 < head.ins.size(); k++) {
+            const Instruction& i = *head.ins[k];
+            if (isMov(i)) {
+                copyOf[reg(i, 0)] = root(reg(i, 1));
+                undef.erase(reg(i, 0));
+            } else if (i.mnemonic == "LoadConstUndefined") {
+                undef.insert(reg(i, 0));
+                copyOf.erase(reg(i, 0));
+            } else if (i.mnemonic == "IteratorNext" && !next && i.operands.size() >= 3) {
+                next = &i;
+                source = root(reg(i, 2));
+                copyOf.erase(reg(i, 0));
+                written.erase(reg(i, 0));  // v98+ passes the source in it
+                continue;                  // the value and the iterator are handled apart
+            } else if (i.mnemonic == "StrictEq" && isDoneTest(reg(i, 1), reg(i, 2))) {
+                tests.insert(reg(i, 0));
+            } else {
+                return;
+            }
+            written.insert(reg(i, 0));
+        }
+        if (!next) return;
+        const Instruction& test = *head.ins.back();
+        const bool tested =
+            (test.mnemonic.rfind("JmpTrue", 0) == 0 && tests.count(reg(test, 1))) ||
+            (test.mnemonic.rfind("JmpUndefined", 0) == 0 && root(reg(test, 1)) == reg(*next, 1)) ||
+            ((test.mnemonic == "JStrictEqual" || test.mnemonic == "JStrictEqualLong") &&
+             isDoneTest(reg(test, 1), reg(test, 2)));
+        if (!tested) return;
+        const uint32_t value = reg(*next, 0), iter = reg(*next, 1), end = head.succ[0], start = head.succ[1];
+        if (value == iter || written.count(iter) || written.count(value) || start == h || end == h) return;
+
+        // ---- The handler that closes the iterator ----
+        auto closes = [&](const Instruction& i, const std::map<uint32_t, uint32_t>& copies, uint32_t ignore) {
+            if (i.mnemonic != "IteratorClose" || reg(i, 1) != ignore) return false;
+            auto it = copies.find(reg(i, 0));
+            return (it == copies.end() ? reg(i, 0) : it->second) == iter;
+        };
+        uint32_t closer = NO_BLOCK;
+        std::vector<uint32_t> closerNodes;
+        for (uint32_t k = 0; k < catchStart.size() && closer == NO_BLOCK; k++) {
+            std::vector<uint32_t> chain;
+            std::map<uint32_t, uint32_t> copies;
+            int stage = 0;
+            uint32_t error = 0;
+            for (uint32_t b = catchStart[k]; chain.size() < 4; b = nodes_[b].succ[0]) {
+                chain.push_back(b);
+                for (const Instruction* i : nodes_[b].ins) {
+                    if (stage == 0 && i->mnemonic == "Catch") { error = reg(*i, 0); stage = 1; }
+                    else if (stage == 1 && isMov(*i)) copies[reg(*i, 0)] = reg(*i, 1);
+                    else if (stage == 1 && closes(*i, copies, 1)) stage = 2;
+                    else if (stage == 2 && i->mnemonic == "Throw" && reg(*i, 0) == error) stage = 3;
+                    else stage = 9;
+                }
+                if (nodes_[b].term != Term::Jump) break;
+            }
+            if (stage == 3) { closer = k; closerNodes = chain; }
+        }
+        auto covered = [&](const Node& n) {
+            return std::find(n.catches.begin(), n.catches.end(), closer) != n.catches.end();
+        };
+        if (covered(head)) return;
+
+        // ---- The body: up to where the iterator is closed ----
+        std::vector<bool> body(nodes_.size(), false);
+        std::map<uint32_t, size_t> closeAt;  // node that closes -> position of the instruction
+        std::vector<uint32_t> work{start};
+        body[start] = true;
+        bool loops = false;
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            const Node& n = nodes_[b];
+            if (b == end || b == entry_) return;
+            std::map<uint32_t, uint32_t> copies;
+            bool closed = false;
+            for (size_t k = 0; k < n.ins.size() && !closed; k++) {
+                const Instruction& i = *n.ins[k];
+                if (closes(i, copies, 0)) { closeAt[b] = k; closed = true; break; }
+                if (isMov(i)) copies[reg(i, 0)] = reg(i, 1);
+                for (uint32_t w : writtenRegisters(i)) if (w == iter) return;
+                if (!covered(n) && !isSafe(i)) return;
+            }
+            if (closed) {
+                if (covered(n)) return;
+                for (size_t k = 0; k < closeAt[b]; k++) if (!isPure(*n.ins[k])) return;
+                continue;
+            }
+            if (n.term == Term::Exit && (n.ins.empty() || n.ins.back()->mnemonic != "Throw")) return;
+            auto visit = [&](uint32_t s) {
+                if (s == h) loops = true;
+                else if (!body[s]) { body[s] = true; work.push_back(s); }
+            };
+            for (uint32_t s : n.succ) visit(s);
+            for (uint32_t k : n.catches)  // a handler around the whole loop is not part of it
+                if (k != closer && std::find(head.catches.begin(), head.catches.end(), k) == head.catches.end())
+                    visit(catchStart[k]);
+        }
+        if (!loops) return;
+
+        // ---- Nothing else gets in, and nothing else uses the handler ----
+        std::vector<bool> live(nodes_.size(), false);
+        live[entry_] = true;
+        work = {entry_};
+        while (!work.empty()) {
+            const Node& n = nodes_[work.back()];
+            work.pop_back();
+            auto visit = [&](uint32_t s) { if (!live[s]) { live[s] = true; work.push_back(s); } };
+            for (uint32_t s : n.succ) visit(s);
+            for (uint32_t k : n.catches) visit(catchStart[k]);
+        }
+        uint32_t pre = NO_BLOCK;
+        for (uint32_t b = 0; b < nodes_.size(); b++) {
+            if (!live[b]) continue;
+            const Node& n = nodes_[b];
+            if (closer != NO_BLOCK && covered(n) && !body[b]) return;
+            for (uint32_t s : n.succ) {
+                if (s == h && !body[b]) {
+                    if (pre != NO_BLOCK) return;
+                    pre = b;
+                }
+                if (s != h && body[s] && !body[b] && b != h) return;
+            }
+            for (uint32_t k : n.catches) if (body[catchStart[k]] && !body[b]) return;
+        }
+        if (pre == NO_BLOCK) return;
+
+        // ---- IteratorBegin, right before the loop ----
+        std::vector<const Instruction*> drop{next};
+        const Instruction* begin = nullptr;
+        uint32_t it = iter;
+        for (uint32_t b = pre; !begin;) {
+            const Node& n = nodes_[b];
+            if (n.term != Term::Jump || n.catches != head.catches) return;
+            for (size_t k = n.ins.size(); k-- > 0;) {
+                const Instruction& i = *n.ins[k];
+                if (i.mnemonic == "IteratorBegin" && reg(i, 0) == it) { begin = &i; break; }
+                if (!isPure(i)) return;
+                const auto w = writtenRegisters(i);
+                if (isMov(i) && reg(i, 0) == it) { it = reg(i, 1); drop.push_back(&i); }
+                else if (std::find(w.begin(), w.end(), it) != w.end()) return;
+                if (std::find(w.begin(), w.end(), source) != w.end()) return;
+            }
+            if (begin) break;
+            uint32_t only = NO_BLOCK;
+            for (uint32_t p = 0; p < nodes_.size(); p++)
+                for (uint32_t s : nodes_[p].succ)
+                    if (live[p] && s == b) { if (only != NO_BLOCK) return; only = p; }
+            if (only == NO_BLOCK || only == pre) return;
+            b = only;
+        }
+        if (begin->operands.size() < 2 || reg(*begin, 1) != source) return;
+        drop.push_back(begin);
+
+        // ---- What the dropped instructions wrote is not used ----
+        written.insert(iter);
+        written.insert(it);
+        // The header may also hold a copy unrelated to the iteration: it moves to
+        // the start of the body, to the end of the loop, or both.
+        std::vector<const Instruction*> atStart, atEnd;
+        for (uint32_t r : written) {
+            const bool s = r != iter && r != it && readsFirst(start, r, catchStart);
+            const bool e = readsFirst(end, r, catchStart);
+            if (!s && !e) continue;
+            const Instruction* only = nullptr;
+            for (const Instruction* i : head.ins) {
+                const auto w = writtenRegisters(*i);
+                if (std::find(w.begin(), w.end(), r) == w.end()) continue;
+                if (only) return;
+                only = i;
+            }
+            if (!only) return;
+            if (only->mnemonic != "LoadConstUndefined") {
+                if (!isMov(*only)) return;
+                const uint32_t from = reg(*only, 1);
+                if (from == iter || from == it || written.count(from) || (e && from == value)) return;
+            }
+            if (s) atStart.push_back(only);
+            if (e) atEnd.push_back(only);
+        }
+        if (readsFirst(end, value, catchStart)) return;  // undefined there, a for-of leaves the last value
+        for (uint32_t b = 0; b < body.size(); b++) {
+            if (!body[b]) continue;
+            const Node& n = nodes_[b];
+            const size_t stop = closeAt.count(b) ? closeAt[b] : n.ins.size();
+            for (size_t k = 0; k < stop; k++) {
+                const Instruction& i = *n.ins[k];
+                const auto w = writtenRegisters(i);
+                for (size_t o = 0; o < i.operands.size(); o++)
+                    if (isRegisterOperand(i.operands[o]) && reg(i, o) == iter && (o > 0 || w.empty())) {
+                        if (!closeAt.count(b) || !isMov(i)) return;
+                        drop.push_back(&i);
+                    }
+            }
+        }
+
+        // ---- Commit ----
+        auto insert = [&](size_t side, std::vector<const Instruction*> ins) {
+            if (ins.empty()) return;
+            Node n;
+            n.blockId = head.blockId;
+            n.start = n.end = head.end;
+            n.catches = head.catches;
+            n.ins = std::move(ins);
+            n.term = Term::Jump;
+            n.succ = {head.succ[side]};
+            nodes_[h].succ[side] = static_cast<uint32_t>(nodes_.size());
+            nodes_.push_back(std::move(n));
+            body.push_back(side == 1);
+        };
+        insert(0, std::move(atEnd));
+        insert(1, std::move(atStart));
+        // A closing node ends where it closes.
+        for (const auto& [b, k] : closeAt) {
+            Node rest = nodes_[b];
+            rest.ins.erase(rest.ins.begin(), rest.ins.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+            rest.start = nodes_[b].ins[k]->offset + 1;
+            drop.push_back(nodes_[b].ins[k]);
+            uint32_t to = static_cast<uint32_t>(nodes_.size());
+            if (rest.ins.empty() || (rest.term == Term::Jump && rest.ins.size() == 1 && endsInJmp(rest)))
+                to = rest.succ[0];  // nothing left: go straight to the target
+            Node& n = nodes_[b];
+            n.ins.resize(k + 1);
+            n.end = rest.start;
+            n.term = Term::Jump;
+            n.succ = {to};
+            if (to == nodes_.size()) { nodes_.push_back(std::move(rest)); body.push_back(false); }
+        }
+        if (closer != NO_BLOCK) {
+            for (Node& n : nodes_)
+                n.catches.erase(std::remove(n.catches.begin(), n.catches.end(), closer), n.catches.end());
+            for (uint32_t b : closerNodes) nodes_[b].suppressed = true;
+        }
+        dropped_.insert(drop.begin(), drop.end());
+        body[h] = true;
+        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body)};
+    }
+
+    static bool endsInJmp(const Node& n) {
+        return n.ins.back()->mnemonic == "Jmp" || n.ins.back()->mnemonic == "JmpLong";
+    }
+
     // True if some path from the start of `from` reads `r` before writing it.
     bool readsFirst(uint32_t from, uint32_t r, const std::vector<uint32_t>& catchStart) const {
         std::vector<bool> seen(nodes_.size(), false);
@@ -925,6 +1311,7 @@ private:
                 const auto w = writtenRegisters(*in);
                 for (size_t k = 0; k < in->operands.size(); k++)
                     if (isRegisterOperand(in->operands[k]) && in->operands[k].u32 == r &&
+                        !(k == 1 && in->mnemonic == "ResumeGenerator") &&  // an output too
                         (k > 0 || w.empty() || w.front() != r)) return true;
                 const FrameArgs args = frameArgs(*in);
                 if (args.used && r <= ctx_.thisReg && ctx_.thisReg - r < args.count) return true;
@@ -1049,6 +1436,13 @@ private:
                     r.in.resize(n, false);
                     r.in[b] = true;
                 }
+        // The body of a for-of includes what runs on the way out, up to where the
+        // iterator is closed: outside the loop, it would run after that.
+        for (const auto& [h, loop] : forOf_) {
+            auto it = loops.find(h);
+            if (it == loops.end()) continue;
+            for (uint32_t b : order_) if (b < loop.body.size() && loop.body[b]) it->second.in[b] = true;
+        }
         for (auto& kv : loops) { close(kv.second); regions_.push_back(std::move(kv.second)); }
 
         for (uint32_t k = 0; k < catchStart.size(); k++) {
@@ -1129,6 +1523,17 @@ private:
     }
 
     bool computePlacement() {
+        // Making the regions nest may have pulled code into a for-of that runs
+        // after the iterator is closed.
+        for (const Region& r : regions_) {
+            auto it = r.isTry ? forOf_.end() : forOf_.find(r.entry);
+            if (it == forOf_.end()) continue;
+            for (uint32_t b : order_)
+                if (r.in[b] && !(b < it->second.body.size() && it->second.body[b]) && !isPure(nodes_[b])) {
+                    badForOf_ = r.entry;
+                    return false;
+                }
+        }
         place_.assign(nodes_.size(), Place::Inline);
         merges_.assign(nodes_.size(), {});
         for (uint32_t b : order_) {
@@ -1136,21 +1541,30 @@ private:
             if (catchOf_[b] >= 0) { place_[b] = Place::Catch; continue; }
             const Node& n = nodes_[b];
             int left = -1;            // outermost region that b is not part of
-            bool leavesTry = false;
+            bool leavesTry = false, leavesForOf = false;
             for (int r = innermost_[idom_[b]]; r >= 0; r = regions_[static_cast<size_t>(r)].parent)
                 if (!regions_[static_cast<size_t>(r)].in[b]) {
                     left = r;
                     leavesTry |= regions_[static_cast<size_t>(r)].isTry;
+                    leavesForOf |= !regions_[static_cast<size_t>(r)].isTry &&
+                                   forOf_.count(regions_[static_cast<size_t>(r)].entry);
                 }
             const bool single = n.fwdPreds.size() == 1;
             // A `return` that ends the loop's own test stays after the loop, so
             // that the test can close a do-while.
             const Node& p = nodes_[idom_[b]];
-            const bool endsLoop = forIn_.count(idom_[b]) || (p.term == Term::Cond &&
+            const bool endsLoop = forIn_.count(idom_[b]) ||
+                (forOf_.count(idom_[b]) && p.succ[0] == b) || (p.term == Term::Cond &&
                 rpo_[p.succ[p.succ[0] == b ? 1 : 0]] <= rpo_[idom_[b]]);
             const bool leaf = single && n.term == Term::Exit && entries_[b].empty() && !endsLoop &&
-                              (!leavesTry || cannotThrow(n));
-            if (left >= 0 && !leaf) {
+                              (!leavesTry || cannotThrow(n)) && !leavesForOf;
+            // Written inside a for-of, it runs before the iterator is closed: fine
+            // for what only moves registers on the way out. Not where the loop's own
+            // end arrives too.
+            const bool wayOut = leavesForOf && !forOf_.count(idom_[b]) && !leavesTry &&
+                                !endsLoop && entries_[b].empty() &&
+                                (n.term == Term::Exit || n.term == Term::Jump) && isPure(n);
+            if (left >= 0 && !leaf && !wayOut) {
                 place_[b] = Place::After;
                 regions_[static_cast<size_t>(left)].after.push_back(b);
             } else if (!single) {
@@ -1323,6 +1737,7 @@ private:
             cond = negateCond(cond);
         }
         const std::string ind = indentStr(indent);
+        const size_t before = out.size();
         out += ind + "if (" + cond + ") {\n";
         const std::string body = branch(t, follow, indent + 1);
         out += body;
@@ -1331,7 +1746,13 @@ private:
             out += ind + "}\n";
             return jump(e, follow, indent, out);
         }
-        out += ind + "} else {\n" + branch(e, follow, indent + 1) + ind + "}\n";
+        const std::string other = branch(e, follow, indent + 1);
+        if (body.empty()) {  // the `then` side had nothing to say
+            out.resize(before);
+            out += ind + "if (" + negateCond(cond) + ") {\n" + other + ind + "}\n";
+            return NO_BLOCK;
+        }
+        out += ind + "} else {\n" + other + ind + "}\n";
         return NO_BLOCK;
     }
 
@@ -1344,13 +1765,16 @@ private:
         s.bodyIndent = indent + 1;
 
         std::string body, cond, keys;
+        const bool isForOf = forOf_.count(b) != 0;
         const bool isForIn = !plainForIn_ && forIn_.count(b);
         // `while (cond)` only when the header is nothing but the test: any other
         // statement in it runs on every iteration and belongs to the body.
         if (k + 1 == entries_[b].size() && n.term == Term::Cond && n.succ[0] != n.succ[1] &&
             (n.succ[0] == follow) != (n.succ[1] == follow) &&
-            n.succ[0] != b && n.succ[1] != b && (isForIn || statements(n, 0, 1).empty())) {
-            if (isForIn)
+            n.succ[0] != b && n.succ[1] != b && (isForIn || isForOf || statements(n, 0, 1).empty())) {
+            if (isForOf)
+                keys = forOf_.at(b).text;
+            else if (isForIn)
                 keys = regName(ctx_, n.ins[0]->operands[0].u32) + " in " +
                        regName(ctx_, n.ins[0]->operands[2].u32);
             cond = conditionText(*n.ins.back(), ctx_);
@@ -1360,6 +1784,10 @@ private:
             const uint32_t rest = emitThen(merges_[b], b, indent + 1, body,
                 [&](uint32_t f, std::string& o) { return jump(in, f, indent + 1, o); });
             emitNode(rest, b, indent + 1, body);
+        } else if (isForOf) {
+            badForOf_ = b;
+            failed_ = true;
+            return;
         } else if (isForIn) {
             plainForIn_ = restart_ = true;
             return;
@@ -1521,7 +1949,7 @@ private:
         const std::string ind = indentStr(indent);
         const SourceLocation* prev = nullptr;
         for (size_t i = 0; i + skip < n.ins.size(); i++) {
-            if (!plainForIn_ && forInLists_.count(n.ins[i])) continue;
+            if (dropped_.count(n.ins[i]) || (!plainForIn_ && forInLists_.count(n.ins[i]))) continue;
             std::string line = emitExpression(*n.ins[i], ctx_);
             if (line.empty()) continue;
             const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
@@ -1577,7 +2005,8 @@ private:
 
     // Last resort (irreducible CFG, malformed ranges, extreme nesting): every
     // block in bytecode order with its jumps as comments. Unreadable, not wrong.
-    std::string rawDump() const {
+    std::string rawDump() {
+        gaveUp_ = true;
         std::string out;
         for (const auto& n : nodes_) {
             if (n.ins.empty()) continue;
@@ -1611,6 +2040,11 @@ private:
     std::set<uint32_t> noChain_;
     std::set<const Instruction*> forInLists_;    // GetPNameList of the loops in forIn_
     std::set<uint32_t> forIn_;                   // headers of loops written as for-in
+    std::map<uint32_t, ForOf> forOf_;            // by header
+    std::set<const Instruction*> dropped_;       // what the for-of loops do by themselves
+    std::set<uint32_t>& notForOf_;               // offsets of headers not to write as for-of
+    uint32_t badForOf_ = NO_BLOCK;               // the for-of that made the attempt fail
+    bool gaveUp_ = false;
     bool plainForIn_ = false;                    // give up on for-in, keep the explicit key list
     bool chaining_ = true, failed_ = false, restart_ = false;
     int labels_ = 0, depth_ = 0;
@@ -1628,7 +2062,10 @@ std::string structureCFG(
     if (cfg.blocks.empty()) return "";
 
     const SrcLookup srcLookup(srcLocs);
-    return Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator).run();
+    std::set<uint32_t> notForOf;  // every failed attempt adds to it
+    while (true)
+        if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator, notForOf).run())
+            return *out;
 }
 
 // =============================================================================

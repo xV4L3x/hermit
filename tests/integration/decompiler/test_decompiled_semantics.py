@@ -142,6 +142,82 @@ NESTED_SAMPLES = {
 }
 
 
+# An iterable that logs the calls the engine makes. mode: 1 = return() throws,
+# 2 = the third next() throws, 3 = no return().
+ITERABLE = """
+function It(log, values, mode) {
+  var it = {};
+  it[Symbol.iterator] = function () {
+    log.push('begin');
+    var i = 0, r = {next: function () {
+      log.push('next');
+      if (mode === 2 && i === 2) throw new Error('next' + i);
+      return i < values.length ? {value: values[i++], done: false} : {value: 9, done: true};
+    }};
+    if (mode !== 3) r.return = function () {
+      log.push('return');
+      if (mode === 1) throw new Error('return');
+      return {};
+    };
+    return r;
+  };
+  return it;
+}
+"""
+_MODES = ["0", "1", "2", "3"]
+
+
+def _logged(body):
+    """f(mode): runs `body` with a fresh log and returns it with the outcome."""
+    return ("function f(mode) { var log = [], end; try { end = (function () { %s })(); }"
+            " catch (e) { end = 'threw ' + e.message; } return [log, end]; }" % body)
+
+
+# Object rest passes the keys to leave out as an object without a prototype. The
+# decompiled code calls HermesBuiltin, which only compiled code can reach.
+OBJECT_REST = (
+    "function f(o) { var {k, 'a-b': z = 3, toString: t, ...rest} = o; return [k, z, typeof t, rest]; }",
+    ["{k: 1, m: 7}", "{'a-b': 2, q: 'x', k: 0}", "[4, 5]"])
+COPY_REST = """
+var HermesBuiltin = {copyDataProperties: function (to, from, skip) {
+  Object.keys(from).forEach(function (k) { if (!(k in skip)) to[k] = from[k]; });
+  return to;
+}, silentSetPrototypeOf: Object.setPrototypeOf};
+"""
+OBJECT_PARENT = (
+    "function f(p) { var o = {__proto__: p, a: 1, b: 'x'}, e = {__proto__: p};"
+    " return [o.a, o.b, o.q, e.q, Object.getPrototypeOf(o) === p, typeof o.toString]; }",
+    ["{q: 5}", "null", "7"])
+
+# These compile to a plain loop over the iterator: written as for-of.
+FOR_OF_SAMPLES = {
+    "break_and_continue": _logged(
+        "var r = 0; for (var x of It(log, [1, 2, 3, 9, 1], mode)) {"
+        " if (x === 2) continue; if (x > 5) break; r += x; } return r;"),
+    "return": _logged("for (var x of It(log, [0, 5, 6], mode)) { if (x) return x; } return 'none';"),
+    "throw": _logged("for (var x of It(log, [1, 2], mode)) { if (x > 1) throw new Error('body' + x); }"),
+    "code_before_break": _logged(
+        "for (var x of It(log, [1, 2, 3], mode)) { log.push(x);"
+        " if (x === 2) { log.push('leaving'); break; } } log.push('after');"),
+    "nested_labels": _logged(
+        "outer: for (var x of It(log, [1, 2, 3], mode)) { for (var y of It(log, [x, 7], mode)) {"
+        " if (y === 1) continue outer; if (y === 2) break outer; log.push(y); } }"),
+    "try_finally_inside": _logged(
+        "for (var x of It(log, [1, 2, 3], mode)) { try { log.push(x); if (x === 1) continue; if (x === 2) throw 0; }"
+        " catch (e) { break; } finally { log.push('f'); } }"),
+    "arrays_and_strings": (
+        "function f(mode) { var r = []; for (var x of [mode, 'q']) for (var c of 'ab') r.push(x + c); return r; }"),
+}
+
+# Array destructuring has no loop: the iterator calls are spelled out.
+DESTRUCTURING_SAMPLES = {
+    "defaults_and_holes": _logged("var [a, , b = 7, c = 8] = It(log, [1, 2, undefined], mode); return [a, b, c];"),
+    "stops_early": _logged("var [a] = It(log, [1, 2], mode); return a;"),
+    "rest": _logged("var [a, ...b] = It(log, [1, 2, 3], mode); return [a, b];"),
+    "default_that_throws": _logged("var [a = null.x] = It(log, [undefined], mode); return a;"),
+}
+
+
 def _run_js(exe, code, calls, path):
     # Warnings about undeclared registers go to stderr; stdout is what matters.
     path.write_text(code + "\n" + "\n".join(f"print(JSON.stringify(f({c})));" for c in calls))
@@ -159,13 +235,14 @@ def _decompile(exe, source, opt, tmp_path, nested=False):
     return f.decompile(index, nested=nested)
 
 
-def _check(version, opt, source, calls, tmp_path, nested=False):
+def _check(version, opt, source, calls, tmp_path, nested=False, prelude=""):
     exe = _hermes(version)
     code = _decompile(exe, source, opt, tmp_path, nested)
     assert "unstructured region" not in code, code
-    expected = _run_js(exe, source, calls, tmp_path / "original.js")
+    expected = _run_js(exe, prelude + source, calls, tmp_path / "original.js")
     assert len(expected) == len(calls)
-    assert _run_js(exe, code, calls, tmp_path / "decompiled.js") == expected, code
+    assert _run_js(exe, prelude + code, calls, tmp_path / "decompiled.js") == expected, code
+    return code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
@@ -180,6 +257,33 @@ def test_same_behaviour(version, sample, opt, tmp_path):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_same_behaviour_nested(version, sample, opt, tmp_path):
     _check(version, opt, *NESTED_SAMPLES[sample], tmp_path, nested=True)
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", FOR_OF_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_for_of(version, sample, opt, tmp_path):
+    code = _check(version, opt, FOR_OF_SAMPLES[sample], _MODES, tmp_path, nested=True, prelude=ITERABLE)
+    assert re.search(r"for \(\w+ of \w+\)", code) and "Symbol.iterator" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", DESTRUCTURING_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_array_destructuring(version, sample, opt, tmp_path):
+    _check(version, opt, DESTRUCTURING_SAMPLES[sample], _MODES, tmp_path, nested=True, prelude=ITERABLE)
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_object_rest(version, opt, tmp_path):
+    _check(version, opt, *OBJECT_REST, tmp_path, nested=True, prelude=COPY_REST)
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_object_literal_with_a_parent(version, opt, tmp_path):
+    _check(version, opt, *OBJECT_PARENT, tmp_path, nested=True)
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
