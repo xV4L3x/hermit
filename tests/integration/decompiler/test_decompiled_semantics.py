@@ -5,6 +5,7 @@ the same inputs by the Hermes VM. Text-only checks can't catch a dropped branch
 or a loop test evaluated once.
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -218,6 +219,118 @@ DESTRUCTURING_SAMPLES = {
 }
 
 
+# desc(o, k): what a property is, and what its accessors are called.
+DESCRIBE = """
+function desc(o, k) {
+  var d = Object.getOwnPropertyDescriptor(o, k);
+  if (!d) return 'none';
+  return [typeof d.get, typeof d.set, d.enumerable, d.configurable, d.writable, 'value' in d ? d.value : '-'];
+}
+"""
+
+ACCESSOR_SAMPLES = {
+    "getter_only": (
+        "function f(a) { var o = {n: a, get g() { return this.n * 2; }}; o.n++; o.g = 100;"
+        " return [o.g, desc(o, 'g'), Object.keys(o)]; }", ["4"]),
+    "setter_only": (
+        "function f(a) { var o = {set s(v) { this.n = v + 1; }, n: 0}; o.s = a; return [o.n, o.s, desc(o, 's'), Object.keys(o)]; }",
+        ["4"]),
+    "pair": (
+        "function f(a) { var o = {get p() { return this.v; }, x: 1, set p(v) { this.v = [v]; }}; o.p = a;"
+        " return [o.p, desc(o, 'p'), Object.keys(o)]; }", ["4"]),
+    "computed_pair": (
+        "function f(k) { var o = {get [k]() { return this.v; }, x: 1, set [k](v) { this.v = [v]; }}; o[k] = 3;"
+        " return [o[k], desc(o, k), Object.keys(o)]; }", ["'p'", "7", "'x'", "-1.5", "null"]),
+    "computed_setter_first": (
+        "function f(k) { var o = {set [k](v) { this.v = [v]; }, get [k]() { return this.v; }}; o[k] = 3;"
+        " return [o[k], desc(o, k)]; }", ["'p'"]),
+    "computed_one_of_two": (
+        "function f(k, j) { var o = {get [k]() { return 1; }, set [j](v) { this.v = v; }}; o[j] = 3;"
+        " return [o[k], o.v, desc(o, k), desc(o, j)]; }", ["'p', 'q'", "'p', 'p'"]),
+    "constant_then_computed": (
+        "function f(k) { var o = {get a() { return 1; }, set [k](v) { this.v = v; }}; o.a = 5;"
+        " return [o.a, o.v, desc(o, 'a')]; }", ["'a'", "'b'"]),
+    "symbol_and_numeric_keys": (
+        "function f(k) { var s = Symbol('d'), o = {get [s]() { return k; }, get 1() { return 'one'; }, set 1(v) { this.w = v; },"
+        " get [2.5]() { return 'x'; }, get [Symbol.toStringTag]() { return 'Tag' + k; }};"
+        " o[1] = 8; return [o[s], o[1], o.w, o[2.5], String(o), desc(o, s), desc(o, 2.5), Object.getOwnPropertySymbols(o).length]; }",
+        ["3"]),
+    "key_evaluation_order": (
+        "function f(m) { var log = []; function K(n) { return {toString: function () { log.push('str' + n);"
+        " if (n === m) throw new Error('key' + n); return 'k' + n; }}; }"
+        " function k(n) { log.push('key' + n); return K(n); }"
+        " try { var o = {get [k(1)]() { return 1; }, [k(2)]: log.push('val'), set [k(3)](v) {}, get [k(1)]() { return 2; }};"
+        " return [log, Object.keys(o), o.k1]; } catch (e) { return [log, e.message]; } }", ["0", "1", "2", "3"]),
+    "object_key_to_primitive": (
+        "function f(a) { var s = Symbol('t'), k = {}; k[Symbol.toPrimitive] = function (hint) { return a ? s : hint; };"
+        " var o = {get [k]() { return 'got'; }}; return [o[s], o.string, Object.keys(o)]; }", ["0", "1"]),
+    "data_replaces_accessor": (
+        "function f(k) { var o = {get a() { return 1; }, [k]: 2, get [k + 1]() { return 3; }, b: 4, 5: 6};"
+        " return [desc(o, 'a'), desc(o, k), desc(o, 'b'), desc(o, 'b1'), desc(o, 5), Object.keys(o)]; }",
+        ["'a'", "'b'", "'c'", "4"]),
+    "accessor_replaces_data": (
+        "function f(k) { var o = {a: 1, b: k, [k]: 2, get a() { return 'g'; }, get [k]() { return 'h'; }};"
+        " return [o.a, o.b, desc(o, 'a'), desc(o, k), Object.keys(o)]; }", ["'a'", "'b'", "'c'"]),
+    "inherited_accessors": (
+        "function f(a) { var log = []; var p = {get x() { return 'px'; }, set y(v) { log.push(v); }};"
+        " var o = {__proto__: p, x: a, y: a + 1}; var q = {__proto__: p}; q.y = 9;"
+        " return [desc(o, 'x'), desc(o, 'y'), q.x, desc(q, 'y'), log]; }", ["4"]),
+    "this_and_captures": (
+        "function f(a) { var n = 0, o = {get c() { n++; return this === o ? n : 'other'; }, set c(v) { n = v + a; }};"
+        " var r = [o.c, o.c]; o.c = 10; r.push(o.c, Object.create(o).c); return [r, n]; }", ["5"]),
+    "primitive_receiver": (
+        "function f(a) { 'use strict'; var o = {get t() { return typeof this; }};"
+        " var g = Object.getOwnPropertyDescriptor(o, 't').get; return [g.call(a), g.call(undefined), o.t]; }", ["5", "'s'"]),
+    "sloppy_receiver": (
+        "function f(a) { var o = {get t() { return typeof this; }};"
+        " var g = Object.getOwnPropertyDescriptor(o, 't').get; return [g.call(a), g.call(undefined) === typeof globalThis]; }", ["5"]),
+    "conditional_and_loop": (
+        "function f(n) { var r = []; for (var i = 0; i < n; i++) { let j = i; var o = {get [i % 2 ? 'a' : 'b']() { return j; }, a: i, c: 1};"
+        " r.push(o); } return r.map(function (o) { return [o.a, o.b, desc(o, 'a'), desc(o, 'b')]; }); }", ["3"]),
+    "method_read_from_getter_once": (
+        "function f(a) { var n = 0, o = {get m() { n++; return function (x) { return [x, this === o]; }; }};"
+        " var r = o.m(a); return [r, o.m(2, 3), n]; }", ["1"]),
+    "yield_in_a_key": (
+        "function f(a) { function* g() { var o = {get a() { return 1; }, get [yield 'k']() { return this.z; }, z: 3, [yield 'j']: 4};"
+        " return [desc(o, 'a'), desc(o, 'x'), Object.keys(o)]; }"
+        " var it = g(); return [it.next(), it.next('x'), it.next(a)]; }", ["'a'", "'x'", "'y'"]),
+}
+
+REST_SAMPLES = {
+    "after_a_parameter": (
+        "function f(a, ...args) { return [a, args, args.length, Array.isArray(args), f.length]; }",
+        ["", "1", "1, 2", "1, undefined, 3, [4]"]),
+    "alone": ("function f(...args) { args.push(0); return [args, f.length]; }", ["", "1, 2"]),
+    "with_arguments": (
+        "function f(a, b, ...args) { a = 9; args[0] = 'w'; return [a, b, args, arguments.length, arguments[0], arguments[2], [].slice.call(arguments)]; }",
+        ["1", "1, 2, 3, 4"]),
+    "unused_parameters": ("function f(a, b, c, ...args) { return [args, f.length]; }", ["1, 2", "1, 2, 3, 4"]),
+    "reassigned_parameters": (
+        "function f(a, ...args) { if (a) { a = args; args = [0]; } return [a, args]; }", ["0, 1", "1, 2, 3"]),
+    "default_values": (
+        "function f(a, b = a + 1, ...args) { return [a, b, args, f.length, arguments.length]; }",
+        ["1", "1, undefined, 3", "1, 5, 6, 7"]),
+    "default_values_only": (
+        "function f(a) { function g(x, y = 2, z) { return [x, y, z]; } return [g(a), g(a, 1, 0), g.length, g(a, null)]; }", ["1"]),
+    "destructured": (
+        "function f(a, {b}, ...[c, d = 'dd']) { return [a, b, c, d, f.length]; }", ["1, {b: 2}, 3", "1, {b: 2}, 3, 4"]),
+    "strict": (
+        "function f(a, ...args) { return (function () { 'use strict'; return [a, args, this === undefined]; })(); }", ["1, 2, 3"]),
+    "nested": (
+        "function f(a, ...args) { function g(...inner) { return [args, inner, arguments.length, g.length]; }"
+        " var h = (x, ...r) => [a, x, r, arguments.length, args, h.length]; return [g(), g(7, 8), h(5, 6, 7), h()]; }",
+        ["1", "1, 2, 3"]),
+    "in_methods": (
+        "function f(a) { var o = {k: a, m(x, ...r) { return [this.k, x, r]; }, get g() { return function (...q) { return q; }; }};"
+        " return [o.m(1, 2, 3), o.g(4, 5), o.m.length]; }", ["1"]),
+    "generator": (
+        "function f(a, b) { function* g(x, ...r) { r.push(x); var y = yield r; yield [y, r, arguments.length, this === undefined]; }"
+        " var i = g(a, b, 3), j = g(); return [i.next(), i.next('s'), i.next(), j.next(), j.next(), g.length]; }", ["1, 2"]),
+    "generator_with_defaults": (
+        "function f(a) { function* g(x, y = x, ...r) { yield [x, y, r]; } return [g(a).next(), g(a, 1, 2, 3).next(), g.length]; }", ["5"]),
+}
+
+
 def _run_js(exe, code, calls, path):
     # Warnings about undeclared registers go to stderr; stdout is what matters.
     path.write_text(code + "\n" + "\n".join(f"print(JSON.stringify(f({c})));" for c in calls))
@@ -272,6 +385,72 @@ def test_for_of(version, sample, opt, tmp_path):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_array_destructuring(version, sample, opt, tmp_path):
     _check(version, opt, DESTRUCTURING_SAMPLES[sample], _MODES, tmp_path, nested=True, prelude=ITERABLE)
+
+
+def _no_vm_helpers(code):
+    """No raw instruction, and no call to a builtin that reads the caller's frame."""
+    assert "copyRestArgs" not in code and "setFunctionName" not in code, code
+    assert "GetterSetter" not in code and "ToPropertyKey" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", ACCESSOR_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_accessors(version, sample, opt, tmp_path):
+    _no_vm_helpers(_check(version, opt, *ACCESSOR_SAMPLES[sample], tmp_path, nested=True, prelude=DESCRIBE))
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", REST_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_rest_parameters(version, sample, opt, tmp_path):
+    code = _check(version, opt, *REST_SAMPLES[sample], tmp_path, nested=True)
+    _no_vm_helpers(code)
+    assert sample == "default_values_only" or re.search(r"\.\.\.param_\d+\) \{", code), code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_strict_function_with_a_rest_parameter(version, opt, tmp_path):
+    """Such a function can't contain "use strict" itself."""
+    source = '"use strict"; function f(a, b = 2, ...args) { return [a, b, args, f.length, this === undefined]; }'
+    code = _check(version, opt, source, ["1", "1, undefined, 3, 4"], tmp_path, nested=True)
+    assert '"use strict"' in code and "...param_2" in code, code
+
+
+@pytest.mark.skipif(_hermes(99) is None, reason="no hermes for HBC 99")
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+def test_names_of_computed_accessors(opt, tmp_path):
+    """v99 names them at run time, through HermesBuiltin.setFunctionName."""
+    source = ("function f(k) { var s = Symbol('d'), n = Symbol(), o = {get [k]() {}, set [k](v) {}, get [s]() {}, set [n](v) {}};"
+              " var d = Object.getOwnPropertyDescriptor; return [d(o, k).get.name, d(o, k).set.name, d(o, s).get.name,"
+              " d(o, n).set.name, d(d(o, k).get, 'name')]; }")
+    _no_vm_helpers(_check(99, opt, source, ["'p'", "4"], tmp_path, nested=True))
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_rest_that_overlaps_a_parameter(version, opt, tmp_path):
+    """No `...args` can express it (only a patched file does this): `arguments` can."""
+    exe, calls = _hermes(version), ["1, 2, 3, 4", "1", ""]
+    source = "function f(a, b, ...args) { a = [a]; return [a, b, args]; }"
+    prints = "".join(f"print(JSON.stringify(f({c})));" for c in calls)
+    _decompile(exe, source + prints, opt, tmp_path)
+    path = tmp_path / "sample.hbc"
+    f = _libhbc.HBCFile.open(str(path))
+    index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
+    load = [i for i in f.disasm(index) if i.mnemonic == "LoadConstUInt8" and i.operands[1].u32 == 2]
+    assert len(load) == 1
+    data = bytearray(path.read_bytes())
+    at = f.functions()[index].offset + load[0].offset + 2
+    assert data[at] == 2
+    data[at] = 1  # copy from the second argument on
+    data[-20:] = hashlib.sha1(data[:-20]).digest()
+    path.write_bytes(data)
+    r = subprocess.run([exe, str(path)], capture_output=True, text=True, timeout=5)
+    assert r.returncode == 0 and r.stdout.splitlines()[0] == "[[1],2,[2,3,4]]", r
+    code = _libhbc.HBCFile.open(str(path)).decompile(index, nested=True)
+    assert _run_js(exe, code, calls, tmp_path / "decompiled.js") == r.stdout.splitlines(), code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

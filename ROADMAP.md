@@ -93,8 +93,15 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   --nested` write inner functions in place and declare registers and captured
   variables, so the result can be executed. Calls carry the right `this`
   (`o.m(a)`, `f.call(o, a)`), `CreateThis`/`Construct`/`SelectObject` become `new`.
-- **[planned]** `B24` reconstruct computed-key getter/setter pairs
-  (`PutOwnGetterSetterByVal`).
+- **[done]** `B24` object literal accessors, computed keys included
+  (`PutOwnGetterSetterByVal`, `DefineOwnGetterSetterByVal`, `ToPropertyKey`), as
+  `Object.defineProperty` calls that set only the accessor being defined. Own
+  properties that can land on an accessor, or on an inherited one, are defined the
+  same way instead of assigned. Remaining: the `{get [k]() {...}}` sugar.
+- **[done]** Rest parameters: `copyRestArgs` becomes `...param_N`, and parameters
+  from the first default value on get `= undefined`, so that `length` is kept.
+  Remaining: spread in calls and arrays (`HermesBuiltin.arraySpread` / `apply`),
+  still written as VM builtins that JS can't reach.
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`
   engine guard paired with `DeclareGlobalVar`.
 - **[planned]** `B22` JS semantics for the WASM/asm.js opcodes (`0xC0`–`0xCD`).

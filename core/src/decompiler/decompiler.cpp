@@ -206,15 +206,6 @@ std::string renderObjectLiteral(uint32_t keyBufOffset, uint32_t valBufOffset, ui
 
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx);
 
-// The parameter index an instruction loads (0 is `this`), if it loads one.
-static std::optional<uint32_t> loadedParam(const Instruction& instr) {
-    const auto& op = instr.operands;
-    if ((instr.mnemonic == "LoadParam" || instr.mnemonic == "LoadParamLong") && op.size() >= 2)
-        return op[1].u32;
-    if (instr.mnemonic == "LoadThisNS" && !op.empty()) return 0;
-    return std::nullopt;
-}
-
 std::string emitExpression(const Instruction& instr, const DecompileContext& ctx) {
     std::string out = emitExpressionImpl(instr, ctx);
     if (out.empty() || !ctx.annots) return out;
@@ -254,13 +245,14 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     };
     if (SUPPRESSED.count(mn) || (annot && annot->drop)) return "";
 
+    auto paramText = [&](uint32_t jsIndex) {
+        return ctx.paramNames && jsIndex < ctx.paramNames->size() ? (*ctx.paramNames)[jsIndex]
+                                                                  : "param_" + std::to_string(jsIndex);
+    };
     // Nothing to emit when the register is itself named after the parameter
     // (see buildRegNames); otherwise it is a real copy.
     if (const auto index = loadedParam(instr)) {
-        std::string source = "this";
-        if (*index > 0)
-            source = ctx.paramNames && *index <= ctx.paramNames->size()
-                         ? (*ctx.paramNames)[*index - 1] : "param_" + std::to_string(*index - 1);
+        const std::string source = *index > 0 ? paramText(*index - 1) : "this";
         const std::string dest = regName(ctx, op[0].u32);
         return dest == source ? "" : dest + " = " + source + ";";
     }
@@ -371,10 +363,49 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         }
         return reg(0) + " = []; /* buffer literal, content not resolved */";
     }
+    // An own property store that must not run a setter.
+    if (annot && annot->defineOwn) {
+        std::string key;
+        bool enumerable = true;
+        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") {
+            key = reg(2);
+            enumerable = op.size() < 4 || op[3].u32;
+        } else if (annot->slotKey) {
+            key = jsStringLiteral(strAt(ctx, *annot->slotKey));
+        } else if (mn.find("ByIndex") != std::string::npos) {
+            key = std::to_string(op[2].u32);
+        } else {
+            key = jsStringLiteral(strAt(ctx, op[mn.rfind("DefineOwnById", 0) == 0 ? 3 : 2].u32));
+            enumerable = mn.rfind("PutNewOwnNE", 0) != 0;
+        }
+        return "Object.defineProperty(" + reg(0) + ", " + key + ", {value: " + reg(1) +
+               ", writable: true, enumerable: " + (enumerable ? "true" : "false") + ", configurable: true});";
+    }
     if (mn == "PutOwnByIndex" || mn == "PutOwnByIndexL" ||
         mn == "DefineOwnByIndex" || mn == "DefineOwnByIndexL" ||
         mn == "DefineOwnInDenseArray" || mn == "DefineOwnInDenseArrayL") {
         if (op.size() >= 3) return reg(0) + "[" + std::to_string(op[2].u32) + "] = " + reg(1) + ";";
+    }
+
+    // ---- Accessors ----
+    // Defines only the accessors that are there: the other one of an existing
+    // pair stays as it is.
+    if (isAccessorDefinition(mn) && op.size() >= 5) {
+        std::string desc;
+        auto accessor = [&](const char* name, size_t i, std::optional<bool> present) {
+            if (present && !*present) return;
+            const std::string field = std::string(name) + ": " + reg(i);
+            desc += present ? field + ", " : "...(" + reg(i) + " && {" + field + "}), ";
+        };
+        accessor("get", 2, annot ? annot->hasGetter : std::nullopt);
+        accessor("set", 3, annot ? annot->hasSetter : std::nullopt);
+        return "Object.defineProperty(" + reg(0) + ", " + reg(1) + ", {" + desc +
+               "enumerable: " + (op[4].u32 ? "true" : "false") + ", configurable: true});";
+    }
+    // Conversion to a string or symbol, done once: the key may be an object.
+    if (mn == "ToPropertyKey" && op.size() >= 2) {
+        const std::string key = reg(1);
+        return reg(0) + " = " + (key[0] == '"' ? key : "Reflect.ownKeys({[" + key + "]: 0})[0]") + ";";
     }
 
     // ---- Property access by string (GetById*/PutById*) ----
@@ -447,8 +478,25 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
 
         // The callee must stay a valid identifier once comments are stripped:
         // "= /* comment */(...)" becomes "= (...)", a SyntaxError (seen on ridemovi.hbc).
-        if (mn.rfind("CallBuiltin", 0) == 0)
-            return reg(0) + " = " + builtinRef(ctx, op[1].u32) + "(" + list + ");";
+        const std::string builtin = mn.rfind("CallBuiltin", 0) == 0 ? builtinRef(ctx, op[1].u32) : "";
+        // The VM's version reads the frame of its caller: out of reach from JS.
+        if (isRestArgsCopy(instr, ctx.format)) {
+            if (annot && annot->isRestParam && annot->lastArg)
+                return reg(0) + " = " + paramText(*annot->lastArg) + ";";
+            return reg(0) + " = Array.prototype.slice.call(arguments, " + list + ");";
+        }
+        if (builtin == "HermesBuiltin.setFunctionName" && args.size() >= 3) {
+            static const char* const PREFIXES[] = {"", "\"get \" + ", "\"set \" + "};
+            const std::string& key = args[2];
+            std::string prefix;
+            if (annot && annot->lastArg && *annot->lastArg < 3) prefix = PREFIXES[*annot->lastArg];
+            else if (args.size() >= 4) prefix = "[\"\", \"get \", \"set \"][" + args[3] + "] + ";
+            return reg(0) + " = void Object.defineProperty(" + args[1] + ", \"name\", {value: " + prefix +
+                   "(typeof " + key + " !== \"symbol\" ? " + key + " : " + key +
+                   ".description === undefined ? \"\" : \"[\" + " + key + ".description + \"]\"), configurable: true});";
+        }
+        if (!builtin.empty())
+            return reg(0) + " = " + builtin + "(" + list + ");";
         if (mn.rfind("Construct", 0) == 0)
             return (annot && annot->newInto ? regName(ctx, *annot->newInto) : reg(0)) +
                    " = new " + reg(1) + "(" + list + ");";
@@ -2077,7 +2125,7 @@ namespace {
 // Register names: rN by default. A register loaded from a parameter takes the
 // parameter's name (`this` / param_N) when the two can be treated as one variable.
 std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector<Instruction>& instrs,
-                                       bool entryIsLoop) {
+                                       bool entryIsLoop, bool readsArguments) {
     uint32_t maxReg = fi.frameSize;
     for (const auto& instr : instrs)
         for (const auto& op : instr.operands)
@@ -2101,7 +2149,7 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
 
     // In sloppy code `arguments` follows assignments to the parameters, which it
     // never does in Hermes: with `arguments` in use no parameter is reassigned.
-    const bool usesArguments = std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
+    const bool usesArguments = readsArguments || std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
         return i.mnemonic.rfind("GetArguments", 0) == 0 || i.mnemonic.rfind("ReifyArguments", 0) == 0 ||
                i.mnemonic.rfind("CreateGenerator", 0) == 0;
     });
@@ -2267,26 +2315,16 @@ std::string declareRegisters(const std::vector<Instruction>& instrs,
 
 // True if an environment is created in a block that can run more than once.
 bool createsScopeInLoop(const CFGData& cfg) {
-    std::map<uint32_t, const BasicBlock*> blocks;
-    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
-    for (const auto& bb : cfg.blocks) {
-        if (std::none_of(bb.instructions.begin(), bb.instructions.end(),
-                         [](const Instruction& i) { return createsEnvironment(i.mnemonic); })) continue;
-        std::set<uint32_t> seen;
-        std::vector<uint32_t> work{bb.id};
-        while (!work.empty()) {
-            const uint32_t b = work.back();
-            work.pop_back();
-            for (const auto& e : blocks[b]->successors) {
-                if (e.targetId == bb.id) return true;
-                if (blocks.count(e.targetId) && seen.insert(e.targetId).second) work.push_back(e.targetId);
-            }
-        }
-    }
-    return false;
+    return std::any_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const BasicBlock& bb) {
+        return std::any_of(bb.instructions.begin(), bb.instructions.end(),
+                           [](const Instruction& i) { return createsEnvironment(i.mnemonic); }) &&
+               canRepeat(cfg, bb.id);
+    });
 }
 
-std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest);
+// `lengthMatters`: false for a function whose `length` no code can see.
+std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+                              bool lengthMatters = true);
 
 } // namespace
 
@@ -2298,7 +2336,8 @@ std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
 
 namespace {
 
-std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest) {
+std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+                              bool lengthMatters) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -2327,8 +2366,21 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const auto cfgData = buildCFG(instrs, fi.bytecodeSizeInBytes, self.version(),
                                   fi.exceptionHandlers, /*generatorResume=*/true);
 
+    const FormatVersion* format = formatForVersion(self.version());
+    const int64_t extra = format->callerExtraRegisters();
+    const int64_t thisReg = static_cast<int64_t>(fi.frameSize) - extra - 1;  // < 0: makes no calls
+    const uint32_t headerParams = fi.paramCount > 0 ? fi.paramCount - 1 : 0;  // paramCount includes `this`
+
+    std::unordered_map<uint32_t, InstrAnnot> annots;
+    annotateBuiltinArgs(cfgData, thisReg, format, annots);
+    const std::optional<uint32_t> rest = restParameter(cfgData, headerParams, format, annots);
+    // Without a rest parameter, copyRestArgs is written on top of `arguments`.
+    const bool copiesArguments = !rest && std::any_of(instrs.begin(), instrs.end(), [&](const Instruction& i) {
+        return isRestArgsCopy(i, format);
+    });
+
     auto regNames = buildRegNames(fi, instrs, !cfgData.blocks.empty() &&
-                                              cfgData.blocks[cfgData.entryId].isLoopHeader);
+                                              cfgData.blocks[cfgData.entryId].isLoopHeader, copiesArguments);
 
     // A Metro factory's parameters are (global, require, importDefault,
     // importAll, module, exports, dependencyMap).
@@ -2357,11 +2409,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         }
     }
 
-    const int64_t extra = formatForVersion(self.version())->callerExtraRegisters();
-    const int64_t thisReg = static_cast<int64_t>(fi.frameSize) - extra - 1;  // < 0: makes no calls
-
     // ---- Analysis annotations (value_flow, env_accesses, resolved_calls) ----
-    std::unordered_map<uint32_t, InstrAnnot> annots;
     {
         std::map<uint32_t, bool> esModule;
         auto isES = [&](uint32_t m) {
@@ -2423,11 +2471,12 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
         std::unordered_map<uint32_t, const Instruction*> instrAt;
         for (const auto& i : instrs) instrAt[i.offset] = &i;
-        for (const auto& iv : self.value_flow(functionIndex)) {
+        const auto values = self.value_flow(functionIndex);
+        for (const auto& iv : values) {
             auto ii = instrAt.find(iv.offset);
             if (ii == instrAt.end()) continue;
             const Instruction& instr = *ii->second;
-            InstrAnnot an;
+            InstrAnnot& an = annots[iv.offset];
             const auto written = writtenRegisters(instr);
             const bool writesOp0 = !written.empty() && !instr.operands.empty() &&
                                    isRegisterOperand(instr.operands[0]) &&
@@ -2437,6 +2486,9 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                 if (iv.operands[k] && !(k == 0 && writesOp0))
                     an.operandNames[k] = render(*iv.operands[k]);
             const std::string& mn = instr.mnemonic;
+            if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
+                iv.operands[1] && iv.operands[1]->kind == K::String)
+                an.operandNames[1] = jsStringLiteral(iv.operands[1]->name);
             if ((mn == "Call1" || mn == "Call2" || mn == "Call3" || mn == "Call4") &&
                 iv.operands.size() >= 3) {
                 const auto& callee = iv.operands[1];
@@ -2451,10 +2503,10 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             }
             if (isEnvLoad(mn) && iv.result)
                 an.loadValue = render(*iv.result);
-            annots[iv.offset] = std::move(an);
         }
         annotateObjectLiterals(self, cfgData, annots);
-        annotateCalls(cfgData, thisReg, annots);
+        annotateAccessors(cfgData, values, self.strings(), annots);
+        annotateCalls(cfgData, thisReg, fi.exceptionHandlers, annots);
         for (const auto& [off, a] : envAt) annots[off].slotName = slotName(a);
         for (const auto& rc : self.resolved_calls(functionIndex))
             if (rc.via == ResolvedCall::Via::Export) {
@@ -2471,14 +2523,14 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     std::vector<std::string> paramNames;
     // A function can read more parameters than its header counts (the step
     // function of a v98+ generator does).
-    uint32_t jsParams = fi.paramCount > 0 ? fi.paramCount - 1 : 0;  // paramCount includes `this`
+    uint32_t jsParams = rest ? *rest + 1 : headerParams;
     for (const auto& instr : instrs)
         if (const auto index = loadedParam(instr)) jsParams = std::max(jsParams, std::min(*index, 255u));
     for (uint32_t i = 0; i < jsParams; i++) paramNames.push_back(paramName(i));
 
     DecompileContext ctx{regNames, funcs, self.strings(), envSlotNames, ownEnvReg,
                          self.array_buffer(), self.obj_key_buffer(), self.obj_value_buffer(), self.bigints(), &annots,
-                         &paramNames, thisReg, formatForVersion(self.version()), {}};
+                         &paramNames, thisReg, format, {}};
     if (nest)
         ctx.closureText = [&](const Instruction& at, uint32_t child) -> std::string {
             if (!nest->inlined(child)) return "";
@@ -2488,7 +2540,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             const auto actual = self.closure_environment(functionIndex, at.offset);
             const bool differs = assumed && actual && !(*assumed == *actual);
             if (differs) nest->standsFor.push_back({*assumed, nest->actual(*actual)});
-            std::string text = decompileFunction(self, child, nest);
+            // The body of a generator is only ever called by the generator object.
+            std::string text = decompileFunction(self, child, nest, isClosureCreation(at.mnemonic));
             if (differs) nest->standsFor.pop_back();
             return text;
         };
@@ -2516,9 +2569,32 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const std::string code = structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx, isGenerator);
     if (nest) nest->active.pop_back();
 
+    std::string params;
+    bool simpleParams = true;
+    for (uint32_t i = 0; i < jsParams; i++) {
+        if (i > 0) params += ", ";
+        if (rest && i == *rest) {
+            params += "..." + paramName(i);
+            simpleParams = false;
+        } else if (i >= headerParams && lengthMatters && (nest || rest)) {
+            // A parameter from the first default value on: not counted in `length`.
+            // The body computes the actual default.
+            params += paramName(i) + " = undefined";
+            simpleParams = false;
+        } else {
+            params += paramName(i);
+        }
+    }
+
+    // "use strict" is a SyntaxError in a function with such parameters: it goes
+    // in one around it.
+    std::string strictOpen, strictClose;
     if (nest) {
         const bool strictParent = isInner && funcs[nest->active.back()].isStrictMode;
-        if (fi.isStrictMode && !strictParent) body += "  \"use strict\";\n";
+        if (fi.isStrictMode && !strictParent) {
+            if (simpleParams) body += "  \"use strict\";\n";
+            else { strictOpen = "(function() { \"use strict\"; return "; strictClose = "; })()"; }
+        }
         declared = nest->declaredBy(functionIndex);
         body += declareRegisters(instrs, regNames, thisReg);
         if (createsScopeInLoop(cfgData))
@@ -2527,15 +2603,9 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (!declared.empty()) body += "  let " + declared + ";\n";
     body += code;
 
-    std::string params;
-    for (uint32_t i = 0; i < jsParams; i++) {
-        if (i > 0) params += ", ";
-        params += paramName(i);
-    }
-
     if (isInner)
-        return std::string("function") + (isGenerator ? "*" : "") + "(" + params + ") {  // func[" +
-               std::to_string(functionIndex) + "] " + fi.name + "\n" + body + "}";
+        return strictOpen + "function" + (isGenerator ? "*" : "") + "(" + params + ") {  // func[" +
+               std::to_string(functionIndex) + "] " + fi.name + "\n" + body + "}" + strictClose;
 
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
     bool calledDirectly = false;
@@ -2555,12 +2625,12 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (moduleId >= 0) out << "// module #" << moduleId << "\n";
 
     const char* star = isGenerator ? "*" : "";
-    if (calledDirectly)
+    if (calledDirectly && strictOpen.empty())
         out << "function" << star << " " << name << "(" << params << ") {\n";
     else
-        out << "const " << name << " = function" << star << "(" << params << ") {\n";
+        out << "const " << name << " = " << strictOpen << "function" << star << "(" << params << ") {\n";
     out << body;
-    out << "}\n";
+    out << "}" << strictClose << "\n";
 
     return out.str();
 }
