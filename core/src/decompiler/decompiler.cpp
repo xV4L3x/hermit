@@ -311,10 +311,14 @@ static std::string spreadBuiltinText(const Instruction& instr, const std::string
         if (construct) return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ");";
         return dest + " = Reflect.apply(" + args[1] + ", " + args[3] + ", " + args[2] + ");";
     }
+    if (builtin == "HermesBuiltin.applyWithNewTarget" && ctx.inDerivedConstructor && args.size() >= 5)
+        return dest + " = super(..." + args[2] + ");";
     if (builtin == "HermesBuiltin.applyWithNewTarget" && args.size() >= 5)
         return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ", " + args[4] + ");";
     // applyArguments(callee, this[, newTarget]) passes on the caller's arguments.
     if (builtin == "HermesBuiltin.applyArguments" && args.size() >= 3) {
+        if (ctx.inDerivedConstructor && args.size() >= 4 && !(annot && annot->lastIsUndefined))
+            return dest + " = super(...arguments);";
         if (args.size() >= 4 && !(annot && annot->lastIsUndefined))
             return dest + " = " + args[3] + " === undefined ? Reflect.apply(" + args[1] + ", " + args[2] +
                    ", arguments) : Reflect.construct(" + args[1] + ", arguments, " + args[3] + ");";
@@ -411,6 +415,17 @@ static const char* const SPAWN_ASYNC =
     "(async function(make, self, args) { const g = make.apply(self, args); let r = g.next(); while (!r.done) { "
     "let v; try { v = await r.value; } catch (e) { r = g.throw(e); continue; } r = g.next(v); } return r.value; })";
 
+// A private name (#x) as an object, for want of the class body it belongs to: `new`
+// adds the field to an object, the rest is what it says.
+static std::string privateName(const std::string& description) {
+    std::string name = !description.empty() && description[0] == '#' ? description.substr(1) : description;
+    if (!isIdentifierName(name) || name == "constructor") name = "x";
+    name = "#" + name;
+    return "class extends (function(o) { return o; }) { " + name + "; constructor(o, v) { super(o); this." + name +
+           " = v; } static get(o) { return o." + name + "; } static set(o, v) { o." + name +
+           " = v; } static has(o) { return " + name + " in o; } }";
+}
+
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx) {
     const auto& op = instr.operands;
     const std::string& mn = instr.mnemonic;
@@ -499,6 +514,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "ToInt32" && op.size() >= 2) return reg(0) + " = " + reg(1) + " | 0;";
     if (mn == "CoerceThisNS" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
     if (mn == "AddEmptyString" && op.size() >= 2) return reg(0) + " = \"\" + " + reg(1) + ";";
+    if (mn == "ThrowIfThisInitialized" && !op.empty())
+        return "if (" + reg(0) + " !== undefined) throw new ReferenceError(\"Cannot call super constructor twice\");";
     if (mn == "ThrowIfEmpty" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
 
     // ---- Mov ----
@@ -530,6 +547,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "NewObject") return reg(0) + " = {};";
     // Like the opcode, `__proto__:` ignores a parent that is neither an object nor
     // null, where Object.create would throw.
+    if (mn == "NewObjectWithParent" && annot && annot->isThis) return reg(0) + " = this;";
     if (mn == "NewObjectWithParent" && op.size() >= 2) return reg(0) + " = {__proto__: " + reg(1) + "};";
     if (mn == "NewObjectWithBufferAndParent" && op.size() >= 2) {
         const std::string proto = reg(0) + " = {__proto__: " + reg(1);
@@ -649,6 +667,38 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "DelByVal" && op.size() >= 3)
         return reg(0) + " = delete " + reg(1) + "[" + reg(2) + "];";
 
+    // ---- Classes ----
+    if (mn == "LoadParentNoTraps" && op.size() >= 2)
+        return reg(0) + " = Object.getPrototypeOf(" + reg(1) + ");";
+    if (mn == "GetByIdWithReceiverLong" && op.size() >= 5)
+        return reg(0) + " = Reflect.get(" + reg(1) + ", " + jsStringLiteral(strAt(ctx, op[4].u32)) + ", " + reg(3) + ");";
+    if (mn == "GetByValWithReceiver" && op.size() >= 4)
+        return reg(0) + " = Reflect.get(" + reg(1) + ", " + reg(2) + ", " + reg(3) + ");";
+    if (mn == "PutByValWithReceiver" && op.size() >= 5) {
+        // As the language says: the VM throws only if the parent refuses the store,
+        // not if the receiver does.
+        const std::string set = "Reflect.set(" + reg(0) + ", " + reg(1) + ", " + reg(2) + ", " + reg(3) + ")";
+        return op[4].u32 ? "if (!" + set + ") throw new TypeError(\"Cannot assign to read-only property\");" : set + ";";
+    }
+    if (mn == "CreatePrivateName" && op.size() >= 2)
+        return reg(0) + " = " + privateName(strAt(ctx, op[1].u32)) + ";";
+    if (mn == "AddOwnPrivateBySym" && op.size() >= 3)
+        return "new " + reg(2) + "(" + reg(0) + ", " + reg(1) + ");";
+    if (mn == "GetOwnPrivateBySym" && op.size() >= 4)
+        return reg(0) + " = " + reg(3) + ".get(" + reg(1) + ");";
+    if (mn == "PutOwnPrivateBySym" && op.size() >= 4)
+        return reg(3) + ".set(" + reg(0) + ", " + reg(1) + ");";
+    if (mn == "PrivateIsIn" && op.size() >= 3)
+        return reg(0) + " = " + reg(1) + ".has(" + reg(2) + ");";
+    if (mn == "CreateThisForSuper" && !op.empty()) return reg(0) + " = undefined;";  // super() makes it
+    if (isClassCreation(mn) && op.size() > createdFunctionOperand(mn)) {
+        const uint32_t made = op[createdFunctionOperand(mn)].u32;
+        const std::string text = ctx.closureText ? ctx.closureText(instr, made) : "";
+        // The class goes last in the VM too, when it is the same register.
+        return reg(0) + " = " + (text.empty() ? funcRefName(ctx, made) : text) + ";" +
+               (op[0].u32 == op[1].u32 ? "" : " " + regName(ctx, op[1].u32) + " = " + reg(0) + ".prototype;");
+    }
+
     // ---- Calls ----
     // `args` starts with `this`. Passing it is implicit when it is undefined or
     // the object the method comes from, else it takes an explicit .call().
@@ -702,6 +752,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         if (mn.rfind("Construct", 0) == 0)
             return (annot && annot->newInto ? regName(ctx, *annot->newInto) : reg(0)) +
                    " = new " + reg(1) + "(" + list + ");";
+        if (mn == "CallWithNewTarget" && ctx.inDerivedConstructor) return reg(0) + " = super(" + list + ");";
         if (mn == "CallWithNewTarget")
             return reg(0) + " = Reflect.construct(" + reg(1) + ", [" + list + "], " + reg(2) + ");";
         const std::string callee = mn.rfind("CallDirect", 0) == 0 ? funcRefName(ctx, op[2].u32) : reg(1);
@@ -2537,8 +2588,9 @@ struct NestedScopes {
         if (root < funcs.size()) tree.insert(root);
         for (size_t i = 0; i < work.size() && work[i] < funcs.size(); i++) {
             for (const auto& instr : self.disasm(work[i]))
-                if (isClosureOrGenerator(instr.mnemonic) && instr.operands.size() >= 3) {
-                    const uint32_t child = instr.operands[2].u32;
+                if (createsFunction(instr.mnemonic) &&
+                    instr.operands.size() > createdFunctionOperand(instr.mnemonic)) {
+                    const uint32_t child = instr.operands[createdFunctionOperand(instr.mnemonic)].u32;
                     if (child < funcs.size() && tree.size() < MAX_FUNCTIONS && tree.insert(child).second)
                         work.push_back(child);
                 }
@@ -2635,7 +2687,8 @@ std::string declareRegisters(const std::vector<Instruction>& instrs,
     for (const auto& instr : instrs) {
         const std::string& mn = instr.mnemonic;
         if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") continue;
-        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) || isClosureOrGenerator(mn) ? 1 : SIZE_MAX;
+        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
+                         : createsFunction(mn) ? capturedEnvOperand(mn) : SIZE_MAX;
         for (size_t i = 0; i < instr.operands.size(); i++)
             if (i != env && isRegisterOperand(instr.operands[i])) regs.insert(instr.operands[i].u32);
         const FrameArgs args = frameArgs(instr);
@@ -2699,6 +2752,46 @@ std::string functionExpression(const FunctionInfo& fi, const std::string& params
     if ((constructs || !ownThis) && fi.name == "__proto__") key = "[\"__proto__\"]";
     const std::string value = constructs ? ": " + keyword + rest : ownThis ? rest : ": " + arrow;
     return "({" + key + value + "})" + propAccess("", fi.name);
+}
+
+// The class with this constructor. `rest`: from its parameters on.
+std::string classExpression(const FunctionInfo& fi, const std::string& heritage, const std::string& rest,
+                            const std::string& body) {
+    std::string constructor = "\n  constructor";
+    for (char c : rest) { constructor += c; if (c == '\n') constructor += "  "; }
+    const std::string text = heritage + " {" + constructor + "\n}";
+    if (fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0) return "(0, class" + text + ")";
+    // Class code is strict, where more names are reserved.
+    static const std::unordered_set<std::string> RESERVED = {
+        "eval", "arguments", "let", "static", "yield", "await", "implements", "interface", "package",
+        "private", "protected", "public"};
+    if (isValidIdentifier(fi.name) && !RESERVED.count(fi.name) && !mentions(body, fi.name))
+        return "class " + fi.name + text;
+    const std::string key = fi.name == "__proto__" ? "[\"__proto__\"]"
+                          : isIdentifierName(fi.name) ? fi.name : jsStringLiteral(fi.name);
+    return "({" + key + ": class" + text + "})" + propAccess("", fi.name);
+}
+
+// Marks the object a base class constructor starts by making as `this`.
+void annotateThis(const CFGData& cfg, const std::vector<std::string>& strings,
+                  std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    if (cfg.entryId >= cfg.blocks.size()) return;
+    std::map<uint32_t, int> held;  // 1: new.target, 2: its prototype
+    for (const auto& i : cfg.blocks[cfg.entryId].instructions) {
+        const auto& ops = i.operands;
+        auto of = [&](size_t k) { auto it = held.find(ops[k].u32); return it == held.end() ? 0 : it->second; };
+        int now = 0;
+        if (i.mnemonic == "GetNewTarget") now = 1;
+        else if (i.mnemonic.rfind("Mov", 0) == 0 && ops.size() >= 2) now = of(1);
+        else if (isGetById(i.mnemonic) && ops.size() >= 4 && of(1) == 1 && ops[3].u32 < strings.size() &&
+                 strings[ops[3].u32] == "prototype") now = 2;
+        else if (i.mnemonic == "NewObjectWithParent" && ops.size() >= 2) {
+            if (of(1) == 2) annots[i.offset].isThis = true;
+            return;
+        }
+        for (uint32_t r : writtenRegisters(i)) held[r] = 0;
+        if (now) held[ops[0].u32] = now;
+    }
 }
 
 // Hermes compiles a generator to two functions and an async function to three:
@@ -2783,9 +2876,11 @@ std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionI
 
 // `creationVisible`: false for a function that no code can see, only its calls.
 // `lowered`: `functionIndex` is the body of this generator or async function.
+// `heritage`: it is the constructor of a class, which extends this ("" if none).
 // Returns "" if it can't be written as one function.
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible = true, const LoweredParts* lowered = nullptr);
+                              bool creationVisible = true, const LoweredParts* lowered = nullptr,
+                              const std::string* heritage = nullptr);
 
 } // namespace
 
@@ -2804,7 +2899,7 @@ std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
 namespace {
 
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible, const LoweredParts* lowered) {
+                              bool creationVisible, const LoweredParts* lowered, const std::string* heritage) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -2999,9 +3094,18 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         }
         annotateObjectLiterals(self, cfgData, annots);
         annotateTemplates(cfgData, thisReg, format, annots);
-        annotateAccessors(cfgData, values, self.strings(), thisReg, format, annots);
+        // The fields of a class are defined on an object made elsewhere.
+        const std::string& own = fi.name;
+        const bool definesFields = heritage || own.rfind("<instance_members_initializer:", 0) == 0 ||
+            own.rfind("<static_elements_initializer:", 0) == 0 ||
+            std::any_of(original.begin(), original.end(), [](const Instruction& i) { return isClassCreation(i.mnemonic); });
+        annotateAccessors(cfgData, values, self.strings(), thisReg, format, definesFields, annots);
         annotateSpreads(self, cfgData, thisReg, handlersAt, annots);
         annotateCalls(cfgData, thisReg, handlersAt, annots);
+        if (heritage) {
+            if (heritage->empty()) annotateThis(cfgData, self.strings(), annots);
+            annotateConstructor(cfgData, thisReg, format, annots);
+        }
         // The body of a v98+ generator that could be rebuilt takes its parameters
         // from the call: nothing reads the ones copied for it.
         std::set<EnvKey> unread;
@@ -3039,6 +3143,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     DecompileContext ctx{regNames, funcs, self.strings_wtf8(), envSlotNames, ownEnvReg,
                          self.array_buffer(), self.obj_key_buffer(), self.obj_value_buffer(), self.bigints(), &annots,
                          &paramNames, thisReg, format, {}};
+    ctx.inDerivedConstructor = heritage && !heritage->empty();
     if (nest) ctx.resumedWithFlag = [&](uint32_t f) { return nest->resumedWithFlag.count(f) != 0; };
     if (nest)
         ctx.closureText = [&](const Instruction& at, uint32_t child) -> std::string {
@@ -3050,7 +3155,11 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             const bool differs = assumed && actual && !(*assumed == *actual);
             if (differs) nest->standsFor.push_back({*assumed, nest->actual(*actual)});
             // The body of a generator is only ever called by the generator object.
-            std::string text = decompileFunction(self, child, nest, isClosureCreation(at.mnemonic));
+            std::string heritage;
+            if (at.mnemonic.rfind("CreateDerivedClass", 0) == 0) heritage = " extends " + regName(ctx, at.operands[3].u32);
+            const bool isClass = isClassCreation(at.mnemonic);
+            std::string text = decompileFunction(self, child, nest, isClass || isClosureCreation(at.mnemonic), nullptr,
+                                                 isClass ? &heritage : nullptr);
             if (differs) nest->standsFor.pop_back();
             return text;
         };
@@ -3111,7 +3220,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     std::string strictOpen, strictClose;
     if (nest) {
         const bool strictParent = isInner && funcs[nest->active.back()].isStrictMode;
-        if (fi.isStrictMode && !strictParent) {
+        if (fi.isStrictMode && !strictParent && !heritage) {
             if (simpleParams) body += "  \"use strict\";\n";
             else { strictOpen = "(function() { \"use strict\"; return "; strictClose = "; })()"; }
         }
@@ -3129,6 +3238,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         const std::string rest = "(" + params + ") {  // func[" + std::to_string(shownIndex) + "] " +
                                  commentText(shown.name) + (lowered ? ", body in func[" + std::to_string(functionIndex) + "]" : "") +
                                  "\n" + body + "}";
+        if (heritage) return classExpression(fi, *heritage, rest, body);
         if (lowered) return strictOpen + functionExpression(shown, params, rest, body, true, keyword) + strictClose;
         if (isGenerator || !creationVisible)
             return strictOpen + keyword + rest + strictClose;

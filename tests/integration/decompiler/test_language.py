@@ -290,15 +290,14 @@ SAMPLES = {
         "async function f(a){var n=0;async function g(){n+=a;await null;return n}var r=[];for(let i=0;i<2;i++)r.push(async function(){await g();return i+n});"
         "return Promise.all(r.map(x=>x()))}",
         '4'),
+    'this before super': (
+        "function f(a){class A{} class B extends A{constructor(){try{this.x=1}catch(e){a=e.name} super()}} new B;return a}",
+        '4'),
 }
 
 # name -> HBC versions
 UNSUPPORTED = {
-    'class': (98, 99),
-    'class extends': (98, 99),
-    'class fields/private': (98, 99),
-    'class default ctor': (98, 99),
-    'computed method super': (98, 99),
+    'this before super': (98, 99),
 }
 
 

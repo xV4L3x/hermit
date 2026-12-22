@@ -34,7 +34,7 @@ bool readsRegister(const Instruction& instr, uint32_t reg, int64_t thisReg) {
     const auto written = writtenRegisters(instr);
     for (size_t i = 0; i < instr.operands.size(); ++i) {
         const Operand& op = instr.operands[i];
-        if (!isRegisterOperand(op) || op.u32 != reg) continue;
+        if (!isRegisterOperand(op) || op.u32 != reg || (i == 1 && isClassCreation(instr.mnemonic))) continue;
         if (i > 0 || written.empty() || written.front() != reg) return true;
     }
     const FrameArgs args = frameArgs(instr);
@@ -69,7 +69,7 @@ bool mayBeRead(const CFGData& cfg, const std::map<uint32_t, const BasicBlock*>& 
 
 // What a register holds, tracked within one basic block.
 struct Value {
-    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed, Global } kind = Other;
+    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed, Global, Empty } kind = Other;
     uint32_t base = 0;                   // Prop: the object's value; Constructed: its `this`
     const Instruction* source = nullptr;
     size_t at = 0;                       // position of `source` in the block
@@ -162,9 +162,14 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                             dropThis(bb, created, &instr, i + 1, reg);
                         }
                     }
+                } else if (mn == "CallWithNewTarget") {
+                    if (values[self].kind == Value::NewThis) {
+                        result.kind = Value::Constructed;
+                        result.base = self;
+                    }
                 } else if (values[self].kind == Value::Undefined) {
                     annots[instr.offset].dropThis = true;
-                } else if (!startsWith(mn, "CallDirect") && !startsWith(mn, "CallWith")) {
+                } else if (!startsWith(mn, "CallDirect")) {
                     // The method is read again at the call, which is only the same
                     // thing if nothing could have replaced it in the meantime.
                     const Value callee = values[valueOf(ops[1].u32)];
@@ -196,8 +201,12 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                 result.base = valueOf(ops[1].u32);
             } else if (mn == "GetGlobalObject") {
                 result.kind = Value::Global;
-            } else if (mn == "CreateThis" || mn == "CreateThisForNew") {
+            } else if (mn == "CreateThis" || mn == "CreateThisForNew" || mn == "CreateThisForSuper") {
                 result.kind = Value::NewThis;
+            } else if (mn == "LoadConstEmpty") {
+                result.kind = Value::Empty;
+            } else if (mn == "ThrowIfThisInitialized" && !ops.empty()) {
+                if (values[valueOf(ops[0].u32)].kind == Value::Empty) annots[instr.offset].drop = true;
             }
 
             if (startsWith(mn, "GetBy") && ops.size() >= 2 && values[valueOf(ops[1].u32)].kind != Value::Global)
@@ -206,7 +215,8 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
             if (store ? values[valueOf(ops[0].u32)].kind != Value::Fresh
                       : startsWith(mn, "Call") || startsWith(mn, "Construct") || startsWith(mn, "DelBy") ||
                         startsWith(mn, "DirectEval") || startsWith(mn, "Iterator") ||
-                        startsWith(mn, "ResumeGenerator") || mn == "ToPropertyKey")
+                        startsWith(mn, "ResumeGenerator") || mn == "ToPropertyKey" ||
+                        startsWith(mn, "CreateDerivedClass"))
                 sideEffect = i + 1;
 
             const bool copy = (mn == "Mov" || mn == "MovLong") && ops.size() >= 2;
@@ -294,6 +304,76 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
     }
 }
 
+void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
+                         std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    std::map<uint32_t, const BasicBlock*> blocks;
+    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    auto annotOf = [&](const Instruction& i) {
+        auto it = annots.find(i.offset);
+        return it == annots.end() ? nullptr : &it->second;
+    };
+    // Whether what is written for `i` reads the register.
+    auto reads = [&](const Instruction& i, uint32_t reg) {
+        const InstrAnnot* a = annotOf(i);
+        if (a && (a->drop || a->isThis)) return false;
+        const std::string& mn = i.mnemonic;
+        const int64_t argument = thisReg - static_cast<int64_t>(reg);  // 0: `this`
+        if (mn == "CreateThisForSuper") return false;
+        if (mn == "SelectObject" && a && a->selectsNew) return i.operands[2].u32 == reg;
+        if (mn == "CallWithNewTarget") return argument > 0 && argument < static_cast<int64_t>(i.operands[3].u32);
+        const std::string builtin = calledBuiltin(i, format);
+        if (builtin == "HermesBuiltin.applyArguments") return false;
+        if (builtin == "HermesBuiltin.applyWithNewTarget") return argument == 2;
+        if (!builtin.empty() && argument == 0) return false;
+        return readsRegister(i, reg, thisReg);
+    };
+    auto isRead = [&](const BasicBlock& block, size_t from, uint32_t reg) {
+        std::set<uint32_t> seen;
+        std::vector<std::pair<const BasicBlock*, size_t>> work{{&block, from}};
+        while (!work.empty()) {
+            const auto [bb, start] = work.back();
+            work.pop_back();
+            bool overwritten = false;
+            for (size_t k = start; k < bb->instructions.size() && !overwritten; k++) {
+                if (reads(bb->instructions[k], reg)) return true;
+                const auto w = writtenRegisters(bb->instructions[k]);
+                overwritten = std::find(w.begin(), w.end(), reg) != w.end();
+            }
+            if (overwritten) continue;
+            for (const auto& e : bb->successors) {
+                auto it = blocks.find(e.targetId);
+                if (it != blocks.end() && seen.insert(e.targetId).second) work.push_back({it->second, 0});
+            }
+        }
+        return false;
+    };
+    std::set<uint32_t> prototypeReads;  // of new.target
+    for (const auto& bb : cfg.blocks) {
+        std::set<uint32_t> newTarget;
+        for (const auto& i : bb.instructions) {
+            if (isGetById(i.mnemonic) && newTarget.count(i.operands[1].u32)) prototypeReads.insert(i.offset);
+            const bool copy = startsWith(i.mnemonic, "Mov") && newTarget.count(i.operands[1].u32);
+            for (uint32_t r : writtenRegisters(i)) newTarget.erase(r);
+            if (i.mnemonic == "GetNewTarget" || copy) newTarget.insert(i.operands[0].u32);
+        }
+    }
+    const bool usesThis = std::any_of(annots.begin(), annots.end(), [](const auto& a) { return a.second.isThis; });
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& bb : cfg.blocks)
+            for (size_t k = 0; k < bb.instructions.size(); k++) {
+                const Instruction& i = bb.instructions[k];
+                const std::string& mn = i.mnemonic;
+                if (const InstrAnnot* a = annotOf(i); a && a->drop) continue;
+                if (mn != "GetNewTarget" && mn != "LoadParentNoTraps" && mn != "CreateThisForSuper" &&
+                    mn != "LoadConstEmpty" && !startsWith(mn, "Mov") && !isEnvLoad(mn) &&
+                    !(usesThis && prototypeReads.count(i.offset))) continue;
+                if (isRead(bb, k + 1, i.operands[0].u32)) continue;
+                annots[i.offset].drop = changed = true;
+            }
+    }
+}
+
 bool isAccessorDefinition(const std::string& mn) {
     return mn == "PutOwnGetterSetterByVal" || mn == "DefineOwnGetterSetterByVal";
 }
@@ -333,7 +413,7 @@ bool isRestArgsCopy(const Instruction& instr, const FormatVersion* format) {
 
 void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& values,
                        const std::vector<std::string>& strings, int64_t thisReg,
-                       const FormatVersion* format,
+                       const FormatVersion* format, bool definesFields,
                        std::unordered_map<uint32_t, InstrAnnot>& annots) {
     using Kind = AbstractValue::Kind;
     auto hasParent = [](const std::string& mn) {
@@ -389,7 +469,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
             any |= ownStore(i).maybeProto;
             if (startsWith(i.mnemonic, "NewArray")) arrays.insert(i.offset);
         }
-    if (!any && !accessors) return;
+    if (!any && !accessors && !definesFields) return;
 
     // nullopt in a key set: some accessor whose name is not known.
     using Keys = std::set<std::optional<std::string>>;
@@ -458,7 +538,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
                 auto obj = st.holds.find(i.operands[0].u32);
                 // An object of unknown origin may be a literal started before a
                 // `yield`: the generator (v98+) reloads it from its environment.
-                bool hit = accessors || store.maybeProto;
+                bool hit = accessors || store.maybeProto || definesFields;
                 if (obj != st.holds.end()) {
                     auto keys = st.accessors.find(obj->second);
                     hit = (store.maybeProto && !arrays.count(obj->second)) ||

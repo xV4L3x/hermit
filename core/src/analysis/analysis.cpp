@@ -228,7 +228,9 @@ std::vector<CallSite> computeCallGraph(const HBCFile& self) {
         "CreateClosure",              "CreateClosureLongIndex",
         "CreateGeneratorClosure",     "CreateGeneratorClosureLongIndex",
         "CreateAsyncClosure",         "CreateAsyncClosureLongIndex",
-        "CreateGenerator",            "CreateGeneratorLongIndex"
+        "CreateGenerator",            "CreateGeneratorLongIndex",
+        "CreateBaseClass",            "CreateBaseClassLongIndex",
+        "CreateDerivedClass",         "CreateDerivedClassLongIndex"
     };
     static const std::unordered_set<std::string> INDIRECT = {
         "Call", "Call1", "Call2", "Call3", "Call4", "CallLong",
@@ -243,7 +245,7 @@ std::vector<CallSite> computeCallGraph(const HBCFile& self) {
     forEachInstruction(self, [&](const FunctionInfo& func, const Instruction& instr) {
         const bool isDirect = DIRECT_CALL.count(instr.mnemonic) > 0;
         if ((isDirect || STATIC_REF.count(instr.mnemonic)) && instr.operands.size() >= 3) {
-            const uint32_t calleeIdx = instr.operands[2].u32;
+            const uint32_t calleeIdx = instr.operands[createdFunctionOperand(instr.mnemonic)].u32;
             if (calleeIdx < functionCount)
                 result.push_back({func.index, calleeIdx, instr.offset, isDirect, instr.mnemonic});
         } else if (INDIRECT.count(instr.mnemonic)) {

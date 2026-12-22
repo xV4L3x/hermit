@@ -84,7 +84,7 @@ bool joinEnv(EnvState& into, const EnvState& from) {
 }
 
 bool isRelevant(const std::string& mn) {
-    return isClosureOrGenerator(mn) || isEnvLoad(mn) || isEnvStore(mn) ||
+    return createsFunction(mn) || isEnvLoad(mn) || isEnvStore(mn) ||
            createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment" ||
            mn == "GetClosureEnvironment";
 }
@@ -114,8 +114,8 @@ void applyEnv(const Instruction& instr, EnvState& st) {
     } else if (mn == "GetClosureEnvironment" && ops.size() >= 2) {
         auto it = st.find(ops[1].u32);
         if (it != st.end() && it->second.ofClosure) { v = it->second; v->markClosure(false); }
-    } else if (isClosureCreation(mn) && ops.size() >= 2) {
-        auto it = st.find(ops[1].u32);
+    } else if ((isClosureCreation(mn) || isClassCreation(mn)) && ops.size() > capturedEnvOperand(mn)) {
+        auto it = st.find(ops[capturedEnvOperand(mn)].u32);
         if (it != st.end() && !it->second.ofClosure) { v = it->second; v->markClosure(true); }
     } else if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
         auto it = st.find(ops[1].u32);
@@ -175,8 +175,9 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
                 const bool inner = parent && !(ref && ref->kind == EnvRef::Kind::Captured &&
                                                ref->value == 0 && ref->up == 0);
                 facts.ownEnvs.push_back({instr.offset, inner, ref});
-            } else if (isClosureOrGenerator(mn) && ops.size() >= 3) {
-                facts.closures.push_back({instr.offset, ops[2].u32, lookup(st, ops[1])});
+            } else if (createsFunction(mn) && ops.size() > createdFunctionOperand(mn)) {
+                facts.closures.push_back({instr.offset, ops[createdFunctionOperand(mn)].u32,
+                                          lookup(st, ops[capturedEnvOperand(mn)])});
             } else if (isEnvLoad(mn) && ops.size() >= 3) {
                 facts.accesses.push_back({instr.offset, false, ops[2].u32, lookup(st, ops[1]), std::nullopt});
             } else if (isEnvStore(mn) && ops.size() >= 3) {

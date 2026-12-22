@@ -285,6 +285,153 @@ GENERATOR_SAMPLES = {
         " catch (e) { log.push('c', e.message || e); } finally { log.push('f'); } } })(); }); }", ["0", "1", "3"]),
 }
 
+# Classes exist from v98 on. What a constructor and the setters see goes to `log`.
+CLASS_BASE = """
+var log;
+var P = class P {
+  constructor(x, y) { log.push('P', x, y, arguments.length, new.target.name); this.x = x; }
+  m() { return 'Pm' + this.x; }
+  get p() { return 'Pp' + this.x; }
+  set p(v) { log.push('Pset', v); }
+  set f(v) { log.push('fset', v); }
+  static inc(v) { return 'inc' + v + this.name; }
+  static set sf(v) { log.push('sfset', v); }
+}
+function logged(body) {
+  log = [];
+  var result;
+  try { result = String(body()); } catch (e) { result = 'threw ' + e.constructor.name + ' ' + e.message; }
+  return [result, log.join()];
+}
+"""
+CLASS_SAMPLES = {
+    "name_len_desc": (
+        "class Z { constructor(a,b=1,c){} m(a,b){} static s(){} get g(){return 1} static m2(){} } return "
+        "[Z.name,Z.length,Object.getOwnPropertyNames(Z).join(),Object.getOwnPropertyNames(Z.prototype).join(),JSON.stringify(Object.getOwnPropertyDescriptor(Z,'prototype')),Object.keys(Z).join(),Z.prototype.m.name,typeof "
+        "Z]"),
+    "no_new": (
+        "class Z extends P {} try { Z(1) } catch(e) { return e.constructor.name }"),
+    "base_no_new": (
+        "class Z { constructor(){ log.push('ran') } } try { Z(1) } catch(e) { return e.constructor.name }"),
+    "method_not_ctor": (
+        "class Z { m(){} static s(){} } var r=[]; for (var q of [Z.prototype.m, Z.s]) try { new q; "
+        "r.push('ok') } catch(e) { r.push(e.constructor.name) } return r"),
+    "fields_define": (
+        "class Z extends P { f=1; g; static sf=2; ['c'+a]=3; 5=6; 'x y'=7; __proto__ = 8 } var z=new Z(a); "
+        "return [JSON.stringify(z),Object.keys(z).join(),Z.sf,Object.keys(Z).join(),'g' in "
+        "z,Object.getPrototypeOf(z)===Z.prototype]"),
+    "field_order": (
+        "class Z extends P { a1=(log.push('a1'),this.x); constructor(q){ log.push('pre'); super(q,2); "
+        "log.push('post',this.a1); } b1=log.push('b1'); static s1=log.push('s1'); static { "
+        "log.push('blk',this.s1); } static s2=log.push('s2'); } return new Z(a).a1"),
+    "arrow_field": (
+        "class Z extends P { h=()=>this.x+super.m(); } var z=new Z(3); return z.h.call(null)"),
+    "private_all": (
+        "class Z { #p=a; #m(v){return [this.#p,v].join()} get #g(){return this.#p*2} set #g(v){this.#p=v} "
+        "static #s=9; static #t(){return Z.#s++} t(o){ this.#g=5; this.#p++; return "
+        "[this.#p,this.#m(1),this.#g,Z.#t(),Z.#t(),#p in this,#p in o,#m in o] } r(o){return o.#p} "
+        "w(o){o.#p=1} c(o){return o.#m()} } var z=new Z,r=[z.t({})]; for (var q of ['r','w','c']) try { "
+        "z[q]({}); r.push('ok') } catch(e) { r.push(e.constructor.name) } try { z.t(1) } catch(e) { "
+        "r.push(e.constructor.name) } return JSON.stringify(r)"),
+    "private_twice": (
+        "class R { constructor(o){ return o } } class Z extends R { #p=1; static g(o){return o.#p} } var "
+        "o={}; new Z(o); try { new Z(o); return 'ok' } catch(e) { return [e.constructor.name,Z.g(o)] }"),
+    "private_frozen": (
+        "class R { constructor(o){ return o } } class Z extends R { #p=1; static g(o){return ++o.#p} } var "
+        "o=Object.freeze({}); try { new Z(o); return Z.g(o) } catch(e) { return e.constructor.name }"),
+    "private_same_name": (
+        "class Y { #p=1; g(){return this.#p} } class Z { #p=2; g(){return this.#p} h(o){return #p in o} } "
+        "return [new Y().g(),new Z().g(),new Z().h(new Y)]"),
+    "super_all": (
+        "class Z extends P { t(){ super.p=4; super.zz=5; super['q'+a]=6; return "
+        "[super.p,super['m'](),super.nope,this.zz,this['q'+a],Object.keys(this).join()] } static u(){ return "
+        "super.inc(2) } get p(){ return 'Z'+super.p } } return JSON.stringify([new Z(1).t(),Z.u(),new "
+        "Z(2).p])"),
+    "super_arrow": (
+        "class Z extends P { constructor(...r){ var g=()=>super(...r); if(a) g(); else super(a,1); "
+        "this.q=new.target===Z; } } return JSON.stringify([new Z(1,2,3)])"),
+    "super_twice": (
+        "class Z extends P { constructor(){ super(1); try { super(2) } catch(e) { "
+        "log.push(e.constructor.name) } } } return new Z().x"),
+    "super_twice_arrow": (
+        "class Z extends P { constructor(){ var g=()=>super(1); g(); try { g() } catch(e) { "
+        "log.push(e.constructor.name) } } } return new Z().x"),
+    "no_super": (
+        "class Z extends P { constructor(){ log.push(1) } } try { new Z; return 'ok' } catch(e) { return "
+        "e.constructor.name }"),
+    "return_obj": (
+        "class Z extends P { constructor(){ if(a) return {k:1}; super(3) } } return JSON.stringify(new Z)"),
+    "return_prim": (
+        "class Z extends P { constructor(){ super(3); return a } } try { return JSON.stringify(new Z) } "
+        "catch(e) { return e.constructor.name }"),
+    "base_return": (
+        "class Z { constructor(){ this.k=1; return a } } class Y { constructor(){ this.k=1; return {j:a} } } "
+        "return JSON.stringify([new Z,new Y])"),
+    "extends_null": (
+        "class Z extends null { static x=1; } try { new Z } catch(e) { log.push(e.constructor.name) } return "
+        "[Object.getPrototypeOf(Z.prototype),Z.x]"),
+    "extends_expr": (
+        "var K=[P]; class Z extends (log.push('h'),K[0]) { } return [new Z(a) instanceof "
+        "P,Object.getPrototypeOf(Z)===P]"),
+    "extends_bad": (
+        "try { class Z extends a { } } catch(e) { return e.constructor.name }"),
+    "extends_Array_Error": (
+        "class Z extends Array { constructor(){ super(1,2); this.push(3) } sum(){return "
+        "this.reduce((x,y)=>x+y)} } class E extends Error { constructor(m){ super(m); this.name='E' } } var "
+        "e=new E('hi'); return [new Z().sum(),new Z().length,new Z().map(x=>x*2) instanceof Z,e instanceof "
+        "E,String(e),e.message]"),
+    "extends_fn": (
+        "function F(q){ this.w=q } F.prototype.r=function(){return this.w}; class Z extends F { "
+        "constructor(){ super(a) } } return new Z().r()"),
+    "new_target_proto": (
+        "class Z { constructor(){ return {__proto__:new.target.prototype, a:1} } m(){return 'm'} } class Y "
+        "extends Z {} return [new Y().m(),new Y() instanceof Y]"),
+    "expr_names": (
+        "var Z=class{static n=this.name}, Y=class Q{z(){return Q}}, X=(0,class{}); return [Z.n,Z.name,new "
+        "Y().z()===Y,Y.name,X.name]"),
+    "static_name": (
+        "class Z { static name(){return 'nm'} } class Y { static name='yy' } return [Z.name(),Y.name]"),
+    "computed_methods": (
+        "var s=Symbol('sy'); class Z { ['m'+a](){return 1} get ['g'+a](){return 2} [s](){return 3} *gen(){ "
+        "yield* [1,2] } async am(){} } var z=new Z; return "
+        "[z['m'+a](),z['g'+a],z[s](),Z.prototype[s].name,Z.prototype['m'+a].name,Object.getOwnPropertyDescriptor(Z.prototype,'g'+a).get.name,[...z.gen()].join(),z.am() "
+        "instanceof Promise]"),
+    "object_super": (
+        "var o={ __proto__:P.prototype, x:7, t(){ return [super.m(),super.p].join() }, get p(){return "
+        "'o'+super.p} }; return [o.t(),o.p]"),
+    "nested_classes": (
+        "class Z { #p=a; k(){ var self=this; return class Y { #p=2; both(){ return this.#p } } } } return "
+        "new (new Z().k())().both()"),
+    "loop_classes": (
+        "var r=[]; for (let i=0;i<3;i++) r.push(class Z { static v=i; #q=i; g(){return this.#q} }); return "
+        "r.map(k=>[k.v,new k().g()].join('')).join()"),
+    "try_finally": (
+        "class Z extends P { constructor(){ try { super(1); if(a) return; } finally { log.push('fin') } } } "
+        "return new Z().x"),
+    "tdz": (
+        "try { var r=Z.name; class Z {} return r } catch(e) { return e.constructor.name }"),
+    "self_in_static": (
+        "class Z { static me=Z; static k=new Z(); v=3 } return [Z.me===Z,Z.k.v]"),
+    "many_args": (
+        "class Z extends P { constructor(){ super(1,2,3,4,5,...[6,7]) } } class Y extends P { "
+        "constructor(a=1,...r){ super(a?r.length:0,a) } } new Z; return new Y(1,2,3).x"),
+    "default_ctor_args": (
+        "class Z extends P {} class Y extends Z { k=1 } return JSON.stringify(new Y(1,2,3))"),
+    "getter_in_proto": (
+        "class Z extends P { get p(){return 1} static get q(){return 2} static set q(v){log.push(v)} } "
+        "Z.q=5; return [Z.q,new Z(1).p,Object.getOwnPropertyDescriptor(Z,'q').enumerable]"),
+    "ctor_closure_this": (
+        "class Z { constructor(){ this.f=()=>this; } } class Y extends P { constructor(){ super(1); "
+        "this.f=()=>[this.x,new.target===Y] } } var z=new Z; return [z.f()===z,new Y().f()].join()"),
+    "cond_super": (
+        "class Z extends P { constructor(q){ q ? super(q) : super(0,q); } } return [new Z(1).x,new Z(0).x]"),
+    "super_in_loop": (
+        "class Z extends P { constructor(){ for (var i=0;i<3;i++) if (i==1) super(i); } } return new Z().x"),
+    "async_gen_super": (
+        "class Z extends P { *g(){ yield super.m(); yield this.x } async h(){ log.push(await super.m()) } } "
+        "var z=new Z(4); z.h(); return [...z.g()]"),
+}
+
 # Array destructuring has no loop: the iterator calls are spelled out.
 DESTRUCTURING_SAMPLES = {
     "defaults_and_holes": _logged("var [a, , b = 7, c = 8] = It(log, [1, 2, undefined], mode); return [a, b, c];"),
@@ -571,6 +718,52 @@ def test_generator(version, sample, opt, tmp_path):
     code = _check(version, opt, *GENERATOR_SAMPLES[sample], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
     # Not as the state machine v98+ compiles it to.
     assert "function*" in code and "yield" in code and "(step)" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", CLASS_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_class(version, sample, opt, tmp_path):
+    if version == 98 and sample == "object_super":
+        pytest.skip("the compiler of v98 crashes on `super` in an object literal")
+    source = f"function f(a) {{ return logged(function () {{ {CLASS_SAMPLES[sample]} }}); }}"
+    code = _check(version, opt, source, ["0", "1", "2"], tmp_path, nested=True, prelude=CLASS_BASE)
+    _no_vm_helpers(code)
+    raw = r"/\* (Create|LoadParent|CallWith|Private|\w+PrivateBySym|\w+WithReceiver|ThrowIf)\w*"
+    assert not re.search(raw, code), code
+
+
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_yield_star_after_a_folded_test(version, tmp_path):
+    """v98 -O moves what is left of `n instanceof K` ahead of the dispatch of the generator."""
+    source = """function f(a) { return drive(function (log) { return (function* () {
+      try {
+        var C = class C extends (log.push('h'), Object) { constructor() { return 'x'; } };
+        var n = new C();
+        log.push(n instanceof C);
+      } catch (e) { log.push(yield* It(log, [1], a)); }
+    })(); }); }"""
+    code = _check(version, "-O", source, ["0", "1"], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
+    assert "yield*" in code and "HermesBuiltin" not in code, code
+
+
+@pytest.mark.skipif(_hermes(99) is None, reason="no hermes for HBC 99")
+def test_class_is_written_as_one(tmp_path):
+    source = """function f(a) {
+      class A { constructor(x) { this.x = x; } }
+      class B extends A { #p = 1; constructor(...r) { super(...r, 2); this.y = this.#p; } }
+      return new B(a);
+    }"""
+    exe = _hermes(99)
+    code = _decompile(exe, source, "-O", tmp_path, nested=True)
+    assert re.search(r"= class A \{\s+constructor\(param_0\)", code), code
+    assert re.search(r"= class B extends r\d+ \{\s+constructor\(\.\.\.param_0\)", code), code
+    assert "super(..." in code and "#p" in code and "new.target" not in code, code
+
+    f = _libhbc.HBCFile.open(str(tmp_path / "sample.hbc"))
+    names = [fn.name for fn in f.functions()]
+    created = {names[site.callee_index] for site in f.call_graph() if site.mnemonic.endswith("Class")}
+    assert created == {"A", "B"}
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

@@ -180,7 +180,8 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
         return std::nullopt;
     }
 
-    if (isClosureCreation(mn) && ops.size() >= 3) return make(VKind::Closure, ops[2].u32);
+    if ((isClosureCreation(mn) || isClassCreation(mn)) && ops.size() > createdFunctionOperand(mn))
+        return make(VKind::Closure, ops[createdFunctionOperand(mn)].u32);
     if (mn == "NewObject" || mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") {
         V v = make(VKind::Object, instr.offset);
         v.number = c.function;

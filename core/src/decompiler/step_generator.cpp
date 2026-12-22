@@ -181,7 +181,7 @@ protected:
                isEnvStore(m) || m == "StrictEq" || m == "StrictNeq" || m == "GetGlobalObject" ||
                m == "GetBuiltinClosure" ||
                m == "GetParentEnvironment" || m == "GetEnvironment" || m == "GetClosureEnvironment" ||
-               m == "Catch" || m == "ProfilePoint" || m == "Unreachable" || m == "NewObjectWithBuffer" ||
+               m == "Catch" || m == "SelectObject" || m == "ProfilePoint" || m == "Unreachable" || m == "NewObjectWithBuffer" ||
                m == "NewObjectWithBufferLong" || m.rfind("PutOwnBySlotIdx", 0) == 0;
     }
 
@@ -215,7 +215,8 @@ protected:
         const std::string& mn = i.mnemonic;
         if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") return out;
         // Environments aren't kept in registers here: see run().
-        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) || isClosureOrGenerator(mn) ? 1 : SIZE_MAX;
+        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
+                         : createsFunction(mn) ? capturedEnvOperand(mn) : SIZE_MAX;
         const bool writes = !writtenRegisters(i).empty();
         for (size_t k = writes ? 1 : 0; k < i.operands.size(); k++)
             if (k != env && isRegisterOperand(i.operands[k])) out.push_back(i.operands[k].u32);
@@ -227,7 +228,7 @@ protected:
 
     bool isRemovable(const Instruction& i) const {
         return constantAt_.count(i.offset) || isMove(i.mnemonic) || i.mnemonic.rfind("LoadConst", 0) == 0 || i.mnemonic == "GetGlobalObject" ||
-               i.mnemonic == "GetBuiltinClosure" || i.mnemonic.rfind("LoadParam", 0) == 0 || i.mnemonic == "StrictEq" || i.mnemonic == "StrictNeq";
+               i.mnemonic == "GetBuiltinClosure" || i.mnemonic.rfind("LoadParam", 0) == 0 || i.mnemonic == "SelectObject" || i.mnemonic == "StrictEq" || i.mnemonic == "StrictNeq";
     }
 
     // Drops the constants reloaded after a yield, then what nobody reads.

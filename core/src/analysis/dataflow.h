@@ -34,7 +34,7 @@ inline bool firstRegisterIsRead(const std::string& mn) {
     return mn.rfind("Put", 0) == 0 || mn.rfind("TryPut", 0) == 0 ||
            mn.rfind("DefineOwn", 0) == 0 || mn == "UIntSwitchImm" || mn == "StringSwitchImm" ||
            mn.rfind("Store", 0) == 0 || mn.rfind("J", 0) == 0 ||
-           mn == "Ret" || mn == "Throw" || mn == "SwitchImm" || mn == "IteratorClose";
+           mn == "Ret" || mn == "Throw" || mn == "AddOwnPrivateBySym" || mn == "ThrowIfThisInitialized" || mn == "SwitchImm" || mn == "IteratorClose";
 }
 
 inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
@@ -48,6 +48,7 @@ inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
     add(0);
     if (mn == "GetPNameList") { add(2); add(3); }
     else if (mn == "GetNextPName") { add(3); }
+    else if (mn.rfind("CreateBaseClass", 0) == 0 || mn.rfind("CreateDerivedClass", 0) == 0) { add(1); }
     else if (mn == "ResumeGenerator" || mn == "YieldStar" || mn == "IteratorBegin" || mn == "IteratorNext") { add(1); }
     return out;
 }

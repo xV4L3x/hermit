@@ -53,6 +53,7 @@ struct InstrAnnot {
     bool dropThis   = false;  // `this` is undefined -> f(args)
     bool methodCall = false;  // Call1-4: `this` is the callee's base -> base.m(args)
     std::optional<uint32_t> methodId;    // string id: the callee is `this`.<methodId>
+    bool isThis     = false;  // NewObjectWithParent: `this` of a base class constructor
     bool selectsNew = false;  // SelectObject after `new`: a plain copy of its result
     std::optional<uint32_t> newInto;     // Construct: register that gets the new object
     bool drop       = false;  // the instruction has no effect of its own in JS
@@ -116,6 +117,8 @@ struct DecompileContext {
     // Whether the body of this generator function is resumed with [value, returning]
     // (see structureCFG). Unset: never.
     std::function<bool(uint32_t)> resumedWithFlag;
+    // The body is written as the constructor of `class ... extends`: `super(...)` works.
+    bool inDerivedConstructor = false;
 };
 
 // One leaf (non control-flow) instruction as a line of pseudo-JS; also Ret and

@@ -45,14 +45,19 @@ bool isRestArgsCopy(const Instruction& instr, const FormatVersion* format);
 // Name of the builtin a CallBuiltin* calls, "" for any other instruction.
 std::string calledBuiltin(const Instruction& instr, const FormatVersion* format);
 
+// Marks what is left without a use in a class constructor written with `this` and
+// `super(...)`: these take new.target and the parent class by themselves.
+void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
+                         std::unordered_map<uint32_t, InstrAnnot>& annots);
+
 // Marks which accessors a definition sets, and the own property stores that can
 // hit an accessor of the same object, or an inherited one (`__proto__`
 // included): a plain assignment would call the setter instead of defining the
-// property. Needs the property names found by annotateObjectLiterals(), and
+// property. `definesFields`: any object not made here can have one. Needs the property names found by annotateObjectLiterals(), and
 // annotateBuiltinArgs().
 void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& values,
                        const std::vector<std::string>& strings, int64_t thisReg,
-                       const FormatVersion* format,
+                       const FormatVersion* format, bool definesFields,
                        std::unordered_map<uint32_t, InstrAnnot>& annots);
 
 // Finds the spreads that can be written as such: `[x, ...a]`, `f(x, ...a)`,

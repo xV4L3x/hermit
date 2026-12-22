@@ -30,6 +30,22 @@ inline bool isClosureOrGenerator(const std::string& mn) {
            mn == "CreateGenerator" || mn == "CreateGeneratorLongIndex";
 }
 
+// `class` (v98+): makes the constructor and its `.prototype`, in two registers.
+inline bool isClassCreation(const std::string& mn) {
+    return mn == "CreateBaseClass" || mn == "CreateBaseClassLongIndex" ||
+           mn == "CreateDerivedClass" || mn == "CreateDerivedClassLongIndex";
+}
+
+// Anything that makes a function object, and which operands of it are the function
+// and the environment it captures.
+inline bool createsFunction(const std::string& mn) {
+    return isClosureOrGenerator(mn) || isClassCreation(mn);
+}
+inline size_t createdFunctionOperand(const std::string& mn) {
+    return !isClassCreation(mn) ? 2 : mn.rfind("CreateBase", 0) == 0 ? 3 : 4;
+}
+inline size_t capturedEnvOperand(const std::string& mn) { return isClassCreation(mn) ? 2 : 1; }
+
 inline bool isEnvLoad(const std::string& mn) {
     return mn == "LoadFromEnvironment" || mn == "LoadFromEnvironmentL";
 }

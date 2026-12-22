@@ -101,6 +101,12 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   Closures keep their `name`, and arrows and methods refuse `new` as they did.
   `tests/integration/decompiler/test_language.py` runs one program per language
   construct; its `UNSUPPORTED` list is what is left to do.
+- **[done]** Classes (v98/v99): `class A extends B`, `super(...)`, `super.x`, fields,
+  static blocks and private names. The constructor is written in the class; methods and
+  fields are defined on it afterwards, as the bytecode does. `super.x` outside a class
+  body becomes `Reflect.get` / `Reflect.set`, and a private name a small class that
+  adds, reads and tests it. Remaining: members in the class body, and the
+  `ReferenceError` for `this` read before `super()`, which is not checked.
 - **[done]** `B24` object literal accessors, computed keys included
   (`PutOwnGetterSetterByVal`, `DefineOwnGetterSetterByVal`, `ToPropertyKey`), as
   `Object.defineProperty` calls that set only the accessor being defined. Own
@@ -111,8 +117,7 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
 - **[done]** Spread and object rest: `[x, ...a]`, `f(...a)`, `o.m(...a)`,
   `new C(...a)`, `{...o}` when the array or object is built in one basic block;
   otherwise `Reflect.apply` / `Reflect.construct` and explicit stores. Remaining:
-  tagged templates, `class` and `yield*` still call VM builtins, and object rest
-  is spelled out instead of `{a, ...rest} = o`.
+  object rest is spelled out instead of `{a, ...rest} = o`.
 - **[planned]** `B53` build a JavaScript AST instead of text, to clean the code up
   before it is printed. Today each instruction becomes a string and the structurer
   concatenates strings, so nothing can be simplified afterwards. The AST is built
