@@ -528,6 +528,8 @@ public:
     const std::vector<StringXRef>&   string_xrefs()                 const;
     const StringXRef*                string_xref(uint32_t stringIndex) const;
     const std::vector<CallSite>&     call_graph()                   const;
+    // Whether a CallDirect* names this function.
+    bool                             called_directly(uint32_t functionIndex) const;
     const std::vector<MetroModule>&   recover_modules()              const;
     // Metro entry points: the module ids passed to `__r(id)` in the global
     // function, in call order (empty if the file is not a Metro bundle).

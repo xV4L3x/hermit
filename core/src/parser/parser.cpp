@@ -57,6 +57,7 @@ struct HBCFile::Impl {
     mutable std::optional<std::vector<StringKind>>   kinds;
     mutable std::optional<std::vector<StringEntry>>  stringEntries;
     mutable std::optional<std::vector<CallSite>>     callGraph;
+    mutable std::optional<std::set<uint32_t>>        directCallees;
     mutable std::optional<MetroModules>              modules;
     mutable std::optional<EnvModel>                  envModel;
     mutable std::optional<std::vector<int64_t>>      functionGroups;
@@ -224,6 +225,15 @@ const std::vector<CallSite>& HBCFile::call_graph() const {
     if (!impl_->callGraph)
         impl_->callGraph = computeCallGraph(*this);
     return *impl_->callGraph;
+}
+
+bool HBCFile::called_directly(uint32_t functionIndex) const {
+    if (!impl_->directCallees) {
+        impl_->directCallees.emplace();
+        for (const auto& cs : call_graph())
+            if (cs.isDirect) impl_->directCallees->insert(cs.calleeIndex);
+    }
+    return impl_->directCallees->count(functionIndex) != 0;
 }
 
 const std::vector<StringXRef>& HBCFile::string_xrefs() const {

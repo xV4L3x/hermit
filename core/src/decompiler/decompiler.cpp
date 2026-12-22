@@ -3253,9 +3253,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     }
 
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
-    bool calledDirectly = false;
-    for (const auto& cs : self.call_graph())
-        if (cs.calleeIndex == shownIndex && cs.isDirect) { calledDirectly = true; break; }
+    const bool calledDirectly = self.called_directly(shownIndex);
 
     int32_t moduleId = -1;
     for (const auto& mod : self.recover_modules())
