@@ -323,6 +323,11 @@ class Generator:
         if self.in_generator == "await":
             value = self.rnd.choice(["{}"] * 5 + ["Promise.reject({})", "Promise.resolve({})",
                                                   "{{then: function (r) {{ log.push('then'); r({}); }}}}"]).format(value)
+        elif self.rnd.random() < .3:
+            mode = self.rnd.randint(0, 3)
+            return "yield* " + self.rnd.choice([f"It(log, [{value}, 2], {mode})", f"[{value}]", "''", value,
+                                                "(function* () { try { log.push(J(yield %s)); return 5; } "
+                                                "finally { log.push('inner'); } })()" % value])
         return f"{self.in_generator} {value}"
 
     def guarded_yield(self, names, depth, i):
