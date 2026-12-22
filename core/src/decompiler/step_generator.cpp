@@ -244,6 +244,18 @@ protected:
     // Whether it gives the same value each time step() runs it.
     bool isReload(const Instruction& i) const { return isConstantLoad(i) || constantAt_.count(i.offset); }
 
+    // The instruction whose result `r` holds before the one at `end`. With more than
+    // 256 registers there are copies in between.
+    static std::optional<size_t> madeAt(const std::vector<Instruction>& code, size_t end, uint32_t r) {
+        for (size_t k = end; k-- > 0;) {
+            const auto w = writtenRegisters(code[k]);
+            if (std::find(w.begin(), w.end(), r) == w.end()) continue;
+            if (!isMove(code[k].mnemonic)) return k;
+            r = code[k].operands.at(1).u32;
+        }
+        return std::nullopt;
+    }
+
     // Drops what can't be reached any more.
     void prune() {
         std::vector<bool> seen(out_.size(), false);
@@ -285,12 +297,11 @@ protected:
         return yields(o) && std::any_of(o.code.begin(), o.code.end(), [&](const Instruction& i) {
             return calls(i, "HermesBuiltin.generatorSetDelegated") || i.mnemonic == "SetDelegated"; });
     }
-    static size_t lastWrite(const std::vector<Instruction>& code, size_t before, uint32_t r) {
-        for (size_t k = before; k-- > 0;) {
-            const auto w = writtenRegisters(code[k]);
-            if (std::find(w.begin(), w.end(), r) != w.end()) return k;
-        }
-        throw GiveUp{};
+    // The instruction before `before` that computes what `r` holds there.
+    static size_t computedAt(const std::vector<Instruction>& code, size_t before, uint32_t r) {
+        const auto k = madeAt(code, before, r);
+        if (!k) throw GiveUp{};
+        return *k;
     }
     // Past the blocks that only move values around.
     uint32_t skipMoves(uint32_t b) const {
@@ -320,7 +331,9 @@ protected:
     void takeValue(uint32_t b) {
         for (auto& i : out_[b].code) {
             if (readsProperty(i, "value")) { i = move(i.operands[0].u32, sent_); return; }
-            if (!harmless(i)) break;
+            // The optimizer can put in front an object made before.
+            if (!harmless(i) && i.mnemonic != "NewObject" && i.mnemonic.rfind("NewArray", 0) != 0 &&
+                i.mnemonic.rfind("CreateClosure", 0) != 0 && i.mnemonic.rfind("ReifyArguments", 0) != 0) break;
         }
         throw GiveUp{};
     }
@@ -333,6 +346,35 @@ protected:
         prune();
         for (const Out& o : out_)
             if (!o.dead && isDelegated(o)) throw GiveUp{};
+    }
+
+    // A `finally` is written once per way out, and the optimizer moves what two copies
+    // begin with above the branch between them. Puts the part of `yield*` back.
+    void sinkIterator(uint32_t start, const std::vector<uint32_t>& preds) {
+        auto isStart = [&](const Instruction& i) { return readsProperty(i, "iterator"); };
+        if (std::any_of(out_[start].code.begin(), out_[start].code.end(), isStart) || preds.size() != 1) return;
+        Out& above = out_[preds[0]];
+        if (above.succ.size() != 2 || above.succ[0] == above.succ[1] || !harmlessJump(above.code.back())) return;
+        const auto from = std::find_if(above.code.rbegin(), above.code.rend(), isStart);
+        if (from == above.code.rend()) return;
+        const auto all = predecessors();
+        for (uint32_t s : above.succ)
+            if (all[s].size() != 1 || out_[s].tries != above.tries) return;
+        const std::vector<Instruction> moved(from.base() - 1, above.code.end() - 1);
+        const auto tested = reads(above.code.back());
+        for (const auto& i : moved)
+            for (uint32_t r : writtenRegisters(i))
+                if (std::find(tested.begin(), tested.end(), r) != tested.end()) return;
+        above.code.erase(from.base() - 1, above.code.end() - 1);
+        for (uint32_t s : above.succ) {
+            Out& o = out_[s];
+            for (size_t k = 0; k < moved.size(); k++) {
+                Instruction i = moved[k];
+                i.offset = nextOffset_++;
+                o.code.insert(o.code.begin() + static_cast<long>(k), std::move(i));
+            }
+            o.pure &= above.pure;
+        }
     }
 
     void foldYieldStar(uint32_t resume) {
@@ -372,6 +414,7 @@ protected:
             start = p;
         }
         if (!start || out_[*start].succ.size() != 1) throw GiveUp{};
+        sinkIterator(*start, preds[*start]);
         auto& code = out_[*start].code;
         size_t check = code.size();
         while (check-- > 0 && !calls(code[check], "HermesBuiltin.ensureObject")) {}
@@ -382,9 +425,9 @@ protected:
         const bool inFrame = code[call].mnemonic != "Call1";
         if (inFrame && code[call].mnemonic != "Call") throw GiveUp{};
         const uint32_t source = inFrame ? static_cast<uint32_t>(thisReg_) : code[call].operands.at(2).u32;
-        const size_t function = lastWrite(code, call, code[call].operands.at(1).u32);
+        const size_t function = computedAt(code, call, code[call].operands.at(1).u32);
         if (code[function].mnemonic != "GetByVal") throw GiveUp{};
-        const size_t key = lastWrite(code, function, code[function].operands.at(2).u32);
+        const size_t key = computedAt(code, function, code[function].operands.at(2).u32);
         if (!readsProperty(code[key], "iterator")) throw GiveUp{};
         size_t next = check;
         while (next < code.size() && !readsProperty(code[next], "next")) next++;
@@ -922,12 +965,8 @@ private:
     // Which kind of `return { value, done }` a block ends in.
     Exit exitOf(const BasicBlock& bb, const State& st) const {
         if (bb.instructions.empty() || bb.instructions.back().mnemonic != "Ret") return {};
-        const uint32_t r = bb.instructions.back().operands.at(0).u32;
-        const Instruction* object = nullptr;
-        for (const auto& i : bb.instructions) {
-            const auto w = writtenRegisters(i);
-            if (std::find(w.begin(), w.end(), r) != w.end()) object = &i;
-        }
+        const auto made = madeAt(bb.instructions, bb.instructions.size(), bb.instructions.back().operands.at(0).u32);
+        const Instruction* object = made ? &bb.instructions[*made] : nullptr;
         auto result = object ? results_.find(object->offset) : results_.end();
         auto s = st.slots.find(state_);
         const bool delegated = result == results_.end();
@@ -1180,20 +1219,31 @@ private:
             out_[n].succ = {next};
             return;
         }
-        size_t at = code.size();
-        while (at-- > 0) {
-            const auto w = writtenRegisters(code[at]);
-            if (std::find(w.begin(), w.end(), object) != w.end()) break;
-        }
-        const auto literal = results_.at(code.at(at).offset);
-        std::optional<uint32_t> value;
-        for (size_t k = at + 1; k < code.size(); k++) {
-            if (code[k].mnemonic.rfind("PutOwnBySlotIdx", 0) == 0 && code[k].operands.at(0).u32 == object &&
-                code[k].operands.at(2).u32 == 0 && !value) value = code[k].operands.at(1).u32;
-            else throw GiveUp{};
-        }
+        const auto made = madeAt(code, code.size(), object);
+        if (!made) throw GiveUp{};
+        const size_t at = *made;
+        const auto literal = results_.at(code[at].offset);
         const Operand to = code[at].operands.at(0);
+        std::optional<uint32_t> value;
+        std::set<uint32_t> copies{to.u32};
+        std::vector<Instruction> kept;
+        for (size_t k = at + 1; k < code.size(); k++) {
+            const Instruction& i = code[k];
+            if (isMove(i.mnemonic)) {
+                const uint32_t into = i.operands.at(0).u32;
+                if (copies.count(i.operands.at(1).u32)) { copies.insert(into); continue; }
+                if (into == value) throw GiveUp{};
+                copies.erase(into);
+                kept.push_back(i);
+            } else if (i.mnemonic.rfind("PutOwnBySlotIdx", 0) == 0 && copies.count(i.operands.at(0).u32) &&
+                       i.operands.at(2).u32 == 0 && !value && !copies.count(i.operands.at(1).u32)) {
+                value = i.operands.at(1).u32;
+            } else {
+                throw GiveUp{};
+            }
+        }
         code.erase(code.begin() + static_cast<long>(at), code.end());
+        code.insert(code.end(), kept.begin(), kept.end());
         if (!value) {
             code.push_back(constant(to, literal[0]));
             value = to.u32;
@@ -1244,7 +1294,13 @@ private:
 
     // ---- Clean-up -----------------------------------------------------------
 
+    // Merging moves blocks from one handler to another, which can allow more.
     void mergeBlocks() {
+        while (mergeOnce()) {}
+    }
+
+    bool mergeOnce() {
+        bool merged = false;
         auto preds = predecessors();
         for (const auto& [h, c] : handlerOut_) { (void)h; preds[c].push_back(NO_TARGET); }
         for (uint32_t b = 0; b < out_.size(); b++) {
@@ -1255,9 +1311,12 @@ private:
                 if (!x.code.empty() && x.code.back().mnemonic == "Ret") break;  // a yield
                 if (x.handler != y.handler) {
                     if (x.pure && !handlerStart(b)) x.handler = y.handler;
-                    else if (y.pure && !yields(y)) y.handler = x.handler;
+                    // Not where the `try` goes on after it: that would give it several entries.
+                    else if (y.pure && !yields(y) && std::all_of(y.succ.begin(), y.succ.end(), [&](uint32_t t) {
+                                 return out_[t].handler != y.handler; })) y.handler = x.handler;
                     else break;
                 }
+                merged = true;
                 x.code.insert(x.code.end(), y.code.begin(), y.code.end());
                 x.succ = y.succ;
                 x.pure &= y.pure;
@@ -1267,6 +1326,7 @@ private:
                 for (uint32_t t : x.succ) std::replace(preds[t].begin(), preds[t].end(), s, b);
             }
         }
+        return merged;
     }
 
     bool handlerStart(uint32_t b) const {

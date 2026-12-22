@@ -1839,6 +1839,27 @@ private:
             }
             if (!grown) break;
         }
+        // A `try` with several entries is written from above them all. Nothing it takes
+        // in that way may throw: its `catch` would run. Unless one further in does.
+        for (size_t t = 0; t < regions_.size(); t++) {
+            const Region& r = regions_[t];
+            if (!r.isTry) continue;
+            auto caughtWithin = [&](uint32_t b) {
+                const auto& c = nodes_[b].catches;
+                for (int o = top[b]; o >= 0; o = regions_[static_cast<size_t>(o)].parent) {
+                    const Region& s = regions_[static_cast<size_t>(o)];
+                    if (s.isTry && std::find(c.begin(), c.end(), s.order) != c.end()) return true;
+                    if (static_cast<size_t>(o) == t) return false;
+                }
+                return false;
+            };
+            for (uint32_t b : order_)
+                if (r.in[b] && !caughtWithin(b) &&
+                    !std::all_of(nodes_[b].ins.begin(), nodes_[b].ins.end(), [](const Instruction* i) {
+                        return isSafe(*i) || i->mnemonic == "Ret" || i->mnemonic == "StartGenerator" ||
+                               i->mnemonic == "ResumeGenerator" || i->mnemonic == "CompleteGenerator"; }))
+                    return false;
+        }
         innermost_ = top;
         entries_.assign(n, {});
         catchOf_.assign(n, -1);

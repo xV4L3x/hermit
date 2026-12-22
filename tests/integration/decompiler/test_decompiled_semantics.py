@@ -253,6 +253,32 @@ GENERATOR_SAMPLES = {
         "function f(a) { return drive(function (log) { function* g() {"
         " try { log.push(yield a); yield 2; } catch (e) { log.push('c', e); yield 3; } finally { log.push('f'); yield 4; }"
         " return 5; } return (function* () { return [yield 0, yield* g()]; })(); }); }", ["1"]),
+    # The optimizer moves the start of both copies of the `finally` above a branch.
+    "yield_star_in_finally_after_return": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " try { try { log.push('t'); } finally { if (a) return 'fin'; } }"
+        " finally { log.push(yield* It(log, [1, 2], a)); try { log.push(yield 3); } catch (e) { log.push('c'); } }"
+        " })(); }); }", ["0", "1", "2", "3"]),
+    # The optimizer moves the object to after the yields.
+    "yield_star_after_captured_object": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " var o = {}; log.push(yield* It(log, [1], a)); var g = function () { return typeof o; };"
+        " log.push(g(), g(), arguments.length); })(); }); }", ["0", "1", "2", "3"]),
+    "for_of_with_try": (
+        "function f(a) { return drive(function (log) { return (function* () { yield a;"
+        " for (var v of It(log, [1, 2, 3], a)) { try { if (v === 2) null.x; log.push(v); } catch (e) { log.push('c'); } }"
+        " })(); }); }", ["0", "1", "2"]),
+    # What is before a `try` that begins with a branch stays outside.
+    "throw_before_try": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " log.push(a ? 'x' : 1); if (a !== 2) log.push.call(a > 2 ? log : null, 't'); if (a === 1) null.x;"
+        " try { if (a) { try { log.push('i'); if (a) throw 2; } catch (e) { log.push(e); } } yield a; }"
+        " finally { log.push('f'); } })(); }); }", ["0", "1", "2", "3"]),
+    # Past 256 registers there are copies between the instructions of a pattern.
+    "yield_with_many_registers": (
+        "function f(a) { return drive(function (log) { return (function* () { try {"
+        + "".join(f" log.push({i} + (yield a + {i}), 's{i}');" for i in range(130)) +
+        " log.push(yield* It(log, [1, 2], a)); return a; } finally { log.push('f'); } })(); }); }", ["1"]),
     "yield_star_in_finally_and_loop": (
         "function f(a) { return drive(function (log) { return (function* () {"
         " for (var x of It(log, [[1, 2], [3]], a)) { try { log.push(yield* x); }"
