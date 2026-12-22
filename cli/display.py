@@ -502,9 +502,11 @@ def arrays_to_ansi_rows(
     filter_text: Optional[str] = None,
     kind_filter: Optional[str] = None,
     func_filter: Optional[int] = None,
+    tag6_undefined: bool = False,
 ) -> list[str]:
     """Literal-buffer sites (NewArray/ObjectWithBuffer[Long]) as ANSI rows.
-    `kind_filter`: None, "array" or "object". `func_filter`: a function index."""
+    `kind_filter`: None, "array" or "object". `func_filter`: a function index.
+    `tag6_undefined`: `cli.literals.tag6_is_undefined()` of the file."""
     from cli.literals import decode_slp, slp_render
 
     rows = []
@@ -518,15 +520,15 @@ def arrays_to_ansi_rows(
 
         try:
             if s.is_object:
-                keys = decode_slp(obj_key_buf, s.key_buffer_idx, s.count)
-                vals = decode_slp(obj_val_buf, s.buffer_idx, s.count)
+                keys = decode_slp(obj_key_buf, s.key_buffer_idx, s.count, tag6_undefined=tag6_undefined)
+                vals = decode_slp(obj_val_buf, s.buffer_idx, s.count, tag6_undefined=tag6_undefined)
                 items = ", ".join(
                     f"{slp_render(k, strings)}: {slp_render(v, strings)}"
                     for k, v in zip(keys, vals)
                 )
                 literal = "{" + items + "}"
             else:
-                vals = decode_slp(array_buf, s.buffer_idx, s.count)
+                vals = decode_slp(array_buf, s.buffer_idx, s.count, tag6_undefined=tag6_undefined)
                 literal = "[" + ", ".join(slp_render(v, strings) for v in vals) + "]"
         except Exception:
             literal = "<decode error>"

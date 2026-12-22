@@ -5,7 +5,7 @@ import os
 from typing import Optional
 
 import _libhbc
-from cli.literals import _STRING_TAGS as _SLP_STRING_TAGS, decode_slp
+from cli.literals import _STRING_TAGS as _SLP_STRING_TAGS, decode_slp, tag6_is_undefined
 
 _FOOTER = 20  # SHA-1 footer, the last 20 bytes of the file
 
@@ -93,8 +93,8 @@ def _site_full(s) -> tuple:
     return _site_id(s) + (s.count, s.buffer_idx, s.key_buffer_idx)
 
 
-def _decode_site(buf: bytes, start: int, count: int) -> list:
-    return decode_slp(buf, start, count) if count else []
+def _decode_site(hbc, buf: bytes, start: int, count: int) -> list:
+    return decode_slp(buf, start, count, tag6_undefined=tag6_is_undefined(hbc)) if count else []
 
 
 def _key_text(key, strings) -> str:
@@ -385,7 +385,7 @@ class HermitProject:
         # site; the overlap scan below looks at the OTHER sites).
         site = sites[site_idx]
         target_buf = self.hbc.array_buffer() if buffer_name == "array" else self.hbc.obj_value_buffer()
-        site_elems = _decode_site(target_buf, site.buffer_idx, site.count)
+        site_elems = _decode_site(self.hbc, target_buf, site.buffer_idx, site.count)
         target = next((e for e in site_elems if e.byte_off + buf_off == abs_off), None)
         if target is None:
             raise ValueError(
@@ -453,7 +453,7 @@ class HermitProject:
         local_start = site.buffer_idx
         if site.count == 0:
             return (buf_off + local_start, buf_off + local_start)
-        values = decode_slp(buf, local_start, site.count)
+        values = _decode_site(self.hbc, buf, local_start, site.count)
         return (buf_off + local_start, buf_off + values[-1].byte_off + values[-1].byte_len)
 
     def sites_sharing_buffer(self, site_idx: int) -> list[int]:
@@ -497,7 +497,7 @@ class HermitProject:
         for i, site in enumerate(self.hbc.literal_sites()):
             if not site.is_object or not site.count:
                 continue
-            keys = _decode_site(key_buf, site.key_buffer_idx, site.count)
+            keys = _decode_site(self.hbc, key_buf, site.key_buffer_idx, site.count)
             if not any(k.tag in _SLP_STRING_TAGS and k.value == str_idx for k in keys):
                 continue
             others = {_key_text(k, strings) for k in keys
@@ -653,7 +653,7 @@ class HermitProject:
 
         h0 = self.hbc.header()
         old_buf = self.hbc.obj_value_buffer() if is_object else self.hbc.array_buffer()
-        old_elems = _decode_site(old_buf, site0.buffer_idx, site0.count)
+        old_elems = _decode_site(self.hbc, old_buf, site0.buffer_idx, site0.count)
 
         new_image, new_hbc, _ = self._structural(
             "relocated literal",
@@ -687,7 +687,7 @@ class HermitProject:
         _check_other_sites_unchanged(sites0, new_sites, site_idx, "relocation")
 
         new_buf = new_hbc.obj_value_buffer() if is_object else new_hbc.array_buffer()
-        new_elems = _decode_site(new_buf, site1.buffer_idx, site1.count)
+        new_elems = _decode_site(new_hbc, new_buf, site1.buffer_idx, site1.count)
         for i in range(site0.count):
             if i not in changed_indices and \
                (new_elems[i].tag, new_elems[i].value) != (old_elems[i].tag, old_elems[i].value):
@@ -717,7 +717,7 @@ class HermitProject:
         if is_object and is_add:
             # The VM reads object-literal keys as symbols (`ID()`): a key that
             # names a String-kind entry crashes it.
-            new_keys = decode_slp(new_key_buffer_bytes, 0, expected_count)
+            new_keys = _decode_site(self.hbc, new_key_buffer_bytes, 0, expected_count)
             new_key = new_keys[-1]
             if new_key.tag in _SLP_STRING_TAGS:
                 if self.hbc.string_kinds()[new_key.value] != _libhbc.StringKind.Identifier:
@@ -739,8 +739,8 @@ class HermitProject:
         # (v94-96) layout. Ask the format, don't branch on the version number.
         shape_keys = self._merged_values()
         old_val_buf = self.hbc.obj_value_buffer() if is_object else self.hbc.array_buffer()
-        old_elems = _decode_site(old_val_buf, site0.buffer_idx, site0.count)
-        old_keys = (_decode_site(self.hbc.obj_key_buffer(), site0.key_buffer_idx, site0.count)
+        old_elems = _decode_site(self.hbc, old_val_buf, site0.buffer_idx, site0.count)
+        old_keys = (_decode_site(self.hbc, self.hbc.obj_key_buffer(), site0.key_buffer_idx, site0.count)
                     if is_object else None)
 
         new_image, new_hbc, _ = self._structural(
@@ -811,7 +811,7 @@ class HermitProject:
         _check_other_sites_unchanged(sites0, new_sites, site_idx, "resize")
 
         new_val_buf = new_hbc.obj_value_buffer() if is_object else new_hbc.array_buffer()
-        new_elems = _decode_site(new_val_buf, site1.buffer_idx, site1.count)
+        new_elems = _decode_site(new_hbc, new_val_buf, site1.buffer_idx, site1.count)
         if is_add:
             if _tag_values(new_elems[:-1]) != _tag_values(old_elems):
                 raise ValueError("existing elements changed after the add")
@@ -819,7 +819,7 @@ class HermitProject:
             raise ValueError("remaining elements changed after the remove")
 
         if is_object:
-            new_keys = _decode_site(new_hbc.obj_key_buffer(), site1.key_buffer_idx, site1.count)
+            new_keys = _decode_site(new_hbc, new_hbc.obj_key_buffer(), site1.key_buffer_idx, site1.count)
             if is_add:
                 if _tag_values(new_keys[:-1]) != _tag_values(old_keys):
                     raise ValueError("existing keys changed after the add")

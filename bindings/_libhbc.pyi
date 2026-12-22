@@ -3,7 +3,7 @@ hermit HBC core library
 """
 from __future__ import annotations
 import typing
-__all__: list[str] = ['AbstractValue', 'BasicBlock', 'BigIntInfo', 'CFGData', 'CFGEdge', 'CJSModuleInfo', 'CallSite', 'CallerSite', 'DebugInfoHeader', 'EdgeKind', 'EnvAccess', 'EnvKey', 'EnvSlotUse', 'EnvironmentInfo', 'ExceptionHandlerInfo', 'FileTooSmallError', 'FunctionInfo', 'HBCFile', 'HBCFileHeader', 'InstrValues', 'Instruction', 'InvalidMagicError', 'InvalidStringEntryError', 'LiteralSite', 'MetroModule', 'Module', 'ModuleExport', 'ModuleExports', 'OpcodeDesc', 'Operand', 'OperandType', 'ResolvedCall', 'ScopeVariable', 'Section', 'SourceLocation', 'StringEntry', 'StringKind', 'StringVerdict', 'StringXRef', 'TextifiedCallee', 'UnsupportedVersionError', 'ValidationMode', 'XRefKind', 'XRefSite', 'assemble_function', 'encode_instruction', 'identifier_hash', 'object_literal_uses_shape_table', 'opcode_table', 'operand_size']
+__all__: list[str] = ['AbstractValue', 'BasicBlock', 'BigIntInfo', 'CFGData', 'CFGEdge', 'CJSModuleInfo', 'CallSite', 'CallerSite', 'DebugInfoHeader', 'EdgeKind', 'EnvAccess', 'EnvKey', 'EnvSlotUse', 'EnvironmentInfo', 'ExceptionHandlerInfo', 'FileTooSmallError', 'FunctionInfo', 'HBCFile', 'HBCFileHeader', 'InstrValues', 'Instruction', 'InvalidMagicError', 'InvalidStringEntryError', 'LiteralSite', 'MetroModule', 'Module', 'ModuleExport', 'ModuleExports', 'OpcodeDesc', 'Operand', 'OperandType', 'ResolvedCall', 'ScopeVariable', 'Section', 'SourceLocation', 'StringEntry', 'StringKind', 'StringVerdict', 'StringXRef', 'TextifiedCallee', 'UnsupportedVersionError', 'ValidationMode', 'XRefKind', 'XRefSite', 'assemble_function', 'encode_instruction', 'identifier_hash', 'literal_tag6_is_undefined', 'object_literal_uses_shape_table', 'opcode_table', 'operand_size']
 class StringKind:
     """
     Members:
@@ -1179,6 +1179,10 @@ def encode_instruction(version: int, opcode: int, operands: list[float]) -> byte
 def identifier_hash(data: bytes, is_utf16: bool = False) -> int:
     """
     Hermes's Identifier Hash Table hash of an encoded string (ASCII bytes, or UTF-16LE when is_utf16). ValueError on an odd UTF-16 length.
+    """
+def literal_tag6_is_undefined(version: int) -> bool:
+    """
+    True if tag 6 of a literal buffer is `undefined` (v98+) rather than a one-byte string index (v94-96). ValueError on an unsupported version.
     """
 def object_literal_uses_shape_table(version: int) -> bool:
     """

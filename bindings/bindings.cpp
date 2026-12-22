@@ -148,6 +148,17 @@ PYBIND11_MODULE(_libhbc, m) {
     ;
     m.def("opcode_table", &hbc::opcode_table,
           "Complete opcode table (list[OpcodeDesc]) for an HBC version");
+    m.def("literal_tag6_is_undefined",
+          [](uint32_t version) {
+              const hbc::FormatVersion* f = hbc::formatForVersion(version);
+              if (!f)
+                  throw std::invalid_argument("unsupported HBC version: " +
+                                              std::to_string(version));
+              return f->literalTag6IsUndefined();
+          },
+          py::arg("version"),
+          "True if tag 6 of a literal buffer is `undefined` (v98+) rather than a "
+          "one-byte string index (v94-96). ValueError on an unsupported version.");
     m.def("object_literal_uses_shape_table",
           [](uint32_t version) {
               const hbc::FormatVersion* f = hbc::formatForVersion(version);

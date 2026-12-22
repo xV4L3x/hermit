@@ -9,9 +9,9 @@ Typed RLE runs (verified against hermes-dec and `hermes -dump-bytecode`):
     ext == 1  ->  len = ((tag_byte & 0x0F) << 8) | next_byte  (run <= 4095, tag on 2 bytes)
 
     tag: 0 Null, 1 True, 2 False, 3 Number, 4 LongString,
-         5 ShortString, 6 ByteString, 7 Integer
+         5 ShortString, 6 ByteString (Undefined from HBC v98 on), 7 Integer
     Each element follows as little-endian value bytes:
-        Null/True/False -> 0 bytes
+        Null/True/False/Undefined -> 0 bytes
         ByteString      -> 1 byte  (string index, uint8)
         ShortString     -> 2 bytes (string index, uint16)
         Integer         -> 4 bytes (int32, SIGNED)
@@ -31,6 +31,8 @@ import struct
 from collections import namedtuple
 from enum import IntEnum
 
+import _libhbc
+
 
 class SLPTag(IntEnum):
     NULL = 0
@@ -41,15 +43,16 @@ class SLPTag(IntEnum):
     SHORT_STRING = 5
     BYTE_STRING = 6
     INTEGER = 7
+    UNDEFINED = 8   # not a wire value: what tag 6 means from HBC v98 on
 
 
 _STRING_TAGS = (SLPTag.LONG_STRING, SLPTag.SHORT_STRING, SLPTag.BYTE_STRING)
-_ZERO_WIDTH_TAGS = (SLPTag.NULL, SLPTag.TRUE, SLPTag.FALSE)
+_ZERO_WIDTH_TAGS = (SLPTag.NULL, SLPTag.TRUE, SLPTag.FALSE, SLPTag.UNDEFINED)
 
 _VALUE_WIDTH = {
     SLPTag.NULL: 0, SLPTag.TRUE: 0, SLPTag.FALSE: 0,
     SLPTag.NUMBER: 8, SLPTag.LONG_STRING: 4, SLPTag.SHORT_STRING: 2,
-    SLPTag.BYTE_STRING: 1, SLPTag.INTEGER: 4,
+    SLPTag.BYTE_STRING: 1, SLPTag.INTEGER: 4, SLPTag.UNDEFINED: 0,
 }
 
 # A decoded element. `byte_off`/`byte_len` are ABSOLUTE within the buffer
@@ -61,8 +64,15 @@ class SLPError(Exception):
     pass
 
 
-def decode_slp(data: bytes, start: int, count: int) -> list[SLPValue]:
+def tag6_is_undefined(hbc) -> bool:
+    """What tag 6 means in the literal buffers of this file (see `decode_slp`)."""
+    return _libhbc.literal_tag6_is_undefined(hbc.version())
+
+
+def decode_slp(data: bytes, start: int, count: int, *,
+               tag6_undefined: bool = False) -> list[SLPValue]:
     """Decode `count` elements of `data` (a whole buffer) starting at `start`.
+    `tag6_undefined`: `tag6_is_undefined()` of the file `data` comes from.
     Raises `SLPError` if the buffer ends first (truncated, or a wrong offset)."""
     out: list[SLPValue] = []
     pos = start
@@ -75,6 +85,8 @@ def decode_slp(data: bytes, start: int, count: int) -> list[SLPValue]:
         tag_byte = data[pos]
         ext = tag_byte >> 7
         tag = SLPTag((tag_byte >> 4) & 0x7)
+        if tag == SLPTag.BYTE_STRING and tag6_undefined:
+            tag = SLPTag.UNDEFINED
         if ext:
             if pos + 1 >= n:
                 raise SLPError(f"extended SLP tag truncated at offset {pos:#x}")
@@ -151,7 +163,7 @@ def encode_slp_element(tag: SLPTag, raw: str, *, string_count: int = 0) -> bytes
     `raw` is the text typed by the user (decimal or `0x…`); `string_count` is
     `len(strings())`, for the range check on string tags.
 
-    Raises `SLPError` for: Null/True/False (toggling changes the tag byte, a
+    Raises `SLPError` for: Null/True/False/Undefined (toggling changes the tag byte, a
     relocation), a value not valid for the tag (a decimal point on Integer
     would change the tag to Number), Integer out of int32 range, string index
     out of range or too wide for the tag.
@@ -162,7 +174,7 @@ def encode_slp_element(tag: SLPTag, raw: str, *, string_count: int = 0) -> bytes
 
     if tag in _ZERO_WIDTH_TAGS:
         raise SLPError(
-            f"element {tag.name} - Null/True/False toggle needs a relocation "
+            f"element {tag.name} - Null/True/False/Undefined toggle needs a relocation "
             f"(would change the tag byte, not just the value)")
 
     return _encode_text(tag, s, string_count, same_size=True)
@@ -171,7 +183,7 @@ def encode_slp_element(tag: SLPTag, raw: str, *, string_count: int = 0) -> bytes
 def encode_slp_value(tag: SLPTag, raw: str, *, string_count: int = 0) -> bytes:
     """Like `encode_slp_element`, but for a tag the caller chose explicitly
     (e.g. from the editor's picker), so it may differ from the original:
-    Null/True/False give `b""` (the tag itself is the value, `raw` is ignored).
+    Null/True/False/Undefined give `b""` (the tag itself is the value, `raw` is ignored).
 
     Raises `SLPError` for a value not valid for the tag, Integer out of int32
     range, string index out of range or too wide for the tag.
@@ -212,10 +224,11 @@ def encode_slp_sequence(items: "list[tuple[SLPTag, bytes]]") -> bytes:
         while j < n and items[j][0] == tag and (j - i) < 4095:
             j += 1
         run_len = j - i
+        wire = 6 if tag == SLPTag.UNDEFINED else tag.value
         if run_len <= 15:
-            out.append((tag.value << 4) | run_len)
+            out.append((wire << 4) | run_len)
         else:
-            out.append(0x80 | (tag.value << 4) | (run_len >> 8))
+            out.append(0x80 | (wire << 4) | (run_len >> 8))
             out.append(run_len & 0xFF)
         for k in range(i, j):
             out.extend(items[k][1])
@@ -251,7 +264,7 @@ _TYPE_NAMES = {
     SLPTag.NULL: "Null", SLPTag.TRUE: "True", SLPTag.FALSE: "False",
     SLPTag.NUMBER: "Number", SLPTag.LONG_STRING: "LongString",
     SLPTag.SHORT_STRING: "ShortString", SLPTag.BYTE_STRING: "ByteString",
-    SLPTag.INTEGER: "Integer",
+    SLPTag.INTEGER: "Integer", SLPTag.UNDEFINED: "Undefined",
 }
 
 
@@ -267,6 +280,8 @@ def slp_render(item: SLPValue, strings: list) -> str:
         return "true"
     if item.tag == SLPTag.FALSE:
         return "false"
+    if item.tag == SLPTag.UNDEFINED:
+        return "undefined"
     if item.tag == SLPTag.NUMBER:
         return repr(item.value)
     if item.tag == SLPTag.INTEGER:

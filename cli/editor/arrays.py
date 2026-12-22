@@ -2,7 +2,7 @@
 
 Edits the elements of one NewArrayWithBuffer / NewObjectWithBuffer site. An
 element keeps its SLP tag by default (a same-size splice); Ctrl+T changes the
-tag, including Null/True/False toggles (a relocation). `a` adds an element (or
+tag, including Null/True/False/Undefined toggles (a relocation). `a` adds an element (or
 key-value pair) and `d` removes the last one. Object keys are read-only: only
 the last pair can be added or removed.
 """
@@ -25,11 +25,14 @@ from cli.literals import (
     slp_type_name,
 )
 
-# The 8 SLP tags in the order of the type picker.
+# The 8 SLP tags in the order of the type picker, up to HBC v96.
 _SLP_TAG_ORDER = (
     SLPTag.NULL, SLPTag.TRUE, SLPTag.FALSE, SLPTag.NUMBER,
     SLPTag.INTEGER, SLPTag.SHORT_STRING, SLPTag.BYTE_STRING, SLPTag.LONG_STRING,
 )
+# From v98 on tag 6 is Undefined: a ByteString can't be written.
+_SLP_TAG_ORDER_V98 = tuple(
+    SLPTag.UNDEFINED if t == SLPTag.BYTE_STRING else t for t in _SLP_TAG_ORDER)
 _STRING_TAGS = (SLPTag.SHORT_STRING, SLPTag.BYTE_STRING, SLPTag.LONG_STRING)
 
 
@@ -63,7 +66,7 @@ class ArrayEditState(TextBufferMixin):
 
     def __init__(self, site_idx, site, values, keys, strings, funcs, *,
                  kinds=None, context_bytes=b"", context_base=0,
-                 is_shared=False, shared_with=()):
+                 is_shared=False, shared_with=(), tag6_undefined=False):
         self.site_idx = site_idx
         self.site = site
         self.values = list(values)
@@ -72,6 +75,8 @@ class ArrayEditState(TextBufferMixin):
         self.strings = list(strings)
         self.kinds = list(kinds) if kinds is not None else None
         self.funcs = list(funcs)
+
+        self.tag_order = _SLP_TAG_ORDER_V98 if tag6_undefined else _SLP_TAG_ORDER
 
         self.sel = 0                  # index in self.values
         self.mode = "nav"             # nav | edit | type_pick | add_type_pick | add_edit | exit_ask
@@ -156,14 +161,14 @@ class ArrayEditState(TextBufferMixin):
         self.buf = ""
         self.cur = 0
         default_tag = SLPTag.SHORT_STRING if self.add_stage == "key" else SLPTag.INTEGER
-        self.type_pick_sel = _SLP_TAG_ORDER.index(default_tag)
+        self.type_pick_sel = self.tag_order.index(default_tag)
         self.mode = "add_type_pick"
         self.edit_err = ""
 
     def add_type_pick_confirm(self):
         """Enter in the add-mode picker: sets `edit_tag` and moves to `add_edit`.
         A key must be a string tag (it references an existing string)."""
-        tag = _SLP_TAG_ORDER[self.type_pick_sel]
+        tag = self.tag_order[self.type_pick_sel]
         if self.add_stage == "key" and tag not in _STRING_TAGS:
             self.edit_err = "the key must be a reference to an existing string (string:N)"
             return
@@ -206,7 +211,7 @@ class ArrayEditState(TextBufferMixin):
             self.edit_tag = None
             self.buf = ""
             self.cur = 0
-            self.type_pick_sel = _SLP_TAG_ORDER.index(SLPTag.INTEGER)
+            self.type_pick_sel = self.tag_order.index(SLPTag.INTEGER)
             self.mode = "add_type_pick"
             self.edit_err = ""
             return
@@ -248,16 +253,16 @@ class ArrayEditState(TextBufferMixin):
         if v is None:
             return
         cur = self.edit_tag if self.edit_tag is not None else v.tag
-        self.type_pick_sel = _SLP_TAG_ORDER.index(cur) if cur in _SLP_TAG_ORDER else 0
+        self.type_pick_sel = self.tag_order.index(cur) if cur in self.tag_order else 0
         self.mode = "type_pick"
 
     def type_pick_move(self, delta: int):
-        self.type_pick_sel = max(0, min(len(_SLP_TAG_ORDER) - 1, self.type_pick_sel + delta))
+        self.type_pick_sel = max(0, min(len(self.tag_order) - 1, self.type_pick_sel + delta))
 
     def type_pick_confirm(self):
         """Enter in the picker: `edit_tag` = the selection, back to `edit` with an
         empty buffer (Null/True/False commit with one more Enter, no text)."""
-        self.edit_tag = _SLP_TAG_ORDER[self.type_pick_sel]
+        self.edit_tag = self.tag_order[self.type_pick_sel]
         self.buf = ""
         self.cur = 0
         self.mode = "edit"
@@ -314,7 +319,7 @@ class ArrayEditState(TextBufferMixin):
 
 def run_array_editor(site_idx=0, site=None, values=(), keys=None, strings=(),
                      funcs=(), *, kinds=None, context_bytes=b"", context_base=0,
-                     is_shared=False, shared_with=(),
+                     is_shared=False, shared_with=(), tag6_undefined=False,
                      _input=None, _output=None, _state=None) -> "ArrayEditState":
     """Full-screen editor for a literal site; returns the state on exit. A buffer
     shared with other sites (`is_shared` / `shared_with`) shows a banner and the
@@ -322,7 +327,7 @@ def run_array_editor(site_idx=0, site=None, values=(), keys=None, strings=(),
     state = _state if _state is not None else ArrayEditState(
         site_idx, site, values, keys, strings, funcs, kinds=kinds,
         context_bytes=context_bytes, context_base=context_base,
-        is_shared=is_shared, shared_with=shared_with)
+        is_shared=is_shared, shared_with=shared_with, tag6_undefined=tag6_undefined)
 
     _HEADER_ROWS = 3   # fixed rows before the element list in _body_rows()
 
@@ -415,11 +420,11 @@ def run_array_editor(site_idx=0, site=None, values=(), keys=None, strings=(),
         if state.mode in ("type_pick", "add_type_pick"):
             # (style, text) tuples, not ANSI escapes: those only work inside ANSI(...).
             allowed = _STRING_TAGS \
-                if (state.mode == "add_type_pick" and state.add_stage == "key") else _SLP_TAG_ORDER
+                if (state.mode == "add_type_pick" and state.add_stage == "key") else state.tag_order
             label = " new type: " if state.mode == "type_pick" else (
                 " KEY type: " if state.add_stage == "key" else " VALUE type: ")
             result = [(HINT_STYLE, label)]
-            for i, t in enumerate(_SLP_TAG_ORDER):
+            for i, t in enumerate(state.tag_order):
                 if i == state.type_pick_sel:
                     style = CURSOR_STYLE
                 elif t not in allowed:
@@ -453,7 +458,7 @@ def run_array_editor(site_idx=0, site=None, values=(), keys=None, strings=(),
             return [(HINT_STYLE, "  <-> choose type - Enter confirms · Esc cancels")]
         if state.mode == "edit":
             return [(HINT_STYLE,
-                     "  Enter confirms · Esc cancels · ^T change type (incl. Null/True/False)")]
+                     "  Enter confirms · Esc cancels · ^T change type (incl. Null/True/False/Undefined)")]
         if state.mode == "add_edit":
             return [(HINT_STYLE, "  Enter confirms · Esc returns to type")]
         if state.keys is not None:

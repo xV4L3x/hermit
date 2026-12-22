@@ -310,7 +310,9 @@ class EditCommand:
         with another site opens with a banner and the commit detaches via
         relocation. An empty site opens too: `a` adds the first element."""
         from cli.editor import run_array_editor
-        from cli.literals import SLPError, decode_slp, encode_slp_sequence, reencode_value_bytes
+        from cli.literals import (
+            SLPError, decode_slp, encode_slp_sequence, reencode_value_bytes, tag6_is_undefined,
+        )
 
         idx     = self._resolve_array_arg(arg)
         sites   = proj.hbc.literal_sites()
@@ -318,6 +320,7 @@ class EditCommand:
         strings = proj.hbc.strings()
         funcs   = proj.hbc.functions()
         image   = proj.image_bytes
+        tag6_undefined = tag6_is_undefined(proj.hbc)
 
         if funcs[site.function_index].shared:
             self.console.print(
@@ -332,11 +335,14 @@ class EditCommand:
             if site.is_object:
                 key_off = proj.hbc.obj_key_buffer_offset()
                 val_off = proj.hbc.obj_value_buffer_offset()
-                keys = decode_slp(image, key_off + site.key_buffer_idx, site.count)
-                vals = decode_slp(image, val_off + site.buffer_idx, site.count)
+                keys = decode_slp(image, key_off + site.key_buffer_idx, site.count,
+                                  tag6_undefined=tag6_undefined)
+                vals = decode_slp(image, val_off + site.buffer_idx, site.count,
+                                  tag6_undefined=tag6_undefined)
             else:
                 arr_off = proj.hbc.array_buffer_offset()
-                vals = decode_slp(image, arr_off + site.buffer_idx, site.count)
+                vals = decode_slp(image, arr_off + site.buffer_idx, site.count,
+                                  tag6_undefined=tag6_undefined)
                 keys = None
         except SLPError as exc:
             self.console.print(f"[red]Site decode failed:[/] {exc}")
@@ -354,7 +360,8 @@ class EditCommand:
         state = run_array_editor(idx, site, vals, keys, strings, funcs,
                                  kinds=proj.hbc.string_kinds(),
                                  context_bytes=ctx, context_base=lo,
-                                 is_shared=bool(shared_with), shared_with=shared_with)
+                                 is_shared=bool(shared_with), shared_with=shared_with,
+                                 tag6_undefined=tag6_undefined)
         if not getattr(state, "commit", False):
             return
 
