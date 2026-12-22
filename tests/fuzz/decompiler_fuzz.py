@@ -50,6 +50,14 @@ function J(v) {
     return s === undefined ? same(String(v)).slice(0, 80) : same(s).slice(0, 300);
   } catch (e) { return 'cyc'; }
 }
+// Own properties: order, flags and accessors.
+function shape(o) {
+  return Reflect.ownKeys(o).map(function (k) {
+    var d = Object.getOwnPropertyDescriptor(o, k);
+    return String(k) + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '') + (d.writable ? 'w' : '')
+      + (d.get ? 'G' + d.get.length : '') + (d.set ? 'S' + d.set.length : '');
+  }).join();
+}
 function P(a, b) { this.a = a; this.b = b; }
 P.prototype.sum = function (c) { return J(this.a) + J(this.b) + J(c); };
 var fn = function () {
@@ -162,6 +170,8 @@ class Generator:
             return self.iteration(names, depth)
         if depth < 3 and k < .46:
             return self.switch(names, depth)
+        if depth < 3 and k < .54:
+            return self.accessors(names, depth)
         k = rnd.random()
         if k < .16:
             return f"log.push(J({self.expr(names)}));"
@@ -195,15 +205,44 @@ class Generator:
         rnd = self.rnd
         outer, self.in_generator = self.in_generator, False
         params = [f"p{i}", f"q{i}"]
+        declared = rnd.choice(["p{0}, q{0}"] * 3 + ["p{0}, ...q{0}", "...p{0}", "p{0}, q{0} = 7", "p{0} = tick(), q{0}",
+                                                    "p{0} = 3, ...q{0}"]).format(i)
+        if f"q{i}" not in declared:
+            params.pop()
         body = " ".join(self.statement(names + params, depth + 2) for _ in range(rnd.randint(1, 2)))
-        rest = f"(p{i}, q{i}) {{ tick(); {body} return {self.expr(names + params)}; }}"
+        rest = f"({declared}) {{ tick(); {body} return {self.expr(names + params)}; }}"
         self.in_generator = outer
         call = rnd.choice([
             f"log.push(J(f{i}({self.expr(names)}, {self.expr(names)})));",
             f"o2 = {{h: f{i}}}; log.push(J(o2.h({self.expr(names)})));",
             f"log.push(J([1, 2].map(f{i})));",
-            f"log.push(J(f{i}(1)), J(f{i}(2, 3)));"])
+            f"log.push(J(f{i}(1)), J(f{i}(2, 3)));",
+            f"log.push(f{i}.length, J(f{i}()), J(f{i}(undefined, 1, 2, 3)));"])
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
+
+    def accessors(self, names, depth):
+        """An object literal whose getters and setters log when they run, mixed
+        with plain properties of the same names."""
+        rnd = self.rnd
+        o = f"g{self.count}x"
+        outer, self.in_generator = self.in_generator, False
+        members = []
+        for _ in range(rnd.randint(1, 4)):
+            key = rnd.choice(["x", "x", "y", "'a-b'", "3", f"[{self.expr(names)}]", "['x']", "[Symbol.iterator]"])
+            members.append(rnd.choice([
+                f"get {key}() {{ log.push('get'); return {self.expr(names)}; }}",
+                f"get {key}() {{ log.push('get'); return this.z; }}",
+                f"set {key}(v) {{ log.push('set', J(v)); {self.target(names)} = v; }}",
+                f"{key}: {self.expr(names)}"]))
+        self.in_generator = outer
+        members.insert(rnd.randint(0, len(members)), f"z: {self.expr(names)}")
+        if rnd.random() < .2:
+            members.insert(0, "__proto__: {get x() { return 'px'; }, set y(v) { log.push('py'); }}")
+        use = " ".join(rnd.choice([
+            f"{o}.x = {self.expr(names)};", f"{o}.y = {self.expr(names)};", f"log.push(J({o}.x));",
+            f"log.push(J({o}['a-b']), J({o}[3]));", f"{o}.x += 1;", f"delete {o}.x;",
+            f"log.push(J({o}));"]) for _ in range(rnd.randint(1, 3)))
+        return f"var {o} = {{{', '.join(members)}}}; {use} log.push(shape({o}));"
 
     def switch(self, names, depth):
         """Enough cases for a jump table, or for StringSwitchImm on v98+."""
