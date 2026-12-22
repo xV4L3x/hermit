@@ -371,7 +371,8 @@ class HermitProject:
         if buffer_name == "array":
             buf_off, buf_size = self.hbc.array_buffer_offset(), h0.array_buffer_size
         else:
-            buf_off, buf_size = self.hbc.obj_value_buffer_offset(), h0.obj_value_buffer_size
+            buf_off = self.hbc.obj_value_buffer_offset()
+            buf_size = getattr(h0, self._value_size_field(True))
 
         base = bytearray(self.image_bytes)
         a0, a1 = abs_off, abs_off + len(new_bytes)
@@ -420,16 +421,30 @@ class HermitProject:
 
         self._commit(base, new_hbc)
 
+    def _merged_values(self) -> bool:
+        """True if arrays and objects keep their values in ONE buffer (v98+): the
+        array and object value accessors both return it, and header
+        `array_buffer_size` is its size (`obj_value_buffer_size` is then the
+        number of object shapes)."""
+        return _libhbc.object_literal_uses_shape_table(self.hbc.version())
+
+    def _value_size_field(self, is_object: bool) -> str:
+        """Header field with the size of the buffer that holds a site's values."""
+        return ("obj_value_buffer_size" if is_object and not self._merged_values()
+                else "array_buffer_size")
+
     def _site_byte_range(self, site, buffer_name: str):
         """ABSOLUTE `[start, end)` range of `site` in the `buffer_name` buffer
-        ("array" or "objvalue"), or None if the site doesn't use it (an array
-        site never uses "objvalue" and vice versa; keys are never patched)."""
+        ("array" or "objvalue"), or None if the site doesn't use it: an array
+        site never uses "objvalue" and vice versa, unless the format merges the
+        two. Keys are never patched."""
+        merged = self._merged_values()
         if buffer_name == "array":
-            if site.is_object:
+            if site.is_object and not merged:
                 return None
             buf, buf_off = self.hbc.array_buffer(), self.hbc.array_buffer_offset()
         elif buffer_name == "objvalue":
-            if not site.is_object:
+            if not site.is_object and not merged:
                 return None
             buf, buf_off = self.hbc.obj_value_buffer(), self.hbc.obj_value_buffer_offset()
         else:
@@ -647,7 +662,7 @@ class HermitProject:
         h1 = new_hbc.header()
         _check_file_length(h1, len(new_image))
 
-        target_field = "obj_value_buffer_size" if is_object else "array_buffer_size"
+        target_field = self._value_size_field(is_object)
         other_fields = [f for f in ("array_buffer_size", "obj_key_buffer_size", "obj_value_buffer_size")
                         if f != target_field]
         exp_target = getattr(h0, target_field) + len(new_buffer_bytes)
@@ -722,7 +737,7 @@ class HermitProject:
         # (array_buffer_size) and grow the shape count, not the object value
         # buffer, so the header-growth and operand checks differ from the inline
         # (v94-96) layout. Ask the format, don't branch on the version number.
-        shape_keys = _libhbc.object_literal_uses_shape_table(self.hbc.version())
+        shape_keys = self._merged_values()
         old_val_buf = self.hbc.obj_value_buffer() if is_object else self.hbc.array_buffer()
         old_elems = _decode_site(old_val_buf, site0.buffer_idx, site0.count)
         old_keys = (_decode_site(self.hbc.obj_key_buffer(), site0.key_buffer_idx, site0.count)
@@ -739,7 +754,7 @@ class HermitProject:
         # The header word that holds the value-buffer byte size: the merged
         # literal value buffer (array_buffer_size) for arrays and for v98 objects,
         # the separate object value buffer for v94-96 objects.
-        val_field = "obj_value_buffer_size" if (is_object and not shape_keys) else "array_buffer_size"
+        val_field = self._value_size_field(is_object)
         exp_val = getattr(h0, val_field) + len(new_buffer_bytes)
         if getattr(h1, val_field) != exp_val:
             raise ValueError(f"{val_field} {getattr(h1, val_field)} ≠ {exp_val}")
