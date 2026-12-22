@@ -104,15 +104,32 @@ own.apply = own.call = function () { return 'own apply'; };
 function Box(log, v) {
   return {v: v, get m() { log.push('gm'); return own; }, get n() { log.push('gn'); }};
 }
+// The last log made, to see what ran when a function doesn't return it.
+var lastLog;
+function Log() { return lastLog = []; }
+// Runs a generator to its end. mode: 1, 2 = .return() after that many steps,
+// 3, 4 = .throw() after 1 or 2, 5 = .return() before it starts, 6 = twice.
+function drive(g, mode) {
+  var out = [], leave = {1: 1, 2: 2, 3: 1, 4: 2, 5: 0, 6: 1}[mode];
+  for (var i = 0; i < 9; i++) {
+    try {
+      var how = i === leave || (mode === 6 && i === 2) ? (mode === 3 || mode === 4 ? 'throw' : 'return') : 'next';
+      var x = g[how](how === 'throw' ? new Error('sent') : i);
+      out.push(J(x.value) + (x.done ? '!' : ''));
+      if (x.done && i > 2) break;
+    } catch (e) { out.push('T' + same(String(e.message))); }
+  }
+  return out.join('~');
+}
 function check(name, f) {
   print(name + ' ' + [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
     steps = 0;
     try {
       var r = f(a[0], a[1], 9);
       if (!r || !r.next) return String(r);
-      var out = [], x = r.next();
-      while (!x.done && out.length < 20) { out.push(J(x.value)); x = r.next(out.length); }
-      return out.join('~') + x.value + J(Object.keys(x));
+      var out = [drive(r, 0) + J(lastLog)];
+      for (var mode = 1; mode < 7; mode++) { steps = 0; out.push(drive(f(a[0], a[1], 9), mode) + J(lastLog)); }
+      return out.join('|') + J(Object.keys(r)) + J(f(1, 2).next());
     } catch (e) { return 'THROW ' + same(String(e.message)); }
   }).join(' ; ').replace(/[\r\n]/g, ' '));
 }
@@ -126,12 +143,12 @@ class Generator:
         self.rnd = random.Random(f"{seed}/{index}")
         self.index = index
         self.count = 0  # suffix of the names declared so far
-        self.in_generator = self.rnd.random() < .15
+        self.in_generator = self.rnd.random() < .25
 
     def function(self):
         star = "*" if self.in_generator else ""
         body = " ".join(self.statement(["a", "b", "c", "d"]) for _ in range(self.rnd.randint(2, 5)))
-        return (f"function{star} t{self.index}(a, b) {{ var c = 1, d = 'q', log = [], o2 = {{k: 1, z: 2}}; "
+        return (f"function{star} t{self.index}(a, b) {{ var c = 1, d = 'q', log = Log(), o2 = {{k: 1, z: 2}}; "
                 "var o = {v: 7, m: function (x, y) { return J([this.v, x, y, arguments.length]); }}; "
                 f"{body} return J([log, a, b, c, d]); }}")
 
@@ -186,7 +203,9 @@ class Generator:
         rnd = self.rnd
         self.count += 1
         i = self.count
-        if self.in_generator and rnd.random() < .25:
+        if self.in_generator and rnd.random() < .3:
+            if depth < 3 and rnd.random() < .35:
+                return self.guarded_yield(names, depth, i)
             return f"{self.target(names)} = yield {self.expr(names)};"
         k = rnd.random()
         if depth > 3 or k < .2:
@@ -236,9 +255,18 @@ class Generator:
                                                     "p{0} = 3, ...q{0}"]).format(i)
         if f"q{i}" not in declared:
             params.pop()
+        generator = rnd.random() < .25
+        self.in_generator = generator
         body = " ".join(self.statement(names + params, depth + 2) for _ in range(rnd.randint(1, 2)))
+        if generator:
+            body += f" {self.target(names)} = yield {self.expr(names + params)}; " + self.statement(names + params, 4)
         rest = f"({declared}) {{ tick(); {body} return {self.expr(names + params)}; }}"
         self.in_generator = outer
+        if generator:
+            call = rnd.choice([
+                f"log.push(drive(f{i}({self.expr(names)}, {self.expr(names)}), {rnd.randint(0, 6)}));",
+                f"for (var y{i} of f{i}({self.expr(names)})) {{ tick(); log.push(J(y{i})); if ({self.expr(names)}) break; }}"])
+            return (f"function* f{i}{rest} " if depth == 0 else f"var f{i} = function*{rest}; ") + call
         call = rnd.choice([
             f"log.push(J(f{i}({self.expr(names)}, {self.expr(names)})));",
             f"o2 = {{h: f{i}}}; log.push(J(o2.h({self.expr(names)})));",
@@ -246,6 +274,17 @@ class Generator:
             f"log.push(J(f{i}(1)), J(f{i}(2, 3)));",
             f"log.push(f{i}.length, J(f{i}()), J(f{i}(undefined, 1, 2, 3)));"])
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
+
+    def guarded_yield(self, names, depth, i):
+        """A yield left through a `finally` or a `catch`."""
+        rnd = self.rnd
+        body = (f"{self.statement(names, depth + 2)} {self.target(names)} = yield {self.expr(names)}; "
+                f"{self.statement(names, depth + 2)}")
+        last = rnd.choice(["", "", "", f"yield {self.expr(names)};", f"if ({self.expr(names)}) return 'fin';",
+                           "throw new Error('fin');"])
+        final = f"finally {{ log.push('f{i}'); {self.statement(names, depth + 2)} {last} }}"
+        return f"try {{ {body} }} " + rnd.choice([
+            final, final, f"catch (e) {{ log.push(e.message); }} {final}", "catch (e) { log.push(e.message); }"])
 
     def accessors(self, names, depth):
         """An object literal whose getters and setters log when they run, mixed
