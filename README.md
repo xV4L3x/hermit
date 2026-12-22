@@ -26,6 +26,7 @@ file round-trips byte for byte.
 - [Using the REPL](#using-the-repl)
 - [Editing and patching](#editing-and-patching)
 - [Python API](#python-api)
+- [MCP server](#mcp-server)
 - [Tests](#tests)
 - [Project layout](#project-layout)
 - [Limitations](#limitations)
@@ -347,6 +348,46 @@ A `Module` accepts one kind of edit per `serialize()` (`set_function_body`,
 `add_function`); for several edits, apply them one after the other, re-opening
 the result each time.
 
+## MCP server
+
+`hermit_mcp/` provides a [Model Context Protocol](https://modelcontextprotocol.io)
+server for reading and patching `.hbc` files. It supports function inspection,
+disassembly, decompilation, Metro module, closure and call analysis, and
+instruction, string, identifier and literal edits, on every supported HBC
+version. The tools return JSON. Output files must remain inside the configured
+write root and never overwrite an existing file. Only open files you trust.
+
+Build `_libhbc` and start the server over stdio:
+
+```bash
+.venv/bin/python -m hermit_mcp
+```
+
+For local HTTP, pass `--transport http` or set `HERMIT_MCP_TRANSPORT=http`.
+Use `--root` or `HERMIT_MCP_ROOT` to select the write directory. The `hermit-hbc`
+Python distribution installs both `hermit-mcp` and `hermit mcp`; the release
+archives and the Debian package support `hermit mcp`. The Homebrew formula does
+not include the MCP server.
+
+```json
+{
+  "mcpServers": {
+    "hermit": {
+      "command": "/path/to/hermit/.venv/bin/python",
+      "args": ["-m", "hermit_mcp"],
+      "env": {
+        "PYTHONPATH": "/path/to/hermit",
+        "HERMIT_MCP_ROOT": "/path/to/patched-output"
+      }
+    }
+  }
+}
+```
+
+The server provides 24 read tools, 13 edit tools, three `hbc://` resources
+and an `analyze_function` prompt. See [`doc/mcp.md`](doc/mcp.md) for client
+configuration, tool parameters and write restrictions.
+
 ## Tests
 
 ```bash
@@ -376,7 +417,8 @@ see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md)
 | `packaging/` | Distribution: PyPI (`pyproject.toml` + `packaging/pypi/`), Homebrew formula, `nfpm` Debian config, PyInstaller `build-release.sh`. |
 | `seeder/` | Corpus generation: samples compiled with the Hermes compiler. |
 | `tests/` | Catch2 unit tests (`unit/`) and pytest integration tests (`integration/`). |
-| `doc/` | HBC format notes. |
+| `hermit_mcp/` | MCP server: `serde.py`, `session.py`, `permissions.py`, `tools_read.py`, `tools_edit.py`, `server.py`. |
+| `doc/` | HBC format notes and [`doc/mcp.md`](doc/mcp.md) (MCP server guide). |
 
 ## Limitations
 
