@@ -203,6 +203,51 @@ FOR_OF_SAMPLES = {
         "function f(mode) { var r = []; for (var x of [mode, 'q']) for (var c of 'ab') r.push(x + c); return r; }"),
 }
 
+# Generators driven from outside: g.return() and g.throw() at every step.
+_DRIVE = """
+function drive(make) {
+  var all = [];
+  for (var how of ['next', 'return', 'throw'])
+    for (var at = 0; at < 4; at++) {
+      var log = [], g = make(log), out = [];
+      for (var i = 0; i < 6; i++)
+        try { var r = g[i === at ? how : 'next'](i); out.push([r.value, r.done]); } catch (e) { out.push(String(e)); }
+      all.push([how, at, out, log, Object.keys(g)]);
+    }
+  return all;
+}
+"""
+GENERATOR_SAMPLES = {
+    # The variables of `f` are used by the generator and by `f` itself.
+    "captured_variables": (
+        "function f(a, b) { var n = 1; function* g(x) { n += x; var y = yield n + a; n += y; yield n + b; }"
+        " var i = g(2); return [i.next().value, i.next(5).value, n, i.next().done]; }",
+        ["1, 2", "'s', 3"]),
+    "captured_twice": (
+        "function f(a) { var n = 0; function outer(b) { var m = b; return function* () { n++; m += a; yield m; yield n; }; }"
+        " var p = outer(1), q = outer(10); return [[...p()], [...q()], [...p()], n]; }",
+        ["1", "5"]),
+    "finally": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " try { log.push('in'); yield a; yield 2; } finally { log.push('fin'); } yield 3; })(); }); }", ["1"]),
+    "finally_that_yields": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " try { try { yield a; } finally { log.push('f1'); var s = yield 'mid'; log.push(s); } }"
+        " finally { log.push('f2'); } })(); }); }", ["1"]),
+    "finally_that_returns_or_throws": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " try { yield 1; } finally { log.push('fin'); if (a) return 'over'; throw 'thrown'; } })(); }); }", ["0", "1"]),
+    "catch_only": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " try { yield a; } catch (e) { log.push('caught', e); } yield 2; })(); }); }", ["1"]),
+    "yield_in_for_of": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " for (var x of It(log, [1, 2, 3], a)) { yield x; log.push(x); } })(); }); }", ["0", "1", "3"]),
+    "yield_in_destructuring": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " var [x = yield 'd', y] = It(log, [undefined, 2, 3], a); log.push(x, y); })(); }); }", ["0", "1"]),
+}
+
 # Array destructuring has no loop: the iterator calls are spelled out.
 DESTRUCTURING_SAMPLES = {
     "defaults_and_holes": _logged("var [a, , b = 7, c = 8] = It(log, [1, 2, undefined], mode); return [a, b, c];"),
@@ -480,6 +525,13 @@ def test_same_behaviour_nested(version, sample, opt, tmp_path):
 def test_for_of(version, sample, opt, tmp_path):
     code = _check(version, opt, FOR_OF_SAMPLES[sample], _MODES, tmp_path, nested=True, prelude=ITERABLE)
     assert re.search(r"for \(\w+ of \w+\)", code) and "Symbol.iterator" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", GENERATOR_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_generator(version, sample, opt, tmp_path):
+    _check(version, opt, *GENERATOR_SAMPLES[sample], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

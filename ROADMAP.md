@@ -79,7 +79,8 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   reconstruct `function*` and `yield` from the `SaveGenerator`/`ResumeGenerator`
   skeleton and the synthetic `GeneratorResume` edges, dropping the
   `.return()/.throw()` completion scaffolding, and keep the value sent to
-  `.next()` (`r = yield v`); `for (k in o)` from `GetPNameList`/`GetNextPName`
+  `.next()` (`r = yield v`); a generator that runs code on `.return()` (`finally`)
+  gets it as a flag, `[r, returning] = yield v`, instead of a `finally` block; `for (k in o)` from `GetPNameList`/`GetNextPName`
   (a loop whose header also merges registers falls back to an explicit key list).
   On v98/v99 generators are state machines over a plain step function: they are
   written as such, with the iterator object around them, and the ones with jumps

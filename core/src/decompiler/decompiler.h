@@ -111,6 +111,9 @@ struct DecompileContext {
     // Source of a closure as a function expression, or "" to name it instead.
     // Unset: always name it.
     std::function<std::string(const Instruction&, uint32_t)> closureText;
+    // Whether the body of this generator function is resumed with [value, returning]
+    // (see structureCFG). Unset: never.
+    std::function<bool(uint32_t)> resumedWithFlag;
 };
 
 // One leaf (non control-flow) instruction as a line of pseudo-JS; also Ret and
@@ -123,11 +126,15 @@ std::string emitExpression(const Instruction& instr, const DecompileContext& ctx
 // CFG and returns the function body (no signature). A function it can't rebuild
 // faithfully (irreducible CFG) is dumped per block under "// unstructured
 // region: B<n>" comments, with its jumps as comments.
+// `resumedWithFlag` is set when a generator runs code of its own on .return()
+// (a `finally`): each `yield` then gives [value, returning], as in the bytecode,
+// and the caller must drive the generator accordingly.
 std::string structureCFG(
     const CFGData&                            cfg,
     const std::vector<ExceptionHandlerInfo>&  exceptionHandlers,
     const std::vector<SourceLocation>&        srcLocs,
     const DecompileContext&                   ctx,
-    bool                                      isGenerator = false);
+    bool                                      isGenerator = false,
+    bool*                                     resumedWithFlag = nullptr);
 
 } // namespace hbc

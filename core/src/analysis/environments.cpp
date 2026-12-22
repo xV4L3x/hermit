@@ -285,7 +285,9 @@ EnvModel computeEnvironments(const HBCFile& self) {
             if (!slotEnv || !stored) continue;
             auto [it, isNew] = envInSlot.try_emplace({*slotEnv, a.slot}, stored);
             if (!isNew && it->second != stored) it->second = std::nullopt;
-            if (!(*slotEnv == *stored)) model.keptIn.try_emplace(*stored, *slotEnv);
+            // Only its creator's: a v98+ generator also keeps a shortcut to the
+            // scopes around it, which live on their own.
+            if (stored->function == f && !(*slotEnv == *stored)) model.keptIn.try_emplace(*stored, *slotEnv);
         }
         // A load can go through another loaded environment: repeat until stable.
         for (size_t known = SIZE_MAX; known != loadedEnv.size();) {

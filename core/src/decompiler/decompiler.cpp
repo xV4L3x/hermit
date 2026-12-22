@@ -314,6 +314,17 @@ std::string emitExpression(const Instruction& instr, const DecompileContext& ctx
     return out;
 }
 
+// Makes a generator whose yields give [value, returning] behave as usual from
+// outside. Suspended at a yield, .return() resumes it, so that its `finally` runs;
+// in any other state the native method does.
+static const char* const DRIVE_WITH_FLAG =
+    "((g) => { let paused = false, busy = false; const {next, throw: thrown, return: ret} = g; "
+    "const run = (f, v) => { if (busy) return f.call(g, v); busy = true; paused = false; "
+    "try { const r = f.call(g, v); paused = !r.done; return r; } finally { busy = false; } }; "
+    "return Object.defineProperties(g, {next: {value: (v) => run(next, [v, false])}, "
+    "throw: {value: (v) => run(thrown, v)}, "
+    "return: {value: (v) => paused ? run(next, [v, true]) : run(ret, v)}}); })";
+
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx) {
     const auto& op = instr.operands;
     const std::string& mn = instr.mnemonic;
@@ -623,8 +634,10 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         const bool makesGenerator = !text.empty() && !isClosureCreation(mn);
         // Static Hermes compiles the body to a plain step(action, value).
         if (makesGenerator && text.rfind("function*", 0) != 0)
-            return reg(0) + " = ((step) => ({next: (v) => step(0, v), throw: (v) => step(1, v), "
+            return reg(0) + " = ((step) => Object.create({next: (v) => step(0, v), throw: (v) => step(1, v), "
                    "return: (v) => step(2, v), [Symbol.iterator]() { return this; }}))(" + text + ");";
+        if (makesGenerator && ctx.resumedWithFlag && ctx.resumedWithFlag(op[2].u32))
+            return reg(0) + " = " + DRIVE_WITH_FLAG + "((" + text + ").apply(this, arguments));";
         if (makesGenerator) return reg(0) + " = (" + text + ").apply(this, arguments);";
         if (!text.empty()) return reg(0) + " = " + text + ";";
     }
@@ -838,14 +851,17 @@ class Structurer {
 public:
     Structurer(const CFGData& cfg, const std::vector<ExceptionHandlerInfo>& handlers,
                const DecompileContext& ctx, const SrcLookup& src, bool isGenerator,
-               std::set<uint32_t>& notForOf)
-        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator), notForOf_(notForOf) {
+               std::set<uint32_t>& notForOf, bool& resumedWithFlag)
+        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator), notForOf_(notForOf),
+          resumedWithFlag_(resumedWithFlag) {
         build(handlers);
     }
 
-    // nullopt: a loop written as for-of got in the way. It is in `notForOf` now,
-    // so the next attempt spells it out.
+    // nullopt: try again. A loop written as for-of got in the way, and is in
+    // `notForOf` now, so that the next attempt spells it out; or .return() needs
+    // code of its own, and `resumedWithFlag` is set.
     std::optional<std::string> run() {
+        if (flagMissing_) { resumedWithFlag_ = true; return std::nullopt; }
         std::string out = attempts();
         if (!gaveUp_ || forOf_.empty()) return out;
         if (badForOf_ != NO_BLOCK) notForOf_.insert(nodes_[badForOf_].start);
@@ -993,6 +1009,12 @@ private:
 
         findForIn(catchStart);
         findForOf(catchStart);
+        // A for-of closes its iterator on .return(): nothing else does.
+        for (const auto& [resume, iterator] : closedOnReturn_)
+            if (std::none_of(forOf_.begin(), forOf_.end(), [&, r = resume, it = iterator](const auto& kv) {
+                    return kv.second.iterator == it && r < kv.second.body.size() && kv.second.body[r];
+                })) flagMissing_ = true;
+        if (flagMissing_) return;
         if (!computeDominators(catchStart)) return;
         if (!computeRegions(catchStart)) return;
         ok_ = computePlacement();
@@ -1011,9 +1033,36 @@ private:
         return r;
     }
 
+    // Whether the code from `b` on only returns the value in `value`, as a JS
+    // yield does by itself on .return(). `closes`: iterators it closes first.
+    bool onlyReturns(uint32_t b, uint32_t value, std::vector<uint32_t>& closes) const {
+        std::set<uint32_t> holds{value};
+        for (size_t steps = 0; steps < nodes_.size(); steps++) {
+            const Node& n = nodes_[b];
+            for (const Instruction* i : n.ins) {
+                const std::string& m = i->mnemonic;
+                if (m == "Ret") return holds.count(i->operands.at(0).u32) != 0;
+                if (m == "CompleteGenerator" || m == "Jmp" || m == "JmpLong") continue;
+                if (m == "IteratorClose" && i->operands.size() >= 2 && !i->operands[1].u32) {
+                    closes.push_back(i->operands[0].u32);
+                } else if (isMov(*i)) {
+                    if (holds.count(i->operands[1].u32)) holds.insert(i->operands[0].u32);
+                    else holds.erase(i->operands[0].u32);
+                } else if (m.rfind("LoadConst", 0) == 0) {
+                    holds.erase(i->operands.at(0).u32);
+                } else {
+                    return false;
+                }
+            }
+            if (n.term != Term::Jump) return false;
+            b = n.succ[0];
+        }
+        return false;
+    }
+
     // After a yield, a branch on the second output of ResumeGenerator leaves when
-    // the caller used .return(). A JS yield does that by itself: drop that edge,
-    // and the completion blocks behind it.
+    // the caller used .return(). If that is all it does, a JS yield does it by
+    // itself: drop that edge, and the completion blocks behind it.
     void dropCompletionGuards() {
         std::vector<uint32_t> work;
         for (auto& n : nodes_)
@@ -1026,6 +1075,16 @@ private:
                                i->operands[1].u32 == flag;
                     })) continue;
                 const size_t done = ifFalse ? 1 : 0;
+                // Before the body starts, .return() never gets here.
+                if (!has(n, "StartGenerator")) {
+                    if (resumedWithFlag_) continue;
+                    const auto resume = std::find_if(n.ins.begin(), n.ins.end(), [](const Instruction* i) {
+                        return i->mnemonic == "ResumeGenerator"; });
+                    std::vector<uint32_t> closes;
+                    if (!onlyReturns(n.succ[done], (*resume)->operands[0].u32, closes)) flagMissing_ = true;
+                    for (uint32_t it : closes)
+                        closedOnReturn_.push_back({static_cast<uint32_t>(&n - nodes_.data()), it});
+                }
                 if (has(nodes_[n.succ[done]], "CompleteGenerator")) work.push_back(n.succ[done]);
                 n.succ = {n.succ[1 - done]};
                 n.term = Term::Jump;
@@ -1119,6 +1178,7 @@ private:
     struct ForOf {
         std::string text;        // "v of source"
         std::vector<bool> body;  // nodes that run before the iterator is closed
+        uint32_t iterator = 0;   // register
     };
 
     // No effect and no exception: may run before or after the iterator is touched.
@@ -1440,7 +1500,7 @@ private:
         }
         dropped_.insert(drop.begin(), drop.end());
         body[h] = true;
-        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body)};
+        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body), it};
     }
 
     static bool endsInJmp(const Node& n) {
@@ -1760,8 +1820,12 @@ private:
                 std::string sent;  // the value passed to .next(), if the resume point reads it
                 const Node& resume = nodes_[n.succ[0]];
                 if (!resume.ins.empty() && resume.ins[0]->mnemonic == "ResumeGenerator" &&
-                    !resume.ins[0]->operands.empty())
-                    sent = regName(ctx_, resume.ins[0]->operands[0].u32) + " = ";
+                    resume.ins[0]->operands.size() >= 2) {
+                    sent = regName(ctx_, resume.ins[0]->operands[0].u32);
+                    if (resumedWithFlag_)
+                        sent = "[" + sent + ", " + regName(ctx_, resume.ins[0]->operands[1].u32) + "]";
+                    sent += " = ";
+                }
                 out += indentStr(indent) + sent + "yield " +
                        regName(ctx_, n.ins.back()->operands.at(0).u32) + ";\n";
                 break;
@@ -2192,6 +2256,9 @@ private:
     std::map<uint32_t, ForOf> forOf_;            // by header
     std::set<const Instruction*> dropped_;       // what the for-of loops do by themselves
     std::set<uint32_t>& notForOf_;               // offsets of headers not to write as for-of
+    bool& resumedWithFlag_;                      // each yield gives [value, returning]
+    bool flagMissing_ = false;                   // ... and has to, but didn't in this attempt
+    std::vector<std::pair<uint32_t, uint32_t>> closedOnReturn_;  // (resume node, iterator register)
     uint32_t badForOf_ = NO_BLOCK;               // the for-of that made the attempt fail
     bool gaveUp_ = false;
     bool plainForIn_ = false;                    // give up on for-in, keep the explicit key list
@@ -2206,15 +2273,19 @@ std::string structureCFG(
     const std::vector<ExceptionHandlerInfo>& exceptionHandlers,
     const std::vector<SourceLocation>& srcLocs,
     const DecompileContext& ctx,
-    bool isGenerator)
+    bool isGenerator,
+    bool* resumedWithFlag)
 {
     if (cfg.blocks.empty()) return "";
 
     const SrcLookup srcLookup(srcLocs);
-    std::set<uint32_t> notForOf;  // every failed attempt adds to it
+    std::set<uint32_t> notForOf;  // every failed attempt adds to it, or sets `flag`
+    bool flag = false;
     while (true)
-        if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator, notForOf).run())
+        if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator, notForOf, flag).run()) {
+            if (resumedWithFlag) *resumedWithFlag = flag;
             return *out;
+        }
 }
 
 // =============================================================================
@@ -2356,6 +2427,7 @@ struct NestedScopes {
     const HBCFile& self;
     std::vector<uint32_t> active;  // functions being written, outermost first
     std::vector<std::pair<EnvKey, EnvKey>> standsFor;  // assumed environment, actual one
+    std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
 
 private:
     // The function whose call the variables of `env` live as long as.
@@ -2635,6 +2707,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     DecompileContext ctx{regNames, funcs, self.strings(), envSlotNames, ownEnvReg,
                          self.array_buffer(), self.obj_key_buffer(), self.obj_value_buffer(), self.bigints(), &annots,
                          &paramNames, thisReg, format, {}};
+    if (nest) ctx.resumedWithFlag = [&](uint32_t f) { return nest->resumedWithFlag.count(f) != 0; };
     if (nest)
         ctx.closureText = [&](const Instruction& at, uint32_t child) -> std::string {
             if (!nest->inlined(child)) return "";
@@ -2670,8 +2743,11 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         cfgData.blocks[cfgData.entryId].instructions[0].mnemonic == "StartGenerator";
 
     if (nest) nest->active.push_back(functionIndex);
-    const std::string code = structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx, isGenerator);
+    bool resumedWithFlag = false;
+    const std::string code =
+        structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx, isGenerator, &resumedWithFlag);
     if (nest) nest->active.pop_back();
+    if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
     std::string params;
     bool simpleParams = true;
@@ -2705,6 +2781,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             body += "  // note: a captured scope is created once per iteration, shown here as shared\n";
     }
     if (!declared.empty()) body += "  let " + declared + ";\n";
+    if (resumedWithFlag)
+        body += "  // each yield gives [value, returning]: returning is true on .return(value)\n";
     body += code;
 
     if (isInner)
