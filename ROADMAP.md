@@ -102,6 +102,22 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   from the first default value on get `= undefined`, so that `length` is kept.
   Remaining: spread in calls and arrays (`HermesBuiltin.arraySpread` / `apply`),
   still written as VM builtins that JS can't reach.
+- **[planned]** `B53` build a JavaScript AST instead of text, to clean the code up
+  before it is printed. Today each instruction becomes a string and the structurer
+  concatenates strings, so nothing can be simplified afterwards. The AST is built
+  straight from the bytecode, not by parsing the emitted JS: that would lose the
+  registers each instruction reads and writes, what can throw or have side effects,
+  and the bytecode offsets. Each node keeps its offsets, so that a line of clean
+  code still leads to the instructions to patch. Steps:
+  1. nodes and printer, with the output unchanged byte for byte;
+  2. pruning: constants and copies moved to where they are used, dead stores removed;
+  3. shapes: object literals, short `switch`, `else if`, `[a, b] = o`, `f(...a)`;
+  4. names and declarations: `const status = order.status` instead of `r2`.
+
+  An expression is moved only when the order of getters, calls and exceptions
+  provably stays the same (`tests/fuzz` checks it). The register-level view stays
+  available for patching. Start after the spread work, which edits the same
+  emission code.
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`
   engine guard paired with `DeclareGlobalVar`.
 - **[planned]** `B22` JS semantics for the WASM/asm.js opcodes (`0xC0`–`0xCD`).
