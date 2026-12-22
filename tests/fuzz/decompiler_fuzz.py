@@ -121,7 +121,16 @@ function drive(g, mode) {
   }
   return out.join('~');
 }
+// Shows whether the strings are the same object each time (per place in the source:
+// Hermes compiles big files in pieces, which don't share them).
+function tag(s) {
+  var again = tag.seen[s[0]] === s;
+  tag.seen[s[0]] = s;
+  return [s.join('|'), s.raw.join('|'), again].concat([].slice.call(arguments, 1)).join();
+}
+function constructs(f) { try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
 function check(name, f) {
+  tag.seen = {};  // programs must not affect each other
   print(name + ' ' + [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
     steps = 0;
     try {
@@ -149,7 +158,8 @@ class Generator:
         star = "*" if self.in_generator else ""
         body = " ".join(self.statement(["a", "b", "c", "d"]) for _ in range(self.rnd.randint(2, 5)))
         return (f"function{star} t{self.index}(a, b) {{ var c = 1, d = 'q', log = Log(), o2 = {{k: 1, z: 2}}; "
-                "var o = {v: 7, m: function (x, y) { return J([this.v, x, y, arguments.length]); }}; "
+                "var o = {v: 7, m: function (x, y) { return J([this.v, x, y, arguments.length]); }, "
+                "get g() { log.push('get g'); return function (z) { return {get z() { log.push('z'); return z; }}; }; }}; "
                 f"{body} return J([log, a, b, c, d]); }}")
 
     def expr(self, names, depth=0):
@@ -170,6 +180,15 @@ class Generator:
             return rnd.choice(["'x'", "'ab'", "null", "undefined", "true"])
         if k < .60:
             return f"({sub()} {rnd.choice(['+', '-', '*', '===', '<'])} {sub()})"
+        if k < .605:
+            return f"(({sub()}) ** {rnd.choice(['2', sub()])})"
+        if k < .61:
+            return "(1 / -0)"
+        if k < .62:
+            self.count += 1
+            return f"tag`a{self.count}${{{sub()}}}\\n${{{sub()}}}`"
+        if k < .625:
+            return f"o.g({sub()}).z"
         if k < .66:
             return f"o.m({args(5)})"
         if k < .70:
@@ -271,8 +290,14 @@ class Generator:
             f"log.push(J(f{i}({self.expr(names)}, {self.expr(names)})));",
             f"o2 = {{h: f{i}}}; log.push(J(o2.h({self.expr(names)})));",
             f"log.push(J([1, 2].map(f{i})));",
+            f"log.push(f{i}.name, constructs(f{i}));",
             f"log.push(J(f{i}(1)), J(f{i}(2, 3)));",
             f"log.push(f{i}.length, J(f{i}()), J(f{i}(undefined, 1, 2, 3)));"])
+        form = rnd.random()
+        if form < .2:
+            return f"var f{i} = {rest.replace(') {', ') => {', 1)}; {call}"
+        if form < .3:
+            return f"var {{ m{i}: f{i} }} = {{ m{i}{rest} }}; {call}"
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
 
     def guarded_yield(self, names, depth, i):
