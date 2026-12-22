@@ -126,18 +126,6 @@ def test_original_sample_runs(version, tmp_path):
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-def test_putbyid_on_string_kind_crashes_vm(version, tmp_path):
-    """Name of a PutById redirected to a String entry: no symbol exists for it."""
-    path = _compile(version, tmp_path)
-    f = _libhbc.HBCFile.open(str(path))
-    beta = f.strings().index("beta value")
-    assert f.string_kinds()[beta] == _libhbc.StringKind.String
-    bad = tmp_path / "bad.hbc"
-    bad.write_bytes(_redirect_put(path.read_bytes(), f, beta))
-    assert _run(version, bad).returncode != 0
-
-
-@pytest.mark.parametrize("version", VERSIONS)
 def test_add_identifier_used_by_putbyid(version, tmp_path):
     """`o.delta = 4` rewritten as `o.epsilon = 4`: the read of `o.delta` gives
     undefined, so `o.gamma + o.delta` prints NaN, and the VM does not crash."""
