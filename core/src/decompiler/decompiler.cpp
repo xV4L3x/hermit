@@ -2388,9 +2388,10 @@ private:
                 out += ind + "// line " + std::to_string(loc->line) + "\n";
                 prev = loc;
             }
-            for (size_t nl = line.find('\n'); nl != std::string::npos; nl = line.find('\n', nl + 1))
-                line.insert(nl + 1, ind);  // a nested function
-            out += ind + line + "\n";
+            size_t from = 0;  // more than one line: a nested function
+            for (size_t nl; (nl = line.find('\n', from)) != std::string::npos; from = nl + 1)
+                out.append(ind).append(line, from, nl + 1 - from);
+            out.append(ind).append(line, from).append("\n");
         }
         return out;
     }
