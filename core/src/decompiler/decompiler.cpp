@@ -390,6 +390,11 @@ static const char* const DRIVE_WITH_FLAG =
     "throw: {value: (v) => run(thrown, v)}, "
     "return: {value: (v) => paused ? run(next, [v, true]) : run(ret, v)}}); })";
 
+// HermesBuiltin.spawnAsync, where the async function could not be rebuilt.
+static const char* const SPAWN_ASYNC =
+    "(async function(make, self, args) { const g = make.apply(self, args); let r = g.next(); while (!r.done) { "
+    "let v; try { v = await r.value; } catch (e) { r = g.throw(e); continue; } r = g.next(v); } return r.value; })";
+
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx) {
     const auto& op = instr.operands;
     const std::string& mn = instr.mnemonic;
@@ -686,8 +691,10 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         const std::string callee = mn.rfind("CallDirect", 0) == 0 ? funcRefName(ctx, op[2].u32) : reg(1);
         return reg(0) + " = " + (known ? call(callee, args) : callee + "(" + list + ")") + ";";
     }
-    if (mn == "GetBuiltinClosure" && op.size() >= 2)
-        return reg(0) + " = " + builtinRef(ctx, op[1].u32) + ";";
+    if (mn == "GetBuiltinClosure" && op.size() >= 2) {
+        const std::string name = builtinRef(ctx, op[1].u32);
+        return reg(0) + " = " + (name == "HermesBuiltin.spawnAsync" ? SPAWN_ASYNC : name) + ";";
+    }
 
     // ---- Closures ----
     static const std::unordered_set<std::string> CREATE_CLOSURE = {
@@ -919,9 +926,9 @@ constexpr uint32_t FUNCTION_END = NO_BLOCK - 1;  // "control falls off the end o
 class Structurer {
 public:
     Structurer(const CFGData& cfg, const std::vector<ExceptionHandlerInfo>& handlers,
-               const DecompileContext& ctx, const SrcLookup& src, bool isGenerator,
+               const DecompileContext& ctx, const SrcLookup& src, BodyKind kind,
                std::set<uint32_t>& notForOf, bool& resumedWithFlag)
-        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator), notForOf_(notForOf),
+        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(kind.generator), kind_(kind), notForOf_(notForOf),
           resumedWithFlag_(resumedWithFlag) {
         build(handlers);
     }
@@ -1059,6 +1066,8 @@ private:
         }
         entry_ = first[cfg_.entryId];
         if (isGenerator_) dropCompletionGuards();
+        if (kind_.async) suppressUnreachable(handlers);
+        if (kind_.setupYield) setupYield_ = firstYield();
 
         // Handlers sharing a target are one try (Hermes splits its range around
         // code that must not be covered, e.g. an inlined `finally`).
@@ -1147,6 +1156,12 @@ private:
                 // Before the body starts, .return() never gets here.
                 if (!has(n, "StartGenerator")) {
                     if (resumedWithFlag_) continue;
+                    // Nobody calls .return() on the generator behind an async function.
+                    if (kind_.async) {
+                        n.succ = {n.succ[1 - done]};
+                        n.term = Term::Jump;
+                        continue;
+                    }
                     const auto resume = std::find_if(n.ins.begin(), n.ins.end(), [](const Instruction* i) {
                         return i->mnemonic == "ResumeGenerator"; });
                     std::vector<uint32_t> closes;
@@ -1166,6 +1181,39 @@ private:
             for (uint32_t s : n.succ)
                 if (has(nodes_[s], "CompleteGenerator")) work.push_back(s);
         }
+    }
+
+    // What only the dropped edges led to, e.g. a copy of a `finally`.
+    void suppressUnreachable(const std::vector<ExceptionHandlerInfo>& handlers) {
+        std::vector<bool> seen(nodes_.size(), false);
+        std::vector<uint32_t> work{entry_};
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            if (seen[b]) continue;
+            seen[b] = true;
+            work.insert(work.end(), nodes_[b].succ.begin(), nodes_[b].succ.end());
+            for (const auto& h : handlers)
+                if (nodes_[b].start < h.end && nodes_[b].end > h.start)
+                    for (uint32_t c = 0; c < nodes_.size(); c++)
+                        if (nodes_[c].start == h.target) work.push_back(c);
+        }
+        for (uint32_t b = 0; b < nodes_.size(); b++)
+            if (!seen[b]) nodes_[b].suppressed = true;
+    }
+
+    uint32_t firstYield() const {
+        std::vector<bool> seen(nodes_.size(), false);
+        std::vector<uint32_t> work{entry_};
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            if (seen[b]) continue;
+            seen[b] = true;
+            if (nodes_[b].term == Term::Yield) return b;
+            work.insert(work.end(), nodes_[b].succ.begin(), nodes_[b].succ.end());
+        }
+        return NO_BLOCK;
     }
 
     // Finds the loops Hermes makes of `for (k in o)`:
@@ -1886,6 +1934,7 @@ private:
                 return NO_BLOCK;
             case Term::Yield: {
                 out += statements(n, indent, 1);
+                if (b == setupYield_) break;
                 std::string sent;  // the value passed to .next(), if the resume point reads it
                 const Node& resume = nodes_[n.succ[0]];
                 if (!resume.ins.empty() && resume.ins[0]->mnemonic == "ResumeGenerator" &&
@@ -1895,7 +1944,7 @@ private:
                         sent = "[" + sent + ", " + regName(ctx_, resume.ins[0]->operands[1].u32) + "]";
                     sent += " = ";
                 }
-                out += indentStr(indent) + sent + "yield " +
+                out += indentStr(indent) + sent + (kind_.async ? "await " : "yield ") +
                        regName(ctx_, n.ins.back()->operands.at(0).u32) + ";\n";
                 break;
             }
@@ -2325,6 +2374,8 @@ private:
     std::map<uint32_t, ForOf> forOf_;            // by header
     std::set<const Instruction*> dropped_;       // what the for-of loops do by themselves
     std::set<uint32_t>& notForOf_;               // offsets of headers not to write as for-of
+    const BodyKind kind_;
+    uint32_t setupYield_ = NO_BLOCK;             // node, see BodyKind
     bool& resumedWithFlag_;                      // each yield gives [value, returning]
     bool flagMissing_ = false;                   // ... and has to, but didn't in this attempt
     std::vector<std::pair<uint32_t, uint32_t>> closedOnReturn_;  // (resume node, iterator register)
@@ -2342,7 +2393,7 @@ std::string structureCFG(
     const std::vector<ExceptionHandlerInfo>& exceptionHandlers,
     const std::vector<SourceLocation>& srcLocs,
     const DecompileContext& ctx,
-    bool isGenerator,
+    BodyKind kind,
     bool* resumedWithFlag)
 {
     if (cfg.blocks.empty()) return "";
@@ -2351,7 +2402,7 @@ std::string structureCFG(
     std::set<uint32_t> notForOf;  // every failed attempt adds to it, or sets `flag`
     bool flag = false;
     while (true)
-        if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator, notForOf, flag).run()) {
+        if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, kind, notForOf, flag).run()) {
             if (resumedWithFlag) *resumedWithFlag = flag;
             return *out;
         }
@@ -2586,28 +2637,90 @@ bool mentions(const std::string& code, const std::string& name) {
 // A closure with the `name` of the original, and which `new` refuses if it did
 // there (arrows and methods). `rest`: from the parameters on.
 std::string functionExpression(const FunctionInfo& fi, const std::string& params, const std::string& rest,
-                               const std::string& body, bool ownThis) {
-    const bool constructs = !fi.prohibitConstruct;
+                               const std::string& body, bool ownThis, const std::string& keyword = "function") {
+    // `new` refuses an async function by itself.
+    const bool constructs = !fi.prohibitConstruct || keyword != "function";
     const std::string arrow = "(" + params + ") => " + rest.substr(params.size() + 3);
     if (fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0) {
         // Not a plain `r1 = function...`, which would be named "r1".
-        if (constructs) return "(0, function" + rest + ")";
+        if (constructs) return "(0, " + keyword + rest + ")";
         if (!ownThis) return "(0, " + arrow + ")";
         return "({\"\"" + rest + "})[\"\"]";
     }
     // The name of a function expression is a variable of its body: only if that
     // hides nothing.
     if (constructs && isValidIdentifier(fi.name) && fi.name != "eval" && fi.name != "arguments" &&
-        !mentions(body, fi.name)) return "function " + fi.name + rest;
+        !mentions(body, fi.name)) return keyword + " " + fi.name + rest;
     std::string key = isIdentifierName(fi.name) ? fi.name : jsStringLiteral(fi.name);
     if ((constructs || !ownThis) && fi.name == "__proto__") key = "[\"__proto__\"]";
-    const std::string value = constructs ? ": function" + rest : ownThis ? rest : ": " + arrow;
+    const std::string value = constructs ? ": " + keyword + rest : ownThis ? rest : ": " + arrow;
     return "({" + key + value + "})" + propAccess("", fi.name);
 }
 
+// An async function is compiled to three (v94-96):
+//     f:     return spawnAsync(shell, this, arguments)
+//     shell: makes the generator object; also runs it up to its first yield when
+//            the parameters have default values
+//     body:  the generator, with a yield for each await
+// At -O0 the first two also fill variables, functions included, that nobody reads.
+struct AsyncParts {
+    uint32_t function = 0, shell = 0, body = 0;
+    bool setupYield = false;
+};
+
+std::optional<AsyncParts> asyncParts(const HBCFile& self, uint32_t functionIndex) {
+    const auto& funcs = self.functions();
+    const FormatVersion* format = formatForVersion(self.version());
+    // The function that `f` makes, if everything else it does is among `allowed`.
+    auto onlyChild = [&](uint32_t f, std::initializer_list<const char*> allowed, size_t& calls,
+                         bool& spawns) -> std::optional<uint32_t> {
+        std::optional<uint32_t> child;
+        if (f >= funcs.size() || !funcs[f].exceptionHandlers.empty()) return std::nullopt;
+        for (const auto& i : self.disasm(f)) {
+            const std::string& mn = i.mnemonic;
+            if (isClosureOrGenerator(mn) && i.operands.size() >= 3) {
+                const uint32_t made = i.operands[2].u32;
+                const bool part = !isClosureCreation(mn) ||
+                                  (made < funcs.size() && funcs[made].name.rfind("?anon_0_", 0) == 0);
+                if (part && child) return std::nullopt;
+                if (part) child = made;
+            } else if (mn == "GetBuiltinClosure" && i.operands.size() >= 2) {
+                const char* name = format->builtinName(i.operands[1].u32);
+                if (!name || std::string(name) != "HermesBuiltin.spawnAsync") return std::nullopt;
+                spawns = true;
+            } else if (mn.rfind("Call", 0) == 0 && mn.rfind("CallBuiltin", 0) != 0) {
+                calls++;
+            } else if (std::none_of(allowed.begin(), allowed.end(),
+                                    [&](const char* p) { return mn.rfind(p, 0) == 0; })) {
+                return std::nullopt;
+            }
+        }
+        return child;
+    };
+    AsyncParts parts;
+    parts.function = functionIndex;
+    size_t calls = 0;
+    bool spawns = false;
+    const auto shell = onlyChild(functionIndex, {"LoadConstUndefined", "ReifyArguments", "CreateArguments", "Mov",
+        "CreateEnvironment", "GetEnvironment", "LoadThisNS", "CoerceThisNS", "GetNewTarget", "Store", "LoadParam", "Ret"}, calls, spawns);
+    if (!shell || !spawns || calls != 1) return std::nullopt;
+    calls = 0;
+    spawns = false;
+    const auto body = onlyChild(*shell, {"CreateEnvironment", "GetEnvironment", "GetById", "Mov",
+        "LoadConstUndefined", "LoadThisNS", "CoerceThisNS", "GetNewTarget", "Store", "LoadParam", "Ret"}, calls, spawns);
+    if (!body || spawns || calls > 1 || *body >= funcs.size()) return std::nullopt;
+    const auto code = self.disasm(*body);
+    if (code.empty() || code.front().mnemonic != "StartGenerator") return std::nullopt;
+    parts.shell = *shell;
+    parts.body = *body;
+    parts.setupYield = calls == 1;
+    return parts;
+}
+
 // `creationVisible`: false for a function that no code can see, only its calls.
+// `async`: `functionIndex` is the body of this async function.
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible = true);
+                              bool creationVisible = true, const AsyncParts* async = nullptr);
 
 } // namespace
 
@@ -2626,7 +2739,7 @@ std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
 namespace {
 
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible) {
+                              bool creationVisible, const AsyncParts* async) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -2634,7 +2747,18 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             "decompile: function index " + std::to_string(functionIndex) +
             " out of range (functionCount=" + std::to_string(funcs.size()) + ")");
     }
+
+    if (!async)
+        if (const auto parts = asyncParts(self, functionIndex);
+            parts && !(funcs[functionIndex].hasPreservedSource && !funcs[functionIndex].sourceIsHidden && !isInner)) {
+            std::string code = decompileFunction(self, parts->body, nest, creationVisible, &*parts);
+            // Not if something does read a variable of the functions left out.
+            if (!nest || (nest->declaredBy(parts->function).empty() && nest->declaredBy(parts->shell).empty()))
+                return code;
+        }
     const FunctionInfo& fi = funcs[functionIndex];
+    const uint32_t shownIndex = async ? async->function : functionIndex;
+    const FunctionInfo& shown = funcs[shownIndex];  // the one the code outside knows
 
     // "show source" directive (see Function Source Table): Hermes kept the
     // function's original source, which beats any decompilation.
@@ -2658,7 +2782,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const FormatVersion* format = formatForVersion(self.version());
     const int64_t extra = format->callerExtraRegisters();
     const int64_t thisReg = static_cast<int64_t>(fi.frameSize) - extra - 1;  // < 0: makes no calls
-    const uint32_t headerParams = fi.paramCount > 0 ? fi.paramCount - 1 : 0;  // paramCount includes `this`
+    const uint32_t headerParams = shown.paramCount > 0 ? shown.paramCount - 1 : 0;  // paramCount includes `this`
 
     std::unordered_map<uint32_t, InstrAnnot> annots;
     annotateBuiltinArgs(cfgData, thisReg, format, annots);
@@ -2865,7 +2989,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (nest) nest->active.push_back(functionIndex);
     bool resumedWithFlag = false;
     const std::string code =
-        structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx, isGenerator, &resumedWithFlag);
+        structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx,
+                     {isGenerator, async != nullptr, async && async->setupYield}, &resumedWithFlag);
     if (nest) nest->active.pop_back();
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
@@ -2906,8 +3031,10 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     body += code;
 
     if (isInner) {
-        const std::string rest = "(" + params + ") {  // func[" + std::to_string(functionIndex) + "] " +
-                                 commentText(fi.name) + "\n" + body + "}";
+        const std::string rest = "(" + params + ") {  // func[" + std::to_string(shownIndex) + "] " +
+                                 commentText(shown.name) + (async ? ", body in func[" + std::to_string(functionIndex) + "]" : "") +
+                                 "\n" + body + "}";
+        if (async) return strictOpen + functionExpression(shown, params, rest, body, true, "async function") + strictClose;
         if (isGenerator || !creationVisible)
             return strictOpen + "function" + (isGenerator ? "*" : "") + rest + strictClose;
         return strictOpen + functionExpression(fi, params, rest, body, usesOwnThis(instrs) || copiesArguments) +
@@ -2917,25 +3044,27 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
     bool calledDirectly = false;
     for (const auto& cs : self.call_graph())
-        if (cs.calleeIndex == functionIndex && cs.isDirect) { calledDirectly = true; break; }
+        if (cs.calleeIndex == shownIndex && cs.isDirect) { calledDirectly = true; break; }
 
     int32_t moduleId = -1;
     for (const auto& mod : self.recover_modules())
-        if (mod.functionIndex == functionIndex) { moduleId = static_cast<int32_t>(mod.moduleId); break; }
+        if (mod.functionIndex == shownIndex) { moduleId = static_cast<int32_t>(mod.moduleId); break; }
 
-    const std::string name = headerName(fi, functionIndex);
+    const std::string name = headerName(shown, shownIndex);
 
     std::ostringstream out;
-    out << "// func[" << functionIndex << "] " << commentText(fi.name) << " \xe2\x80\x94 decompiled by hermit\n";
-    out << "// paramCount = " << fi.paramCount << " (this + " << jsParams
+    out << "// func[" << shownIndex << "] " << commentText(shown.name) << " \xe2\x80\x94 decompiled by hermit\n";
+    if (async) out << "// async function, body in func[" << functionIndex << "]\n";
+    out << "// paramCount = " << shown.paramCount << " (this + " << jsParams
         << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
     if (moduleId >= 0) out << "// module #" << moduleId << "\n";
 
-    const char* star = isGenerator ? "*" : "";
+    const char* star = isGenerator && !async ? "*" : "";
+    const char* keyword = async ? "async function" : "function";
     if (calledDirectly && strictOpen.empty())
-        out << "function" << star << " " << name << "(" << params << ") {\n";
+        out << keyword << star << " " << name << "(" << params << ") {\n";
     else
-        out << "const " << name << " = " << strictOpen << "function" << star << "(" << params << ") {\n";
+        out << "const " << name << " = " << strictOpen << keyword << star << "(" << params << ") {\n";
     out << body;
     out << "}" << strictClose << "\n";
 

@@ -124,6 +124,13 @@ struct DecompileContext {
 // without emitting an empty line.
 std::string emitExpression(const Instruction& instr, const DecompileContext& ctx);
 
+struct BodyKind {
+    bool generator = false;  // has yields (starts with StartGenerator)
+    bool async     = false;  // ... which are the awaits of an async function
+    // The first yield only marks the end of the parameters' default values.
+    bool setupYield = false;
+};
+
 // Rebuilds the control flow (if/else, loops, switch, try/catch, yield) from the
 // CFG and returns the function body (no signature). A function it can't rebuild
 // faithfully (irreducible CFG) is dumped per block under "// unstructured
@@ -136,7 +143,7 @@ std::string structureCFG(
     const std::vector<ExceptionHandlerInfo>&  exceptionHandlers,
     const std::vector<SourceLocation>&        srcLocs,
     const DecompileContext&                   ctx,
-    bool                                      isGenerator = false,
+    BodyKind                                  kind = {},
     bool*                                     resumedWithFlag = nullptr);
 
 } // namespace hbc

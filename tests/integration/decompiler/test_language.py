@@ -263,6 +263,30 @@ SAMPLES = {
     'non-ASCII names': (
         "function f(a){var o={'\\u2aaa':a,'\\u00e9t\\u00e9':2};o['\\u2aaa']++;o.\\u00f9=function \\u00e8(){};return [o,o.\\u00f9.name]}",
         '4'),
+    'async forms': (
+        "async function f(a, b=a+1, ...c){var l=[];var o={async m(x){return [this===o,x,arguments.length]},k:async function(){throw 'k'},"
+        "async 'a b'(){return 1}};l.push(await o.m(1,2),await o.k().catch(e=>'c'+e),f.length,f.name,o.m.name,o['a b'].name,b,c);"
+        "try{Reflect.construct(Object,[],o.k);l.push('new')}catch(e){l.push('no new')}return l}",
+        '4, undefined, 7, 8'),
+    'async default throws': (
+        "function f(a){var l=[];async function g(x=(()=>{throw 'p'})()){l.push('body')}"
+        "async function h(x=l.push('default')){l.push('body');return x}"
+        "var p=[g().catch(e=>'c'+e),h()];l.push('after');return Promise.all(p).then(r=>[r,l])}",
+        '4'),
+    'async order': (
+        "function f(a){var l=[];async function g(n){for(var i=0;i<3;i++){l.push(n+i);await (i==1?{then(r){l.push('t');r()}}:i)}return n}"
+        "var p=Promise.all([g('a'),g('b'),Promise.resolve().then(()=>l.push('p1')).then(()=>l.push('p2'))]);l.push('sync');"
+        "return p.then(r=>[r,l])}",
+        '4'),
+    'async finally and return': (
+        "function f(a){var l=[];async function g(x){for(var y of [1,2,3]){try{if(y==x)return await Promise.reject('r'+y);await y}"
+        "catch(e){l.push(e);if(x==2)return 'left'}finally{await null;l.push('f'+y)}}return 'end'}"
+        "return Promise.all([g(1),g(2),g(9)]).then(r=>[r,l])}",
+        '4'),
+    'async closures': (
+        "async function f(a){var n=0;async function g(){n+=a;await null;return n}var r=[];for(let i=0;i<2;i++)r.push(async function(){await g();return i+n});"
+        "return Promise.all(r.map(x=>x()))}",
+        '4'),
 }
 
 # name -> HBC versions
@@ -270,9 +294,6 @@ UNSUPPORTED = {
     'generator nested loops': (98, 99),
     'yield*': (94, 95, 96, 98, 99),
     'yield* return/throw': (94, 95, 96, 98, 99),
-    'async': (94, 95, 96, 98, 99),
-    'async try/loop': (94, 95, 96, 98, 99),
-    'async arrow this': (98, 99),
     'class': (98, 99),
     'class extends': (98, 99),
     'class fields/private': (98, 99),

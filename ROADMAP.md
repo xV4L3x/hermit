@@ -86,10 +86,11 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   written as such, with the iterator object around them, and the ones with jumps
   into a loop stay unstructured. `for (x of o)` from
   `IteratorBegin`/`IteratorNext`/`IteratorClose`; array destructuring, and the
-  loops that don't fit, spell out the iterator calls. Remaining: `[a, b] = o`
-  sugar, `for-of` inside v98/v99 generators, `function*` for v98/v99,
-  `yield*` delegation, and `async`/`await` sugar (async functions currently render
-  as `function*`/`yield`, their underlying mechanism).
+  loops that don't fit, spell out the iterator calls. Async functions:
+  `async function` and `await` on v94-v96, where the three functions Hermes makes
+  of one are put back together; on v98/v99 a small driver runs the state machine.
+  Remaining: `[a, b] = o` sugar, `for-of` inside v98/v99 generators, `function*`
+  and `await` for v98/v99, and `yield*` delegation.
 - **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>
   --nested` write inner functions in place and declare registers and captured
   variables, so the result can be executed. Calls carry the right `this`
