@@ -7,8 +7,8 @@ only an assert, so the release VM has no check. The tests run on the VM of each
 version (94, 95, 96):
 
 - `identifier_hash` recomputed over every Identifier equals the stored table;
-- a `PutById` whose name is a `String` entry crashes the VM, the same name added
-  with `add_identifier` works.
+- a `PutById` redirected to a name added with `add_identifier` works. With a
+  `String` entry the VM reads an invalid symbol: undefined behaviour, not tested.
 
 Sample: `seeder/samples/identifiers.js`, compiled at test time (`-g0`).
 """
@@ -151,17 +151,3 @@ def test_add_identifier_used_by_putbyid(version, tmp_path):
     r = _run(version, patched)
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == ["1", "1", "NaN", "7", "beta value"]
-
-
-@pytest.mark.parametrize("version", VERSIONS)
-def test_add_string_same_name_still_crashes(version, tmp_path):
-    """The same name added as a String (add_string) is not a symbol: crash."""
-    path = _compile(version, tmp_path)
-    f = _libhbc.HBCFile.open(str(path))
-    m = _libhbc.Module.from_hbcfile(f)
-    idx = m.add_string("epsilon")
-    added = bytes(m.serialize())
-    g = _libhbc.HBCFile.from_bytes(added)
-    bad = tmp_path / "bad.hbc"
-    bad.write_bytes(_redirect_put(added, g, idx))
-    assert _run(version, bad).returncode != 0
