@@ -70,6 +70,7 @@ std::string structureCFG(
     const CFGData&                            cfg,
     const std::vector<ExceptionHandlerInfo>&  exceptionHandlers,
     const std::vector<SourceLocation>&        srcLocs,
-    const DecompileContext&                   ctx);
+    const DecompileContext&                   ctx,
+    bool                                      isGenerator = false);
 
 } // namespace hbc

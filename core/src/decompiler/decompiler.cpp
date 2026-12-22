@@ -204,6 +204,10 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         "CreateEnvironment", "GetEnvironment",
         "ProfilePoint", "AsyncBreakCheck", "Debugger", "ReifyArguments",
         "Catch",  // the register is extracted directly by structureCFG
+        // Generator scaffolding: the control-flow meaning (yield, resume, the
+        // implicit end) is reconstructed by structureCFG, see the generator arms.
+        "StartGenerator", "CompleteGenerator", "ResumeGenerator",
+        "SaveGenerator", "SaveGeneratorLong",
     };
     if (SUPPRESSED.count(mn)) return "";
 
@@ -646,14 +650,21 @@ CondEdges condEdges(const BasicBlock& bb) {
     return ce;
 }
 
+bool blockHas(const BasicBlock& bb, const char* mnemonic) {
+    for (const auto& i : bb.instructions)
+        if (i.mnemonic == mnemonic) return true;
+    return false;
+}
+
 // Rebuilds the structure of the CFG region by region. Every block is visited
 // at most once; whatever is left unvisited is dumped by structureCFG().
 class Structurer {
 public:
     Structurer(const CFGData& cfg, std::vector<ExceptionHandlerInfo> handlers,
-               const DecompileContext& ctx, const SrcLookup& src)
+               const DecompileContext& ctx, const SrcLookup& src,
+               bool isGenerator = false)
         : cfg_(cfg), handlers_(std::move(handlers)), ctx_(ctx), src_(src),
-          visited_(cfg.blocks.size(), false) {}
+          visited_(cfg.blocks.size(), false), isGenerator_(isGenerator) {}
 
     bool visited(uint32_t id) const { return visited_[id]; }
 
@@ -720,6 +731,40 @@ public:
             }
 
             const CondEdges ce = condEdges(bb);
+
+            // Generator dispatch (resume / completion guard): a block with a
+            // ResumeGenerator whose CondTaken side goes to a completion guard
+            // (a CompleteGenerator block reached only on .return()/.throw()).
+            // Drop the guard: emit the real statements, suppress the guard
+            // subtree, and fall straight into the body (CondFallThru).
+            if (isGenerator_ && ce.taken && ce.fallthru && blockHas(bb, "ResumeGenerator") &&
+                ce.taken->targetId < cfg_.blocks.size() &&
+                blockHas(cfg_.blocks[ce.taken->targetId], "CompleteGenerator")) {
+                out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
+                suppressCompletion(ce.taken->targetId);
+                cur = ce.fallthru->targetId;
+                continue;
+            }
+
+            // Generator yield: a block ending `... SaveGenerator L; Ret V` whose
+            // only real successor is the synthetic GeneratorResume edge to L.
+            // The Ret is the suspend, not a return: emit `yield V` and resume at L.
+            {
+                const size_t nins = bb.instructions.size();
+                uint32_t resumeTarget = NO_BLOCK;
+                for (const auto& e : bb.successors)
+                    if (e.kind == EdgeKind::GeneratorResume) { resumeTarget = e.targetId; break; }
+                if (isGenerator_ && resumeTarget != NO_BLOCK && nins >= 2 &&
+                    bb.instructions[nins - 1].mnemonic == "Ret" &&
+                    (bb.instructions[nins - 2].mnemonic == "SaveGenerator" ||
+                     bb.instructions[nins - 2].mnemonic == "SaveGeneratorLong") &&
+                    !bb.instructions[nins - 1].operands.empty()) {
+                    out += emitBlock(bb, indent, /*skipLastIfBranch=*/false, /*skipLastRet=*/true);
+                    out += ind + "yield " + regName(ctx_, bb.instructions[nins - 1].operands[0].u32) + ";\n";
+                    cur = resumeTarget;
+                    continue;
+                }
+            }
 
             // Loop header: reconstruct a natural loop (while / do-while / for,
             // test on top or at the latch, with break/continue). Falls back to
@@ -801,6 +846,9 @@ public:
             const bool hasRealSuccessor = std::any_of(bb.successors.begin(), bb.successors.end(),
                 [](const CFGEdge& e) { return e.kind != EdgeKind::ExceptionHandler; });
             if (!hasRealSuccessor) {
+                // A generator's implicit end (`LoadConstUndefined u; CompleteGenerator;
+                // Ret u`) is the end of the function body, not a real `return undefined`.
+                if (isGenerator_ && isImplicitGenEnd(bb)) { cur = NO_BLOCK; continue; }
                 out += emitBlock(bb, indent, false);
                 cur = NO_BLOCK;
                 continue;
@@ -1129,7 +1177,8 @@ private:
     }
 
     // Instructions of a block, with a "// line N" marker when the source line changes.
-    std::string emitBlock(const BasicBlock& bb, int indent, bool skipLastIfBranch) const {
+    std::string emitBlock(const BasicBlock& bb, int indent, bool skipLastIfBranch,
+                          bool skipLastRet = false) const {
         std::string out;
         const std::string ind = indentStr(indent);
         bool havePrevLine = false;
@@ -1140,6 +1189,7 @@ private:
             const Instruction& instr = bb.instructions[i];
             if (instr.mnemonic == "SwitchImm") continue;  // not structured, see emitRange
             if (skipLastIfBranch && i + 1 == n && isBranchMnemonic(instr.mnemonic)) continue;
+            if (skipLastRet && i + 1 == n && instr.mnemonic == "Ret") continue;  // yield: Ret is the suspend
 
             const SourceLocation* loc = src_.lookup(instr.offset);
             if (loc && (!havePrevLine || loc->line != prevLine)) {
@@ -1152,6 +1202,46 @@ private:
             if (!line.empty()) out += ind + line + "\n";
         }
         return out;
+    }
+
+    // Marks a generator completion guard (the .return()/.throw() path of a
+    // dispatch) and any chained completion blocks visited, so they are not
+    // emitted. Bounded: only follows successors that are themselves completion
+    // blocks (contain CompleteGenerator), which in practice are dead-end
+    // `CompleteGenerator; Ret` blocks.
+    void suppressCompletion(uint32_t id) {
+        std::vector<uint32_t> stack{id};
+        while (!stack.empty()) {
+            const uint32_t b = stack.back();
+            stack.pop_back();
+            if (b >= cfg_.blocks.size() || visited_[b]) continue;
+            visited_[b] = true;
+            for (const auto& e : cfg_.blocks[b].successors)
+                if (e.kind != EdgeKind::ExceptionHandler &&
+                    e.targetId < cfg_.blocks.size() &&
+                    blockHas(cfg_.blocks[e.targetId], "CompleteGenerator"))
+                    stack.push_back(e.targetId);
+        }
+    }
+
+    // True when `bb` is a generator's implicit end: `LoadConstUndefined u`,
+    // the suppressed `CompleteGenerator`, and `Ret u` of that same register,
+    // with no other real statement. A genuine `return x` (any other value) is
+    // not matched and renders normally.
+    bool isImplicitGenEnd(const BasicBlock& bb) const {
+        if (bb.instructions.empty()) return false;
+        const Instruction& ret = bb.instructions.back();
+        if (ret.mnemonic != "Ret" || ret.operands.empty()) return false;
+        const uint32_t r = ret.operands[0].u32;
+        bool loadsUndef = false;
+        for (size_t i = 0; i + 1 < bb.instructions.size(); i++) {
+            const Instruction& in = bb.instructions[i];
+            if (in.mnemonic == "LoadConstUndefined" && !in.operands.empty() &&
+                in.operands[0].u32 == r) { loadsUndef = true; continue; }
+            if (in.mnemonic == "CompleteGenerator") continue;
+            return false;  // a real statement precedes the Ret: genuine return
+        }
+        return loadsUndef;
     }
 
     // Innermost-first stack of the loops currently being emitted, so a jump to a
@@ -1170,6 +1260,7 @@ private:
     std::vector<bool> visited_;
     std::vector<LoopCtx> loopStack_;
     std::vector<uint32_t> switchStack_;  // innermost-first switch join blocks (break target)
+    bool isGenerator_ = false;           // entry starts with StartGenerator (function*)
     int depth_ = 0;  // emitRange recursion depth, for the nesting-limit safety net
 };
 
@@ -1179,12 +1270,14 @@ std::string structureCFG(
     const CFGData& cfg,
     const std::vector<ExceptionHandlerInfo>& exceptionHandlers,
     const std::vector<SourceLocation>& srcLocs,
-    const DecompileContext& ctx)
+    const DecompileContext& ctx,
+    bool isGenerator)
 {
     if (cfg.blocks.empty()) return "";
 
     SrcLookup srcLookup(srcLocs);
-    Structurer structurer(cfg, mergeHandlersByTarget(exceptionHandlers), ctx, srcLookup);
+    Structurer structurer(cfg, mergeHandlersByTarget(exceptionHandlers), ctx, srcLookup,
+                          isGenerator);
 
     std::string out = structurer.emitRange(cfg.entryId, NO_BLOCK, 1);
     // Blocks the structuring never reached (switch, irregular CFG) are still
@@ -1291,11 +1384,11 @@ std::string HBCFile::decompile(uint32_t functionIndex) const {
     }
 
     const auto instrs  = disasm(functionIndex);
-    // Generator bodies are not reconstructed yet (bonus B23): the structurer
-    // gets the CFG without resume edges, the resume blocks are dumped as
-    // unstructured regions.
+    // Generator resume edges (SaveGenerator block -> its resume point) let the
+    // structurer reconstruct `function*`/`yield` (B23); a non-generator has no
+    // SaveGenerator, so this adds no edges there.
     const auto cfgData = buildCFG(instrs, fi.bytecodeSizeInBytes, version(),
-                                  fi.exceptionHandlers, /*generatorResume=*/false);
+                                  fi.exceptionHandlers, /*generatorResume=*/true);
 
     auto regNames = buildRegNames(fi, instrs);
 
@@ -1439,7 +1532,15 @@ std::string HBCFile::decompile(uint32_t functionIndex) const {
         declared += name;
     }
     if (!declared.empty()) body += "  let " + declared + ";\n";
-    body += structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx);
+
+    // A generator inner function starts its body with StartGenerator; this drives
+    // both the `function*` keyword and the yield/resume reconstruction.
+    const bool isGenerator =
+        cfgData.entryId < cfgData.blocks.size() &&
+        !cfgData.blocks[cfgData.entryId].instructions.empty() &&
+        cfgData.blocks[cfgData.entryId].instructions[0].mnemonic == "StartGenerator";
+
+    body += structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx, isGenerator);
 
     const uint32_t jsParams = fi.paramCount > 0 ? fi.paramCount - 1 : 0;  // paramCount includes `this`
     std::string params;
@@ -1465,10 +1566,11 @@ std::string HBCFile::decompile(uint32_t functionIndex) const {
         << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
     if (moduleId >= 0) out << "// module #" << moduleId << "\n";
 
+    const char* star = isGenerator ? "*" : "";
     if (calledDirectly)
-        out << "function " << name << "(" << params << ") {\n";
+        out << "function" << star << " " << name << "(" << params << ") {\n";
     else
-        out << "const " << name << " = function(" << params << ") {\n";
+        out << "const " << name << " = function" << star << "(" << params << ") {\n";
     out << body;
     out << "}\n";
 
