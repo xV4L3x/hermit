@@ -2634,8 +2634,13 @@ struct NestedScopes {
 
     std::string declaredBy(uint32_t function) const {
         std::string out;
-        for (const auto& [env, slot] : used)
-            if (declaringFunction(env) == function) out += (out.empty() ? "" : ", ") + name(env, slot);
+        const EnvKey* last = nullptr;  // `used` is sorted by environment
+        bool here = false;
+        for (const auto& [env, slot] : used) {
+            if (!last || !(*last == env)) here = declaringFunction(env) == function;
+            last = &env;
+            if (here) out += (out.empty() ? "" : ", ") + name(env, slot);
+        }
         return out;
     }
 
