@@ -39,11 +39,14 @@ TIMEOUT = 20    # seconds per VM run
 
 # Shared by both forms. `tick` bounds every loop. Hermes words the error for a
 # value that isn't iterable in two ways, so J makes them equal before cutting.
+# The one for calling something that isn't a function depends on how the call is
+# written: `new f(...a)`, Reflect.apply, Reflect.construct.
 PRELUDE = r"""
-var HermesBuiltin = {arraySpread: function (to, from, i) { for (var x of from) to[i++] = x; return i; }};
 var steps = 0;
 function tick() { if (++steps > 25) throw new Error('fuel'); }
-function same(s) { return s.replace(/iterator method is not callable|undefined is not a function/g, 'NOT-ITERABLE'); }
+function same(s) {
+  return s.replace(/iterator method is not callable|target is not (callable|constructible)|(\\*"[^"\\]*\\*"|[^\s"\\,]+|This function) (is not a (function|constructor)|cannot be used as a constructor\.?)/g, 'NOT-CALLABLE');
+}
 function J(v) {
   try {
     var s = JSON.stringify(v);
@@ -78,6 +81,28 @@ function It(log, values, mode) {
     return r;
   };
   return it;
+}
+// Object whose reads are logged. mode: 1 = a getter throws, 2 = also an own
+// "__proto__" and a hidden property, 3 = proxy.
+var sym = Symbol('s');
+function Src(log, v, mode) {
+  var s = {z: v, get x() { log.push('gx'); return v; }, 3: 't', get y() {
+    log.push('gy'); if (mode === 1) throw new Error('gy'); return 5; }};
+  s[sym] = v;
+  if (mode === 2) {
+    Object.defineProperty(s, '__proto__', {value: {x: 'p'}, enumerable: true});
+    Object.defineProperty(s, 'w', {value: 1});
+  }
+  return mode !== 3 ? s : new Proxy(s, {
+    ownKeys: function (t) { log.push('ks'); return Reflect.ownKeys(t); },
+    getOwnPropertyDescriptor: function (t, k) { log.push('d' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+    get: function (t, k) { log.push('g' + String(k)); return t[k]; }});
+}
+// A function with an `apply` and a `call` of its own, and one behind a getter.
+function own(x, y) { return J([this && this.v, x, y, arguments.length]); }
+own.apply = own.call = function () { return 'own apply'; };
+function Box(log, v) {
+  return {v: v, get m() { log.push('gm'); return own; }, get n() { log.push('gn'); }};
 }
 function check(name, f) {
   print(name + ' ' + [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
@@ -172,6 +197,8 @@ class Generator:
             return self.switch(names, depth)
         if depth < 3 and k < .54:
             return self.accessors(names, depth)
+        if depth < 3 and k < .66:
+            return self.spread(names)
         k = rnd.random()
         if k < .16:
             return f"log.push(J({self.expr(names)}));"
@@ -244,6 +271,63 @@ class Generator:
             f"log.push(J({o}));"]) for _ in range(rnd.randint(1, 3)))
         return f"var {o} = {{{', '.join(members)}}}; {use} log.push(shape({o}));"
 
+    def spread_list(self, names, holes=False):
+        rnd = self.rnd
+        items = [self.expr(names) for _ in range(rnd.randint(0, 2))]
+        for _ in range(rnd.choice([1, 1, 1, 2])):
+            source = rnd.choice([self.iterable(names)] * 4 + [rnd.choice(names), "arguments"])
+            items.insert(rnd.randint(0, len(items)), f"...{source}")
+        if holes and rnd.random() < .3:
+            items.insert(rnd.randint(0, len(items)), "")
+        return ", ".join(items) + (", ," if holes and rnd.random() < .2 else "")
+
+    def source(self, names):
+        if self.rnd.random() < .3:
+            return self.rnd.choice(["null", "undefined", "'ab'", "[4, 5]", "o2", self.rnd.choice(names)])
+        return f"Src(log, {self.expr(names)}, {self.rnd.randint(0, 3)})"
+
+    def spread(self, names):
+        """Spread in arrays, calls, `new` and objects, and object rest, over
+        sources that log their reads."""
+        rnd = self.rnd
+        v, w = f"s{self.count}x", f"u{self.count}x"
+        k = rnd.random()
+        if k < .22:
+            out = (f"var {v} = [{self.spread_list(names, True)}]; "
+                   f"log.push(J({v}), {v}.length, Object.keys({v}).join());")
+        elif k < .34:
+            out = f"log.push({rnd.choice(['fn', 'fn', 'own', 'o.v'])}({self.spread_list(names)}));"
+        elif k < .52:
+            box = f"Box(log, {self.expr(names)})"
+            args = self.spread_list(names)
+            out = rnd.choice([f"log.push(o.m({args}));",
+                              f"log.push({box}.m({args}));",
+                              f"var {v} = {box}; log.push({v}.m({args}));",
+                              f"var {v} = {box}; log.push({v}[{rnd.choice(names)} ? 'm' : 'n']({args}));",
+                              f"log.push({box}.n({args}));"])
+        elif k < .62:
+            callee = rnd.choice(["P", "P", "P", "o.v"])
+            out = f"log.push(new {callee}({self.spread_list(names)}).sum({self.expr(names)}));"
+        elif k < .84:
+            members = []
+            for _ in range(rnd.randint(0, 3)):
+                key = rnd.choice(["x", "y", "z", "3", f"[{self.expr(names)}]", "['__proto__']", "__proto__"])
+                if key == "__proto__" and any(m.startswith(key) for m in members):
+                    key = "x"  # twice is a syntax error
+                members.append(rnd.choice([f"{key}: {self.expr(names)}"] * 3 +
+                                          ["get x() { return 1; }", "set y(q) { log.push('set'); }"]))
+            for _ in range(rnd.choice([1, 1, 2])):
+                members.insert(rnd.randint(0, len(members)), f"...{self.source(names)}")
+            out = (f"var {v} = {{{', '.join(members)}}}; "
+                   f"log.push(shape({v}), J({v}), J(Object.getPrototypeOf({v}) === Object.prototype));")
+        else:
+            taken = rnd.sample([f"x: {v}", f"z: {v} = {self.expr(names)}", f"'a-b': {v}", f"3: {v}",
+                                f"[{self.expr(names)}]: {v}", f"['__proto__']: {v}", f"[sym]: {v}"],
+                               rnd.randint(0, 2))
+            out = (f"var {v}, {w}; ({{{', '.join(taken + ['...' + w])}}} = {self.source(names)}); "
+                   f"log.push(J({v}), shape({w}), J({w}));")
+        return out if rnd.random() < .5 else f"try {{ {out} }} catch (e) {{ log.push(same(String(e.message))); }}"
+
     def switch(self, names, depth):
         """Enough cases for a jump table, or for StringSwitchImm on v98+."""
         rnd = self.rnd
@@ -265,7 +349,7 @@ class Generator:
         return f"It(log, [{self.expr(names)}, 2, 'z'], {self.rnd.randint(0, 3)})"
 
     def iteration(self, names, depth):
-        """Destructuring, spread or for-of over an iterator that logs its calls."""
+        """Destructuring or for-of over an iterator that logs its calls."""
         rnd = self.rnd
         v, w, label = f"v{self.count}x", f"w{self.count}x", f"L{self.count}x"
         k = rnd.random()
@@ -274,8 +358,6 @@ class Generator:
                                   f"[{v}, ...{w}]", f"[, {v}, [{w}] = 'k']", f"[...{v}]"])
             shown = f"[{v}, {w}]" if w in pattern else v
             return f"var {pattern} = {self.iterable(names)}; log.push(J({shown}));"
-        if k < .30:
-            return f"log.push(J([0, ...{self.iterable(names)}, {self.expr(names)}]));"
         inner = names + [v]
         loop = (f"{label}: for ({rnd.choice(['var', 'let'])} {v} of {self.iterable(names)}) "
                 f"{{ tick(); log.push(J({v})); {self.leave(inner, w, label, depth)} "

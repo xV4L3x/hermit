@@ -197,7 +197,8 @@ std::string renderObjectLiteral(uint32_t keyBufOffset, uint32_t valBufOffset, ui
     for (size_t i = 0; i < keys->size(); i++) {
         if (i) s += ", ";
         // Decoded keys are a quoted string or a bare integer: both valid as `key: value`.
-        s += (*keys)[i] + ": " + (*vals)[i];
+        // Plain `"__proto__": v` would set the prototype.
+        s += ((*keys)[i] == "\"__proto__\"" ? "[" + (*keys)[i] + "]" : (*keys)[i]) + ": " + (*vals)[i];
     }
     return s + "}";
 }
@@ -205,6 +206,104 @@ std::string renderObjectLiteral(uint32_t keyBufOffset, uint32_t valBufOffset, ui
 } // namespace
 
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx);
+
+// `a, b, ...c`: the elements of an array literal, or the arguments of a call.
+static std::string listText(const ListText& list, const DecompileContext& ctx) {
+    std::string out;
+    if (list.literal) {
+        out = renderArrayLiteral(list.literal->operands[3].u32, list.literal->operands[2].u32, ctx);
+        if (out.size() > 2) out = out.substr(1, out.size() - 2) + ", ";
+        else out.clear();
+    }
+    for (uint32_t r : list.regs) out += regName(ctx, r) + ", ";
+    return out + "..." + regName(ctx, list.spread);
+}
+
+// The VM helpers behind spread, object rest and `__proto__: v`, which JS can't
+// reach. `args` are their arguments, from index 1 on. "" for any other builtin.
+static std::string spreadBuiltinText(const Instruction& instr, const std::string& builtin,
+                                     const std::vector<std::string>& args, const InstrAnnot* annot,
+                                     const DecompileContext& ctx) {
+    const std::string dest = regName(ctx, instr.operands[0].u32);
+    auto assignTo = [&](const std::vector<uint32_t>& regs) {
+        std::string out;
+        for (uint32_t r : regs) out += regName(ctx, r) + " = ";
+        return out;
+    };
+
+    // arraySpread(array, source, index) stores the elements of `source` from
+    // `index` on and returns the index after the last one.
+    if (builtin == "HermesBuiltin.arraySpread" && args.size() >= 4) {
+        if (annot && annot->spread) {
+            const auto& targets = annot->spread->targets;
+            const std::string array = "[" + listText(*annot->spread->list, ctx) + "]";
+            if (targets.empty()) return dest + " = " + array + ".length;";
+            return assignTo(targets) + array + "; " + dest + " = " + regName(ctx, targets.front()) + ".length;";
+        }
+        // Holes before the spread count in the length even if it adds nothing, as
+        // the language says. The VM forgets those after another spread when
+        // `source` is an empty iterable but not an array.
+        return dest + " = [..." + args[2] + "].reduce((i, v) => (" + args[1] + "[i] = v, i + 1), " + args[1] +
+               ".length = " + args[3] + ");";
+    }
+
+    // apply(callee, array[, this]): a construction without the third argument.
+    if (builtin == "HermesBuiltin.apply" && args.size() >= 3) {
+        const bool construct = args.size() == 3;
+        if (annot && annot->apply) {
+            const std::string list = listText(annot->apply->list, ctx);
+            if (construct) return dest + " = new " + args[1] + "(" + list + ");";
+            if (annot->apply->methodId)
+                return dest + " = " + propAccess(args[3], strAt(ctx, *annot->apply->methodId)) + "(" + list + ");";
+            if (annot->lastIsUndefined) return dest + " = " + args[1] + "(" + list + ");";
+            return dest + " = Reflect.apply(" + args[1] + ", " + args[3] + ", [" + list + "]);";
+        }
+        if (construct) return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ");";
+        return dest + " = Reflect.apply(" + args[1] + ", " + args[3] + ", " + args[2] + ");";
+    }
+    if (builtin == "HermesBuiltin.applyWithNewTarget" && args.size() >= 5)
+        return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ", " + args[4] + ");";
+    // applyArguments(callee, this[, newTarget]) passes on the caller's arguments.
+    if (builtin == "HermesBuiltin.applyArguments" && args.size() >= 3) {
+        if (args.size() >= 4 && !(annot && annot->lastIsUndefined))
+            return dest + " = " + args[3] + " === undefined ? Reflect.apply(" + args[1] + ", " + args[2] +
+                   ", arguments) : Reflect.construct(" + args[1] + ", arguments, " + args[3] + ");";
+        return dest + " = Reflect.apply(" + args[1] + ", " + args[2] + ", arguments);";
+    }
+
+    // copyDataProperties(target, source[, excluded]) defines the own enumerable
+    // properties of `source` that aren't own properties of `excluded`, and
+    // returns `target`.
+    if (builtin == "HermesBuiltin.copyDataProperties" && args.size() >= 3) {
+        const std::string &target = args[1], &source = args[2];
+        if (annot && annot->spread) {
+            const auto& base = annot->spread->base;
+            return assignTo(annot->spread->targets) + "{" + (base ? "..." + regName(ctx, *base) + ", " : "") +
+                   "..." + source + "};";
+        }
+        if (args.size() == 3 || (annot && annot->lastIsUndefined))
+            return dest + " = Object.defineProperties(" + target +
+                   ", Object.getOwnPropertyDescriptors({..." + source + "}));";
+        // The getters of the excluded properties must not run.
+        return "Reflect.ownKeys(Object(" + source + ")).forEach((k) => { if (!Object.prototype.hasOwnProperty.call(" +
+               args[3] + " ?? {}, k) && Object.prototype.propertyIsEnumerable.call(" + source +
+               ", k)) Object.defineProperty(" + target + ", k, {value: " + source +
+               "[k], writable: true, enumerable: true, configurable: true}); }); " + dest + " = " + target + ";";
+    }
+
+    // silentSetPrototypeOf(object, parent) ignores a parent that can't be one.
+    if (builtin == "HermesBuiltin.silentSetPrototypeOf" && args.size() >= 3) {
+        const std::string set = "Reflect.setPrototypeOf(" + args[1] + ", " + args[2] + "); ";
+        const std::string test = annot && annot->lastIsNull ? ""
+            : "if (" + args[2] + " === null || Object(" + args[2] + ") === " + args[2] + ") ";
+        return test + set + dest + " = undefined;";
+    }
+
+    // Destructuring of null or undefined.
+    if (builtin == "HermesBuiltin.throwTypeError" && args.size() >= 2)
+        return "throw new TypeError(\"\" + " + args[1] + ");";
+    return "";
+}
 
 std::string emitExpression(const Instruction& instr, const DecompileContext& ctx) {
     std::string out = emitExpressionImpl(instr, ctx);
@@ -495,6 +594,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
                    "(typeof " + key + " !== \"symbol\" ? " + key + " : " + key +
                    ".description === undefined ? \"\" : \"[\" + " + key + ".description + \"]\"), configurable: true});";
         }
+        if (const std::string text = spreadBuiltinText(instr, builtin, args, annot, ctx); !text.empty())
+            return text;
         if (!builtin.empty())
             return reg(0) + " = " + builtin + "(" + list + ");";
         if (mn.rfind("Construct", 0) == 0)
@@ -2374,9 +2475,11 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     std::unordered_map<uint32_t, InstrAnnot> annots;
     annotateBuiltinArgs(cfgData, thisReg, format, annots);
     const std::optional<uint32_t> rest = restParameter(cfgData, headerParams, format, annots);
-    // Without a rest parameter, copyRestArgs is written on top of `arguments`.
-    const bool copiesArguments = !rest && std::any_of(instrs.begin(), instrs.end(), [&](const Instruction& i) {
-        return isRestArgsCopy(i, format);
+    // Without a rest parameter, copyRestArgs is written on top of `arguments`,
+    // as is applyArguments.
+    const bool copiesArguments = std::any_of(instrs.begin(), instrs.end(), [&](const Instruction& i) {
+        return (!rest && isRestArgsCopy(i, format)) ||
+               calledBuiltin(i, format) == "HermesBuiltin.applyArguments";
     });
 
     auto regNames = buildRegNames(fi, instrs, !cfgData.blocks.empty() &&
@@ -2505,7 +2608,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                 an.loadValue = render(*iv.result);
         }
         annotateObjectLiterals(self, cfgData, annots);
-        annotateAccessors(cfgData, values, self.strings(), annots);
+        annotateAccessors(cfgData, values, self.strings(), thisReg, format, annots);
+        annotateSpreads(self, cfgData, thisReg, fi.exceptionHandlers, annots);
         annotateCalls(cfgData, thisReg, fi.exceptionHandlers, annots);
         for (const auto& [off, a] : envAt) annots[off].slotName = slotName(a);
         for (const auto& rc : self.resolved_calls(functionIndex))

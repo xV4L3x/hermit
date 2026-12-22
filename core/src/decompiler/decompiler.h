@@ -20,6 +20,29 @@ class FormatVersion;
 // register / slot names.
 struct LiteralRef { uint32_t keys = 0, count = 0, values = 0; };  // offsets in the literal buffers
 
+// The elements of a new array: a literal's, then the ones held by `regs`, then
+// `...spread`.
+struct ListText {
+    const Instruction*    literal = nullptr;  // NewArrayWithBuffer*
+    std::vector<uint32_t> regs;
+    uint32_t              spread = 0;
+};
+
+// HermesBuiltin.arraySpread / copyDataProperties written as `[..., ...x]` or
+// `{...}`, assigned to every register that goes on being used.
+struct SpreadText {
+    std::vector<uint32_t>   targets;
+    std::optional<ListText> list;      // arraySpread
+    std::optional<uint32_t> base;      // copyDataProperties: the object so far, if not empty
+    uint32_t                source = 0;
+};
+
+// HermesBuiltin.apply on such an array: a call with a spread argument.
+struct ApplyText {
+    ListText                list;
+    std::optional<uint32_t> methodId;  // string id: the callee is `this`.<methodId>
+};
+
 struct InstrAnnot {
     // Per operand: the name of the value a SOURCE register holds (module_2,
     // module_2.AppRegistry, require, exports, dependencyMap[3], func_84, ...).
@@ -37,7 +60,12 @@ struct InstrAnnot {
     // Unset when unknown (an absent one is `undefined` in the bytecode).
     std::optional<bool> hasGetter, hasSetter;
     bool defineOwn  = false;  // own property store that an accessor could intercept
-    std::optional<uint32_t> lastArg;     // CallBuiltin: its last argument, when a constant
+    // The last argument of a CallBuiltin, or the key of an own property store,
+    // when it is a small integer constant, `undefined` or `null`.
+    std::optional<uint32_t> lastArg;
+    bool lastIsUndefined = false, lastIsNull = false;
+    std::optional<SpreadText> spread;
+    std::optional<ApplyText>  apply;
     bool isRestParam = false; // copyRestArgs: the function's rest parameter
     std::optional<LiteralRef> literal;   // NewObjectWithBuffer*, v98+
     std::optional<uint32_t>   slotKey;   // PutOwnBySlotIdx: string id of the property
