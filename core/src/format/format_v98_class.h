@@ -18,6 +18,7 @@
 
 #include "hbc/format_version.h"
 #include "hbc/format_v98.h"
+#include "util/sleb128.h"
 
 #include <iterator>
 #include <cstring>
@@ -111,6 +112,44 @@ public:
         const uint32_t offset       = rd32(smallHeader) & 0x00FFFFFFu;
         const uint32_t functionName = (rd32(smallHeader + 4) >> 14) & 0xFFu;
         return (functionName << 24) | offset;
+    }
+
+    // { filenameCount, filenameStorageSize, fileRegionCount, debugDataSize }
+    uint32_t debugInfoHeaderSize() const override { return 4 * 4; }
+    DebugInfoHeader readDebugInfoHeader(const uint8_t* p) const override {
+        DebugInfoHeader h{};
+        std::memcpy(&h, p, 4 * 4);
+        h.scopeDescDataEnd = h.textifiedCalleesEnd = h.stringTableEnd = h.sourceLocDataEnd;
+        return h;
+    }
+    //   header: functionIndex, startLine, startCol, startEnvIdx
+    //   then, until addrDelta == -1, per entry:
+    //     addrDelta
+    //     lineDeltaRaw  bit 0: there is a location, else the entry ends here;
+    //                   bit 1: a stmtDelta follows; bit 2: an envIdxDelta follows;
+    //                   bits 3+: line delta
+    //     colDelta, [stmtDelta], [envIdxDelta]
+    std::vector<SourceLocation> readSourceLocations(const uint8_t* data, uint32_t size,
+                                                    uint32_t pos) const override {
+        readSLEB128(data, size, pos);  // functionIndex
+        uint32_t line = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        uint32_t col  = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        readSLEB128(data, size, pos);  // envIdx
+        uint32_t addr = 0;
+        std::vector<SourceLocation> result;
+        while (pos < size) {
+            const int64_t addrDelta = readSLEB128(data, size, pos);
+            if (addrDelta == -1) break;
+            addr += static_cast<uint32_t>(addrDelta);
+            const int64_t lineDelta = readSLEB128(data, size, pos);
+            if (!(lineDelta & 1)) continue;
+            col  += static_cast<uint32_t>(readSLEB128(data, size, pos));
+            line += static_cast<uint32_t>(lineDelta >> 3);
+            if (lineDelta & 2) readSLEB128(data, size, pos);
+            if (lineDelta & 4) readSLEB128(data, size, pos);
+            result.push_back({addr, line, col});
+        }
+        return result;
     }
 
     uint32_t debugOffsetsSize() const override { return 4; }  // { sourceLocations }

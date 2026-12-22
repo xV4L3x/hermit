@@ -5,6 +5,7 @@
 
 #include "hbc/format_version.h"
 #include "hbc/format.h"
+#include "util/sleb128.h"
 
 #include <iterator>
 #include <cstring>
@@ -80,6 +81,42 @@ public:
     uint32_t cjsModuleCount(const HBCFileHeader& h)      const override { return h.cjsModuleCount; }
     uint32_t functionSourceCount(const HBCFileHeader& h) const override { return h.functionSourceCount; }
     void     setDebugInfoOffset(HBCFileHeader& h, uint32_t v) const override { h.debugInfoOffset = v; }
+
+    uint32_t debugInfoHeaderSize() const override { return 7 * 4; }
+    DebugInfoHeader readDebugInfoHeader(const uint8_t* p) const override {
+        DebugInfoHeader h{};
+        std::memcpy(&h, p, 7 * 4);
+        return h;
+    }
+    //   header: functionIndex (discarded, NOT the start address), startLine, startCol
+    //   then, until addrDelta == -1 (the 0x7F terminator), per entry:
+    //     addrDelta     delta from curAddr, which starts at 0
+    //     lineDeltaRaw  bit 0: a stmtDelta follows; bits 1+: line delta
+    //     colDelta      delta from curCol
+    //     scope_addr, env_register                          ignored
+    //     stmtDelta (only if lineDeltaRaw bit 0 is set)     ignored
+    std::vector<SourceLocation> readSourceLocations(const uint8_t* data, uint32_t size,
+                                                    uint32_t pos) const override {
+        readSLEB128(data, size, pos);  // functionIndex
+        uint32_t line = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        uint32_t col  = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        uint32_t addr = 0;
+        std::vector<SourceLocation> result;
+        while (pos < size) {
+            const int64_t addrDelta = readSLEB128(data, size, pos);
+            if (addrDelta == -1) break;
+            const int64_t lineDelta = readSLEB128(data, size, pos);
+            const int64_t colDelta  = readSLEB128(data, size, pos);
+            readSLEB128(data, size, pos);  // scope_address
+            readSLEB128(data, size, pos);  // env_register
+            if (lineDelta & 1) readSLEB128(data, size, pos);  // stmt_delta
+            addr += static_cast<uint32_t>(addrDelta);
+            line += static_cast<uint32_t>(lineDelta >> 1);
+            col  += static_cast<uint32_t>(colDelta);
+            result.push_back({addr, line, col});
+        }
+        return result;
+    }
 
     uint32_t debugOffsetsSize() const override { return 12; }
     DebugOffsetsFields readDebugOffsets(const uint8_t* p) const override {

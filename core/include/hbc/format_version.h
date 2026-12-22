@@ -9,6 +9,7 @@
 // registering it, with no `if (version == ...)` spread through the code.
 
 #include "hbc/format.h"
+#include "hbc/hbc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -130,6 +131,13 @@ public:
     virtual uint32_t cjsModuleCount(const HBCFileHeader& h)      const = 0;
     virtual uint32_t functionSourceCount(const HBCFileHeader& h) const = 0;
     virtual void     setDebugInfoOffset(HBCFileHeader& h, uint32_t v) const = 0;
+
+    // --- debug info section ---
+    virtual uint32_t        debugInfoHeaderSize() const = 0;
+    virtual DebugInfoHeader readDebugInfoHeader(const uint8_t* p) const = 0;
+    // Decodes a function's source location stream, which starts at `pos`.
+    virtual std::vector<SourceLocation> readSourceLocations(const uint8_t* data, uint32_t size,
+                                                            uint32_t pos) const = 0;
 
     // --- serialize ---
     // Writes small header `index` into `fhBase` and, when overflowed, the large

@@ -457,6 +457,8 @@ struct Section {
 // Hermes calls them scopeDescDataOffset, textifiedCalleeOffset,
 // stringTableOffset and debugDataSize (same values, read as the start of the
 // following sub-section).
+// v98+: a 4-field header, whose data is all source locations. The last three
+// sub-sections are empty: variables have no names there.
 struct DebugInfoHeader {
     uint32_t filenameCount;
     uint32_t filenameStorageSize;
@@ -503,6 +505,9 @@ public:
     const HBCFileHeader& header() const;
 
     const std::vector<std::string>&  strings()                      const;
+    // Same, but an unpaired surrogate stays as it is (3 bytes, WTF-8) instead of
+    // becoming U+FFFD: not valid UTF-8.
+    const std::vector<std::string>& strings_wtf8() const;
     const std::vector<FunctionInfo>& functions()                    const;
     const std::vector<StringKind>&   stringKinds()                  const;
     const std::vector<StringEntry>&  string_entries()               const;

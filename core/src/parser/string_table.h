@@ -15,8 +15,10 @@ namespace hbc {
 // `data` is the start of the file. Called by HBCFile::strings(), which caches it.
 // `fileSize` bounds every read. Strict mode throws InvalidStringEntryError for an entry
 // not InsideStorage; Permissive decodes InsideFile entries and yields "" for the rest.
+// `keepSurrogates`: see HBCFile::strings_wtf8().
 std::vector<std::string> parseStringTable(const uint8_t* data, const HBCFileHeader& hdr,
-                                          size_t fileSize, ValidationMode mode);
+                                          size_t fileSize, ValidationMode mode,
+                                          bool keepSurrogates = false);
 
 // Raw per-string metadata (location, length, encoding, kind), in index order.
 // storageOffset is an ABSOLUTE file offset. `kinds` comes from parseStringKinds().

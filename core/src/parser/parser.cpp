@@ -33,6 +33,7 @@
 #include "parser/cjs_module_table.h"
 #include "disasm/disasm.h"
 #include "cfg/cfg.h"
+#include "util/sleb128.h"
 
 namespace hbc {
 
@@ -50,6 +51,8 @@ struct HBCFile::Impl {
     ValidationMode mode = ValidationMode::Strict;
 
     mutable std::optional<std::vector<std::string>>  strings;
+    mutable std::optional<std::vector<std::string>>  wtf8Strings;  // only if they differ
+    mutable bool                                     wtf8Checked = false;
     mutable std::optional<std::vector<FunctionInfo>> functions;
     mutable std::optional<std::vector<StringKind>>   kinds;
     mutable std::optional<std::vector<StringEntry>>  stringEntries;
@@ -173,6 +176,17 @@ const std::vector<std::string>& HBCFile::strings() const {
     if (!impl_->strings)
         impl_->strings = parseStringTable(raw_data(), header(), raw_size(), impl_->mode);
     return *impl_->strings;
+}
+
+const std::vector<std::string>& HBCFile::strings_wtf8() const {
+    if (!impl_->wtf8Checked) {
+        const auto& all = strings();
+        if (std::any_of(all.begin(), all.end(), [](const std::string& s) {
+                return s.find("\xEF\xBF\xBD") != std::string::npos; }))
+            impl_->wtf8Strings = parseStringTable(raw_data(), header(), raw_size(), impl_->mode, true);
+        impl_->wtf8Checked = true;
+    }
+    return impl_->wtf8Strings ? *impl_->wtf8Strings : strings();
 }
 
 const std::vector<FunctionInfo>& HBCFile::functions() const {
@@ -649,25 +663,8 @@ std::vector<Section> HBCFile::section_map() const {
 // Debug info
 // -----------------------------------------------------------------------------
 
-// Signed LEB128: 7 bits per byte, bit 7 = continuation. Returns 0 if `limit` is hit.
-static int64_t readSLEB128(const uint8_t* data, uint32_t limit, uint32_t& pos) {
-    int64_t result = 0;
-    int     shift  = 0;
-    uint8_t byte   = 0;
-    do {
-        if (pos >= limit) return 0;
-        byte = data[pos++];
-        result |= static_cast<int64_t>(byte & 0x7F) << shift;
-        shift  += 7;
-    } while (byte & 0x80);
-    if (shift < 64 && (byte & 0x40)) {
-        result |= -(static_cast<int64_t>(1) << shift);
-    }
-    return result;
-}
-
 // Layout of the debug info section, starting at header.debugInfoOffset:
-//   DebugInfoHeader                       7 x uint32
+//   DebugInfoHeader                       7 x uint32 (v94-96), 4 x uint32 (v98+)
 //   filename table                        filenameCount x { offset, length }, 8 bytes each
 //   filename storage                      filenameStorageSize bytes, NOT NUL-separated:
 //     consecutive names can sit back-to-back with no terminator (verified on a
@@ -676,9 +673,11 @@ static int64_t readSLEB128(const uint8_t* data, uint32_t limit, uint32_t& pos) {
 //   file regions                          fileRegionCount x 12 bytes
 //   data blob, in 4 contiguous sub-sections (see DebugInfoHeader in hbc.h):
 //     source location data, scope descriptors, textified callees, debug string table
+//     (v98+: only the first one)
 namespace {
 struct DebugLayout {
     DebugInfoHeader hdr{};
+    uint32_t filenameTableStart   = 0;
     uint32_t filenameStorageStart = 0;
     uint32_t fileRegionsStart     = 0;
     uint32_t blobStart            = 0;
@@ -686,13 +685,15 @@ struct DebugLayout {
 
 // False if the section is absent or truncated.
 bool computeDebugLayout(const HBCFileHeader& h, const uint8_t* fileData, uint32_t fileSize, DebugLayout& out) {
-    uint32_t dbgOff = formatForVersion(h.version)->debugInfoOffset(h);
-    constexpr uint32_t HEADER_SIZE = 7 * 4;
-    if (dbgOff == 0 || dbgOff + HEADER_SIZE > fileSize) return false;
+    const FormatVersion* format = formatForVersion(h.version);
+    const uint32_t dbgOff = format->debugInfoOffset(h);
+    const uint32_t headerSize = format->debugInfoHeaderSize();
+    if (dbgOff == 0 || uint64_t{dbgOff} + headerSize > fileSize) return false;
 
-    std::memcpy(&out.hdr, fileData + dbgOff, HEADER_SIZE);
+    out.hdr = format->readDebugInfoHeader(fileData + dbgOff);
 
-    out.filenameStorageStart = dbgOff + HEADER_SIZE + out.hdr.filenameCount * 8;
+    out.filenameTableStart   = dbgOff + headerSize;
+    out.filenameStorageStart = out.filenameTableStart + out.hdr.filenameCount * 8;
     out.fileRegionsStart     = out.filenameStorageStart + out.hdr.filenameStorageSize;
     out.blobStart            = out.fileRegionsStart + out.hdr.fileRegionCount * 12;
 
@@ -720,9 +721,7 @@ std::vector<std::string> HBCFile::source_files() const {
 
     // Filename table: filenameCount x { offset:u32, length:u32 } into the
     // filename storage blob, right before it (see the DebugLayout comment).
-    constexpr uint32_t HEADER_SIZE = 7 * 4;
-    const uint32_t tableStart =
-        formatForVersion(impl_->hdr->version)->debugInfoOffset(*impl_->hdr) + HEADER_SIZE;
+    const uint32_t tableStart = layout.filenameTableStart;
     const uint8_t* storage    = raw_data() + layout.filenameStorageStart;
 
     std::vector<std::string> result;
@@ -740,15 +739,6 @@ std::vector<std::string> HBCFile::source_files() const {
     return result;
 }
 
-// Decodes a function's source location stream (v94-96), which starts at
-// blobStart + fi.debugOffset:
-//   header: functionIndex (discarded, NOT the start address), startLine, startCol
-//   then, until addrDelta == -1 (the 0x7F terminator), per entry:
-//     addrDelta     delta from curAddr, which starts at 0
-//     lineDeltaRaw  bit 0: a stmtDelta follows; bits 1+: line delta
-//     colDelta      delta from curCol
-//     scope_addr, env_register                          ignored
-//     stmtDelta (only if lineDeltaRaw bit 0 is set)     ignored
 std::vector<SourceLocation> HBCFile::source_locations(uint32_t funcIndex) const {
     const uint8_t* fileData = raw_data();
     const uint32_t fileSize = static_cast<uint32_t>(raw_size());
@@ -760,46 +750,12 @@ std::vector<SourceLocation> HBCFile::source_locations(uint32_t funcIndex) const 
     const auto& funcs = functions();
     if (funcIndex >= funcs.size()) return {};
     const FunctionInfo& fi = funcs[funcIndex];
-    if (!fi.hasDebugInfo) return {};
+    if (!fi.hasDebugInfo || fi.debugOffset >= layout.hdr.sourceLocDataEnd) return {};
 
     uint32_t pos = layout.blobStart + fi.debugOffset;
     if (pos >= fileSize) return {};
 
-    readSLEB128(fileData, fileSize, pos);  // functionIndex
-    int64_t curLine = readSLEB128(fileData, fileSize, pos);
-    int64_t curCol  = readSLEB128(fileData, fileSize, pos);
-    int64_t curAddr = 0;
-
-    std::vector<SourceLocation> result;
-
-    // Guard against corrupt streams.
-    for (int guard = 0; guard < 100000; ++guard) {
-        if (pos >= fileSize) break;
-
-        int64_t addrDelta = readSLEB128(fileData, fileSize, pos);
-        if (addrDelta == -1) break;
-
-        int64_t lineDeltaRaw = readSLEB128(fileData, fileSize, pos);
-        int64_t colDelta     = readSLEB128(fileData, fileSize, pos);
-
-        readSLEB128(fileData, fileSize, pos);  // scope_address
-        readSLEB128(fileData, fileSize, pos);  // env_register
-
-        if (lineDeltaRaw & 1)
-            readSLEB128(fileData, fileSize, pos);  // stmt_delta
-
-        curAddr += addrDelta;
-        curLine += lineDeltaRaw >> 1;
-        curCol  += colDelta;
-
-        result.push_back({
-            static_cast<uint32_t>(curAddr),
-            static_cast<uint32_t>(curLine),
-            static_cast<uint32_t>(curCol),
-        });
-    }
-
-    return result;
+    return formatForVersion(impl_->hdr->version)->readSourceLocations(fileData, fileSize, pos);
 }
 
 // Debug string table entry: [len: SLEB128][len raw bytes].
@@ -863,7 +819,7 @@ std::vector<ScopeVariable> HBCFile::scope_variables(uint32_t functionIndex) cons
     const auto& funcs = functions();
     if (functionIndex >= funcs.size()) return {};
     const FunctionInfo& fi = funcs[functionIndex];
-    if (!fi.hasDebugInfo) return {};
+    if (!fi.hasDebugInfo || layout.hdr.scopeDescDataEnd <= layout.hdr.sourceLocDataEnd) return {};
 
     uint32_t pos = layout.blobStart + layout.hdr.sourceLocDataEnd + fi.scopeDescOffset;
     if (pos >= fileSize) return {};
@@ -898,7 +854,7 @@ std::vector<TextifiedCallee> HBCFile::textified_callees(uint32_t functionIndex) 
     const auto& funcs = functions();
     if (functionIndex >= funcs.size()) return {};
     const FunctionInfo& fi = funcs[functionIndex];
-    if (!fi.hasDebugInfo) return {};
+    if (!fi.hasDebugInfo || layout.hdr.textifiedCalleesEnd <= layout.hdr.scopeDescDataEnd) return {};
 
     uint32_t pos = layout.blobStart + layout.hdr.scopeDescDataEnd + fi.textifiedCalleesOffset;
     if (pos >= fileSize) return {};
