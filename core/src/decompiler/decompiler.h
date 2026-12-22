@@ -55,6 +55,8 @@ struct DecompileContext {
     const std::vector<BigIntInfo>& bigints;
     // Per-instruction analysis results by offset, or nullptr (plain rendering).
     const std::unordered_map<uint32_t, InstrAnnot>* annots = nullptr;
+    // Names of the JS parameters (without `this`), or nullptr for param_N.
+    const std::vector<std::string>* paramNames = nullptr;
 };
 
 // One leaf (non control-flow) instruction as a line of pseudo-JS; also Ret and
@@ -63,9 +65,10 @@ struct DecompileContext {
 // without emitting an empty line.
 std::string emitExpression(const Instruction& instr, const DecompileContext& ctx);
 
-// Rebuilds sequences, if/else, while, do-while and try/catch from the CFG and
-// returns the function body (no signature). Anything else (switch, irregular
-// CFG) is dumped per block under a "// unstructured region: B<n>" comment.
+// Rebuilds the control flow (if/else, loops, switch, try/catch, yield) from the
+// CFG and returns the function body (no signature). A function it can't rebuild
+// faithfully (irreducible CFG) is dumped per block under "// unstructured
+// region: B<n>" comments, with its jumps as comments.
 std::string structureCFG(
     const CFGData&                            cfg,
     const std::vector<ExceptionHandlerInfo>&  exceptionHandlers,

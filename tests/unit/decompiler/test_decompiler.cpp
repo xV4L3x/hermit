@@ -103,11 +103,15 @@ TEST_CASE("decompile: a for with continue stays structured (sumOdd)", "[decompil
     CHECK_FALSE(contains(code, "/* Jmp"));
 }
 
-TEST_CASE("decompile: a loop with an early exit emits continue (findIndex)", "[decompiler]") {
+TEST_CASE("decompile: a loop with an early exit keeps its test in the loop (findIndex)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
     std::string code = hbc.decompile(findFunc(hbc, "findIndex").index);
-    CHECK(contains(code, "while ("));
-    CHECK(contains(code, "continue;"));
+    // The element is read again on every iteration: its load must come after the
+    // loop opens, not be hoisted above a `while (cond)` that never changes.
+    const size_t loop = code.find("do {");
+    REQUIRE(loop != std::string::npos);
+    CHECK(code.find("param_0[", loop) != std::string::npos);
+    CHECK(code.find("param_0[") > loop);
     CHECK_FALSE(contains(code, "// unstructured region"));
     CHECK_FALSE(contains(code, "/* Jmp"));
 }

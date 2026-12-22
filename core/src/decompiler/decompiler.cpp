@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -171,6 +172,15 @@ std::string renderObjectLiteral(uint32_t keyBufOffset, uint32_t valBufOffset, ui
 
 static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx);
 
+// The parameter index an instruction loads (0 is `this`), if it loads one.
+static std::optional<uint32_t> loadedParam(const Instruction& instr) {
+    const auto& op = instr.operands;
+    if ((instr.mnemonic == "LoadParam" || instr.mnemonic == "LoadParamLong") && op.size() >= 2)
+        return op[1].u32;
+    if (instr.mnemonic == "LoadThisNS" && !op.empty()) return 0;
+    return std::nullopt;
+}
+
 std::string emitExpression(const Instruction& instr, const DecompileContext& ctx) {
     std::string out = emitExpressionImpl(instr, ctx);
     if (out.empty() || !ctx.annots) return out;
@@ -197,11 +207,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     };
 
     // ---- Suppressed: VM bookkeeping with no JS equivalent ----
-    // LoadParam/LoadThisNS destinations are already named this/param_N, so an
-    // assignment would be redundant ("param_0 = param_0;").
     static const std::unordered_set<std::string> SUPPRESSED = {
-        "LoadParam", "LoadParamLong", "LoadThisNS",
-        "CreateEnvironment", "GetEnvironment",
+        "CreateEnvironment", "GetEnvironment", "GetParentEnvironment",
         "ProfilePoint", "AsyncBreakCheck", "Debugger", "ReifyArguments",
         "Catch",  // the register is extracted directly by structureCFG
         // Generator scaffolding: the control-flow meaning (yield, resume, the
@@ -211,9 +218,20 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     };
     if (SUPPRESSED.count(mn)) return "";
 
+    // Nothing to emit when the register is itself named after the parameter
+    // (see buildRegNames); otherwise it is a real copy.
+    if (const auto index = loadedParam(instr)) {
+        std::string source = "this";
+        if (*index > 0)
+            source = ctx.paramNames && *index <= ctx.paramNames->size()
+                         ? (*ctx.paramNames)[*index - 1] : "param_" + std::to_string(*index - 1);
+        const std::string dest = regName(ctx, op[0].u32);
+        return dest == source ? "" : dest + " = " + source + ";";
+    }
+
     // ---- Binary arithmetic: dest = left <op> right ----
     static const std::unordered_map<std::string, std::string> BIN_ARITH = {
-        {"Add", "+"}, {"AddN", "+"}, {"Sub", "-"}, {"SubN", "-"},
+        {"Add", "+"}, {"AddN", "+"}, {"AddS", "+"}, {"Sub", "-"}, {"SubN", "-"},
         {"Mul", "*"}, {"MulN", "*"}, {"Div", "/"}, {"DivN", "/"}, {"Mod", "%"},
         {"BitAnd", "&"}, {"BitOr", "|"}, {"BitXor", "^"},
         {"LShift", "<<"}, {"RShift", ">>"}, {"URshift", ">>>"},
@@ -520,748 +538,857 @@ std::string negateCond(const std::string& c) {
     return "!(" + c + ")";
 }
 
-// Drops a redundant `continue;` left as the very last statement of a loop body
-// (the back-edge at the tail of the body is implicit). Mid-body `continue;`
-// statements, which do skip code, are kept.
-void stripTrailingContinue(std::string& body) {
-    size_t end = body.find_last_not_of(" \t\n");
-    if (end == std::string::npos) return;
-    size_t nl = body.rfind('\n', end);
-    size_t lineStart = (nl == std::string::npos) ? 0 : nl + 1;
-    size_t firstCh = body.find_first_not_of(" \t", lineStart);
-    if (firstCh != std::string::npos &&
-        body.compare(firstCh, end - firstCh + 1, "continue;") == 0)
-        body.erase(lineStart);
-}
-
 uint32_t findBlockAtOffset(const CFGData& cfg, uint32_t offset) {
     for (const auto& bb : cfg.blocks)
         if (bb.startOffset == offset) return bb.id;
     return NO_BLOCK;
 }
 
-// Block a conditional/unconditional jump transfers to (operand 0 is the Addr8/
-// Addr32 target, relative to the jump's own offset - same convention as
-// cfg.cpp). NO_BLOCK if the block doesn't end in a jump or the target isn't a
-// block start. Used to recover a back-edge's original orientation, which the
-// CFG discards (it rewrites the CondTaken edge to BackEdge, see cfg.cpp).
-uint32_t jumpTargetBlock(const CFGData& cfg, const BasicBlock& bb) {
-    if (bb.instructions.empty()) return NO_BLOCK;
-    const Instruction& last = bb.instructions.back();
-    if (!isBranchMnemonic(last.mnemonic) || last.operands.empty()) return NO_BLOCK;
-    const uint32_t target =
-        static_cast<uint32_t>(static_cast<int32_t>(last.offset) + last.operands[0].i32);
-    return findBlockAtOffset(cfg, target);
-}
+constexpr uint32_t FUNCTION_END = NO_BLOCK - 1;  // "control falls off the end of the function"
 
-// Blocks of the natural loop of the back-edge(s) into `headerId`: the header
-// plus every block that can reach a latch (a predecessor of the header via a
-// BackEdge) without passing through the header. Standard predecessor-closure
-// algorithm, linear in the loop size. Empty if the header has no back-edge.
-std::vector<bool> naturalLoop(const CFGData& cfg, uint32_t headerId) {
-    std::vector<bool> inLoop(cfg.blocks.size(), false);
-    if (headerId >= cfg.blocks.size()) return inLoop;
-
-    std::vector<uint32_t> work;
-    for (uint32_t p : cfg.blocks[headerId].predecessors) {
-        if (p >= cfg.blocks.size()) continue;
-        for (const auto& e : cfg.blocks[p].successors)
-            if (e.kind == EdgeKind::BackEdge && e.targetId == headerId) {
-                if (!inLoop[p]) { inLoop[p] = true; work.push_back(p); }
-                break;
-            }
-    }
-    if (work.empty()) return {};  // not actually a loop header
-
-    inLoop[headerId] = true;  // header is in the loop; stops the back-walk
-    while (!work.empty()) {
-        uint32_t b = work.back();
-        work.pop_back();
-        for (uint32_t p : cfg.blocks[b].predecessors)
-            if (p < cfg.blocks.size() && !inLoop[p]) {
-                inLoop[p] = true;
-                work.push_back(p);
-            }
-    }
-    return inLoop;
-}
-
-// Merges the handlers sharing a target into one [min(start), max(end)) region.
-// Hermes often emits several entries for one `catch` (e.g. one for the
-// condition check, which excludes the comparison itself, and one for the
-// branch that throws): same target, disjoint ranges that together cover the
-// try body. Merged, the try start can be found by CONTAINMENT on the first
-// reachable block, even if that block also holds preceding "safe" instructions
-// (e.g. LoadParam); wrapping them in try{} is harmless.
-std::vector<ExceptionHandlerInfo> mergeHandlersByTarget(
-    const std::vector<ExceptionHandlerInfo>& handlers)
-{
-    std::vector<ExceptionHandlerInfo> merged;
-    for (const auto& eh : handlers) {
-        auto it = std::find_if(merged.begin(), merged.end(),
-            [&](const ExceptionHandlerInfo& m) { return m.target == eh.target; });
-        if (it == merged.end()) {
-            merged.push_back(eh);
-        } else {
-            it->start = std::min(it->start, eh.start);
-            it->end   = std::max(it->end, eh.end);
-        }
-    }
-    return merged;
-}
-
-// Approximates the immediate post-dominator of two branches with the first
-// block reachable from both (BFS over forward edges only: BackEdge and
-// ExceptionHandler are not part of the flow being structured).
-uint32_t findJoin(const CFGData& cfg, uint32_t a, uint32_t b) {
-    auto reachable = [&](uint32_t start) {
-        std::vector<bool> seen(cfg.blocks.size(), false);
-        std::vector<uint32_t> order;
-        std::vector<uint32_t> queue{start};
-        seen[start] = true;
-        for (size_t qi = 0; qi < queue.size(); qi++) {
-            uint32_t id = queue[qi];
-            order.push_back(id);
-            for (const auto& e : cfg.blocks[id].successors) {
-                if (e.kind == EdgeKind::BackEdge || e.kind == EdgeKind::ExceptionHandler) continue;
-                if (!seen[e.targetId]) { seen[e.targetId] = true; queue.push_back(e.targetId); }
-            }
-        }
-        return std::make_pair(seen, order);
-    };
-    auto [seenA, orderA] = reachable(a);
-    auto [seenB, orderB] = reachable(b);
-    for (uint32_t id : orderA)
-        if (seenB[id]) return id;
-    return NO_BLOCK;
-}
-
-struct CondEdges {
-    const CFGEdge* taken    = nullptr;
-    const CFGEdge* fallthru = nullptr;
-};
-
-CondEdges condEdges(const BasicBlock& bb) {
-    CondEdges ce;
-    for (const auto& e : bb.successors) {
-        if (e.kind == EdgeKind::CondTaken) ce.taken = &e;
-        if (e.kind == EdgeKind::CondFallThru) ce.fallthru = &e;
-    }
-    return ce;
-}
-
-bool blockHas(const BasicBlock& bb, const char* mnemonic) {
-    for (const auto& i : bb.instructions)
-        if (i.mnemonic == mnemonic) return true;
-    return false;
-}
-
-// Rebuilds the structure of the CFG region by region. Every block is visited
-// at most once; whatever is left unvisited is dumped by structureCFG().
+// Rebuilds structured JS from the CFG using its dominator tree (N. Ramsey,
+// "Beyond Relooper", ICFP 2022). The rules that keep the output faithful:
+//   - A block with one forward predecessor is emitted inline, where it is
+//     reached. A block with several (a merge) is emitted right after the
+//     construct of its immediate dominator.
+//   - Loops and try ranges are regions. A block outside a region whose dominator
+//     is inside it is emitted after the region, never nested in it.
+//   - Every jump becomes "fall off the end", break / continue (labeled when it
+//     crosses an inner construct), or the inline target. A jump that fits none of
+//     these fails the whole reconstruction: the function is then dumped raw,
+//     never emitted with a silently missing branch.
 class Structurer {
 public:
-    Structurer(const CFGData& cfg, std::vector<ExceptionHandlerInfo> handlers,
-               const DecompileContext& ctx, const SrcLookup& src,
-               bool isGenerator = false)
-        : cfg_(cfg), handlers_(std::move(handlers)), ctx_(ctx), src_(src),
-          visited_(cfg.blocks.size(), false), isGenerator_(isGenerator) {}
+    Structurer(const CFGData& cfg, const std::vector<ExceptionHandlerInfo>& handlers,
+               const DecompileContext& ctx, const SrcLookup& src, bool isGenerator)
+        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(isGenerator) { build(handlers); }
 
-    bool visited(uint32_t id) const { return visited_[id]; }
-
-    // Emits the blocks from startId up to (excluding) stopId.
-    // skipTryCheckOnFirst: don't let the first block open a try again. Set by
-    // the recursion over a try's own body, which restarts from the block that
-    // opened it and would otherwise recognize it forever.
-    // skipLoopCheckOnFirst: don't let the first block re-enter emitLoop. Set by
-    // the recursion over a loop's own body, which restarts from the loop header.
-    // Either flag also bypasses the visited guard on the first block (the caller
-    // has already marked it visited).
-    std::string emitRange(uint32_t startId, uint32_t stopId, int indent,
-                          bool skipTryCheckOnFirst = false,
-                          bool skipLoopCheckOnFirst = false)
-    {
-        // Safety net against a pathological / irreducible CFG driving the
-        // mutual recursion (emitRange / emitLoop / emitTry / if-else) past the
-        // stack: degrade to a comment instead of crashing. Well above any real
-        // nesting depth seen in shipped bundles.
-        struct Pop { int& d; ~Pop() { --d; } } _pop{depth_};
-        if (++depth_ > 1500)
-            return indentStr(indent) + "// decompiler: nesting limit reached, region left unstructured\n";
-
-        std::string out;
-        std::string ind = indentStr(indent);
-        uint32_t cur = startId;
-        bool firstIteration = true;
-
-        for (;;) {
-            if (cur == NO_BLOCK || cur == stopId || cur >= cfg_.blocks.size()) break;
-
-            const bool isFirst = firstIteration;
-            // The first block of a try/loop-body recursion is already marked
-            // visited by the caller: bypass the guard for that iteration only.
-            if (!(isFirst && (skipTryCheckOnFirst || skipLoopCheckOnFirst)) && visited_[cur])
-                break;
-            firstIteration = false;
-
-            const BasicBlock& bb = cfg_.blocks[cur];
-
-            if (!(isFirst && skipTryCheckOnFirst)) {
-                const int ehIdx = findOpeningHandler(bb);
-                if (ehIdx >= 0) {
-                    out += emitTry(cur, static_cast<size_t>(ehIdx), indent, cur);
-                    continue;
+    std::string run() {
+        if (!ok_) return rawDump();
+        for (int attempt = 0;; attempt++) {
+            if (attempt == 64) chaining_ = false;  // give up on `case` fall-through
+            emitted_.assign(nodes_.size(), 0);
+            emitCount_ = 0;
+            scopes_.clear();
+            labels_ = 0;
+            depth_ = 0;
+            failed_ = restart_ = false;
+            std::string out;
+            emitNode(entry_, FUNCTION_END, 1, out);
+            if (failed_) return rawDump();
+            if (restart_) continue;
+            // Unreachable code: still shown, so no instruction is silently lost.
+            for (uint32_t i = 0; i < nodes_.size(); i++)
+                if (!emitted_[i] && !nodes_[i].suppressed && !nodes_[i].ins.empty()) {
+                    if (rpo_[i] != NO_BLOCK) return rawDump();  // reachable but lost
+                    out += indentStr(1) + "// unreachable code: B" +
+                           std::to_string(nodes_[i].blockId) + "\n" + statements(nodes_[i], 1, 0);
                 }
-            }
-
-            visited_[cur] = true;
-
-            // do-while: the block has a back-edge to itself.
-            const CFGEdge* selfBack = nullptr;
-            const CFGEdge* exitEdge = nullptr;
-            for (const auto& e : bb.successors) {
-                if (e.kind == EdgeKind::BackEdge && e.targetId == cur) selfBack = &e;
-                else if (e.kind == EdgeKind::CondFallThru || e.kind == EdgeKind::FallThrough) exitEdge = &e;
-            }
-            if (selfBack && !bb.instructions.empty()) {
-                out += ind + "do {\n";
-                out += emitBlock(bb, indent + 1, /*skipLastIfBranch=*/true);
-                out += ind + "} while (" + conditionText(bb.instructions.back(), ctx_) + ");\n";
-                cur = exitEdge ? exitEdge->targetId : NO_BLOCK;
-                continue;
-            }
-
-            const CondEdges ce = condEdges(bb);
-
-            // Generator dispatch (resume / completion guard): a block with a
-            // ResumeGenerator whose CondTaken side goes to a completion guard
-            // (a CompleteGenerator block reached only on .return()/.throw()).
-            // Drop the guard: emit the real statements, suppress the guard
-            // subtree, and fall straight into the body (CondFallThru).
-            if (isGenerator_ && ce.taken && ce.fallthru && blockHas(bb, "ResumeGenerator") &&
-                ce.taken->targetId < cfg_.blocks.size() &&
-                blockHas(cfg_.blocks[ce.taken->targetId], "CompleteGenerator")) {
-                out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
-                suppressCompletion(ce.taken->targetId);
-                cur = ce.fallthru->targetId;
-                continue;
-            }
-
-            // Generator yield: a block ending `... SaveGenerator L; Ret V` whose
-            // only real successor is the synthetic GeneratorResume edge to L.
-            // The Ret is the suspend, not a return: emit `yield V` and resume at L.
-            {
-                const size_t nins = bb.instructions.size();
-                uint32_t resumeTarget = NO_BLOCK;
-                for (const auto& e : bb.successors)
-                    if (e.kind == EdgeKind::GeneratorResume) { resumeTarget = e.targetId; break; }
-                if (isGenerator_ && resumeTarget != NO_BLOCK && nins >= 2 &&
-                    bb.instructions[nins - 1].mnemonic == "Ret" &&
-                    (bb.instructions[nins - 2].mnemonic == "SaveGenerator" ||
-                     bb.instructions[nins - 2].mnemonic == "SaveGeneratorLong") &&
-                    !bb.instructions[nins - 1].operands.empty()) {
-                    out += emitBlock(bb, indent, /*skipLastIfBranch=*/false, /*skipLastRet=*/true);
-                    out += ind + "yield " + regName(ctx_, bb.instructions[nins - 1].operands[0].u32) + ";\n";
-                    cur = resumeTarget;
-                    continue;
-                }
-            }
-
-            // Loop header: reconstruct a natural loop (while / do-while / for,
-            // test on top or at the latch, with break/continue). Falls back to
-            // the old approximation when the shape isn't recognized. Skipped on
-            // the first block of a loop-body recursion, which restarts from the
-            // header and would otherwise re-enter emitLoop forever.
-            if (bb.isLoopHeader && !(isFirst && skipLoopCheckOnFirst)) {
-                std::string loopOut;
-                uint32_t loopNext = NO_BLOCK;
-                if (emitLoop(cur, indent, loopOut, loopNext)) {
-                    out += loopOut;
-                    cur = loopNext;
-                    continue;
-                }
-                // Top-test shape only (unconditional/irregular back-edge handled
-                // by the final dump).
-                if (ce.taken && ce.fallthru && !bb.instructions.empty()) {
-                    out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
-                    out += ind + "while (" + conditionText(bb.instructions.back(), ctx_) + ") {\n";
-                    out += emitRange(ce.taken->targetId, cur, indent + 1);
-                    out += ind + "}\n";
-                    cur = ce.fallthru->targetId;
-                    continue;
-                }
-                out += emitBlock(bb, indent, false);
-                out += ind + "while (true) { /* body not fully structured, see below */ }\n";
-                cur = NO_BLOCK;
-                continue;
-            }
-
-            // break / continue: a block inside a loop whose terminator jumps to
-            // the innermost loop's continue target (the test: the header of a
-            // top-test while, the latch of a do-while) or its exit (break). The
-            // CFG rewrote the back-edge's CondTaken label to BackEdge, so the
-            // jump's orientation is recovered from the instruction (jumpTargetBlock).
-            if (!loopStack_.empty() && !bb.instructions.empty() &&
-                isBranchMnemonic(bb.instructions.back().mnemonic)) {
-                const LoopCtx& L = loopStack_.back();
-                const Instruction& last = bb.instructions.back();
-                const uint32_t jt = jumpTargetBlock(cfg_, bb);
-                if (jt != NO_BLOCK && (jt == L.continueTarget || jt == L.exit)) {
-                    const char* kw = (jt == L.continueTarget) ? "continue" : "break";
-                    out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
-                    if (last.operands.size() >= 2) {  // conditional jump: if (cond) kw;
-                        out += ind + "if (" + conditionText(last, ctx_) + ") " + kw + ";\n";
-                        cur = findBlockAtOffset(cfg_, bb.endOffset);  // fall-through side
-                    } else {                          // unconditional jump
-                        out += ind + kw + ";\n";
-                        cur = NO_BLOCK;
-                    }
-                    continue;
-                }
-            }
-
-            // break: a block inside a switch whose terminator jumps to the
-            // switch's join (the block after the switch) becomes `break;`.
-            // Distinct from the loop arm above: a loop exit and a switch join
-            // are different blocks, so at most one arm matches a given jump.
-            if (!switchStack_.empty() && !bb.instructions.empty() &&
-                isBranchMnemonic(bb.instructions.back().mnemonic)) {
-                const uint32_t joinB = switchStack_.back();
-                const Instruction& last = bb.instructions.back();
-                const uint32_t jt = jumpTargetBlock(cfg_, bb);
-                if (jt != NO_BLOCK && jt == joinB) {
-                    out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
-                    if (last.operands.size() >= 2) {  // conditional: if (cond) break;
-                        out += ind + "if (" + conditionText(last, ctx_) + ") break;\n";
-                        cur = findBlockAtOffset(cfg_, bb.endOffset);  // fall-through side
-                    } else {                          // unconditional
-                        out += ind + "break;\n";
-                        cur = NO_BLOCK;
-                    }
-                    continue;
-                }
-            }
-
-            // Terminal block (Ret/Throw). A block inside a try always has an
-            // ExceptionHandler edge, which isn't a continuation of normal flow.
-            const bool hasRealSuccessor = std::any_of(bb.successors.begin(), bb.successors.end(),
-                [](const CFGEdge& e) { return e.kind != EdgeKind::ExceptionHandler; });
-            if (!hasRealSuccessor) {
-                // A generator's implicit end (`LoadConstUndefined u; CompleteGenerator;
-                // Ret u`) is the end of the function body, not a real `return undefined`.
-                if (isGenerator_ && isImplicitGenEnd(bb)) { cur = NO_BLOCK; continue; }
-                out += emitBlock(bb, indent, false);
-                cur = NO_BLOCK;
-                continue;
-            }
-
-            // if / if-else
-            if (ce.taken && ce.fallthru && !bb.instructions.empty()) {
-                out += emitBlock(bb, indent, /*skipLastIfBranch=*/true);
-                const uint32_t joinId = findJoin(cfg_, ce.taken->targetId, ce.fallthru->targetId);
-                out += ind + "if (" + conditionText(bb.instructions.back(), ctx_) + ") {\n";
-                out += emitRange(ce.taken->targetId, joinId, indent + 1);
-                if (ce.fallthru->targetId != joinId) {
-                    out += ind + "} else {\n";
-                    out += emitRange(ce.fallthru->targetId, joinId, indent + 1);
-                }
-                out += ind + "}\n";
-                cur = joinId;
-                continue;
-            }
-
-            // Linear continuation: a single Jump/FallThrough/BackEdge successor.
-            if (bb.successors.size() == 1 &&
-                (bb.successors[0].kind == EdgeKind::Jump ||
-                 bb.successors[0].kind == EdgeKind::FallThrough ||
-                 bb.successors[0].kind == EdgeKind::BackEdge)) {
-                out += emitBlock(bb, indent, true);
-                cur = bb.successors[0].targetId;
-                continue;
-            }
-
-            // switch: reconstruct a structured switch from a SwitchImm jump
-            // table. Falls through to the raw dump below when the shape can't be
-            // resolved (empty table, unresolvable target, etc.), so no regression.
-            if (!bb.instructions.empty() &&
-                bb.instructions.back().mnemonic == "SwitchImm" &&
-                !bb.instructions.back().switchTargets.empty()) {
-                std::string swOut;
-                uint32_t swNext = NO_BLOCK;
-                if (emitSwitch(cur, indent, swOut, swNext)) {
-                    out += swOut;
-                    cur = swNext;
-                    continue;
-                }
-            }
-
-            // Switch or irregular CFG: raw dump, no recursion. Blocks reached
-            // via SwitchCase/SwitchDefault stay unvisited and are collected by
-            // structureCFG(): no instruction is lost, just not nested in a switch{}.
-            out += ind + "// unstructured region: B" + std::to_string(cur) + "\n";
-            out += emitBlock(bb, indent, false);
-            cur = NO_BLOCK;
+            return out;
         }
-        return out;
-    }
-
-    // Emits the unvisited blocks one by one (see structureCFG).
-    std::string emitUnvisited(int indent) {
-        std::string out;
-        for (uint32_t i = 0; i < cfg_.blocks.size(); i++) {
-            if (visited_[i]) continue;
-            out += indentStr(indent) + "// unstructured region: B" + std::to_string(i) + "\n";
-            out += emitBlock(cfg_.blocks[i], indent, false);
-        }
-        return out;
     }
 
 private:
-    // Index of the handler whose try range starts inside `bb` (by containment,
-    // Reconstructs a natural loop whose header is `headerId` (already marked
-    // visited by the caller). Handles the test on top (while/for) and at the
-    // latch (do-while, and for/while whose body is entered by fall-through).
-    // Writes the structured text to `out`, sets `next` to the block where flow
-    // resumes after the loop, and returns true. Returns false (out untouched)
-    // for shapes it can't structure, so the caller falls back without regression.
-    bool emitLoop(uint32_t headerId, int indent, std::string& out, uint32_t& next) {
-        const std::vector<bool> inLoop = naturalLoop(cfg_, headerId);
-        if (inLoop.empty()) return false;
-        const BasicBlock& header = cfg_.blocks[headerId];
-        const std::string ind = indentStr(indent);
+    enum class Term : uint8_t { Exit, Jump, Cond, Switch, Yield };
+    enum class Place : uint8_t { Inline, Merge, After, Catch };
 
-        // ---- Top-test (while/for): the header tests and one edge leaves L. ----
-        const CondEdges hce = condEdges(header);
-        if (hce.taken && hce.fallthru && !header.instructions.empty()) {
-            const bool takenIn = inLoop[hce.taken->targetId];
-            const bool ftIn    = inLoop[hce.fallthru->targetId];
-            if (takenIn != ftIn) {  // exactly one branch stays in the loop
-                const uint32_t bodyId = takenIn ? hce.taken->targetId : hce.fallthru->targetId;
-                const uint32_t exitId = takenIn ? hce.fallthru->targetId : hce.taken->targetId;
-                if (bodyId != headerId) {
-                    std::string cond = conditionText(header.instructions.back(), ctx_);
-                    if (!takenIn) cond = negateCond(cond);  // loop while we ENTER the body
-                    out += emitBlock(header, indent, /*skipLastIfBranch=*/true);
-                    out += ind + "while (" + cond + ") {\n";
-                    loopStack_.push_back({headerId, exitId});
-                    std::string body = emitRange(bodyId, headerId, indent + 1);
-                    loopStack_.pop_back();
-                    stripTrailingContinue(body);
-                    out += body;
-                    out += ind + "}\n";
-                    next = exitId;
-                    return true;
+    // A basic block, or a piece of one: blocks are split at try range bounds.
+    struct Node {
+        uint32_t blockId = 0, start = 0, end = 0;
+        std::vector<const Instruction*> ins;
+        Term term = Term::Exit;
+        std::vector<uint32_t> succ;      // Cond: {taken, fall-through}; Switch: {default, cases...}
+        std::vector<uint32_t> catches;   // handlers covering this node
+        std::vector<uint32_t> preds;     // reachable predecessors, exception edges included
+        std::vector<uint32_t> fwdPreds;  // distinct, without exception and back edges
+        bool suppressed = false;         // generator completion scaffolding
+    };
+
+    struct Region {
+        bool isTry = false;
+        uint32_t entry = NO_BLOCK;
+        uint32_t catchId = NO_BLOCK;
+        uint32_t order = 0;              // position in the handler table (inner first)
+        int parent = -1;
+        std::vector<bool> in;
+        std::vector<uint32_t> after;     // blocks emitted right after the region
+        size_t count() const { return static_cast<size_t>(std::count(in.begin(), in.end(), true)); }
+    };
+
+    struct Scope {
+        enum Kind : uint8_t { Loop, Switch, Block, CaseFall } kind = Block;
+        uint32_t brk = NO_BLOCK, cont = NO_BLOCK;
+        int bodyIndent = -1;             // Loop: indentation of its body
+        bool allowTail = false;          // Loop: a condition at the latch may close a do-while
+        bool contUsed = false;
+        std::string label, tailCond;
+    };
+
+    // ---- CFG preparation ----------------------------------------------------
+
+    void build(const std::vector<ExceptionHandlerInfo>& handlers) {
+        std::vector<uint32_t> cuts;
+        for (const auto& h : handlers) { cuts.push_back(h.start); cuts.push_back(h.end); }
+        std::sort(cuts.begin(), cuts.end());
+
+        std::vector<uint32_t> first(cfg_.blocks.size()), lastOf(cfg_.blocks.size());
+        for (const auto& bb : cfg_.blocks) {
+            first[bb.id] = static_cast<uint32_t>(nodes_.size());
+            Node n;
+            n.blockId = bb.id;
+            n.start = bb.startOffset;
+            auto cut = std::upper_bound(cuts.begin(), cuts.end(), bb.startOffset);
+            for (const auto& instr : bb.instructions) {
+                while (cut != cuts.end() && *cut <= instr.offset) {
+                    if (*cut == instr.offset && !n.ins.empty()) {
+                        n.end = instr.offset;
+                        n.term = Term::Jump;
+                        n.succ = {static_cast<uint32_t>(nodes_.size()) + 1};
+                        nodes_.push_back(n);
+                        n = Node{};
+                        n.blockId = bb.id;
+                        n.start = instr.offset;
+                    }
+                    ++cut;
                 }
+                n.ins.push_back(&instr);
+            }
+            n.end = bb.endOffset;
+            lastOf[bb.id] = static_cast<uint32_t>(nodes_.size());
+            nodes_.push_back(n);
+        }
+        for (const auto& bb : cfg_.blocks) {
+            Node& n = nodes_[lastOf[bb.id]];
+            // Edge order is the builder's: {taken, fall-through}, {default, cases...}.
+            // Kinds are not used to tell them apart, a loop edge loses its own.
+            for (const auto& e : bb.successors)
+                if (e.kind != EdgeKind::ExceptionHandler) n.succ.push_back(first[e.targetId]);
+            const Instruction* last = n.ins.empty() ? nullptr : n.ins.back();
+            if (n.succ.empty()) {
+                n.term = Term::Exit;
+            } else if (last && last->mnemonic == "SwitchImm" && last->operands.size() >= 5) {
+                n.term = Term::Switch;
+            } else if (last && last->mnemonic == "Ret") {
+                n.term = Term::Yield;
+                if (n.succ.size() != 1 || n.ins.size() < 2 ||
+                    n.ins[n.ins.size() - 2]->mnemonic.rfind("SaveGenerator", 0) != 0) return;
+            } else if (n.succ.size() == 2 && last && isBranchMnemonic(last->mnemonic) &&
+                       last->operands.size() >= 2) {
+                n.term = Term::Cond;
+            } else if (n.succ.size() == 1 &&
+                       !(last && isBranchMnemonic(last->mnemonic) && last->operands.size() >= 2)) {
+                n.term = Term::Jump;
+            } else {
+                return;  // dangling or unexpected edge
+            }
+        }
+        entry_ = first[cfg_.entryId];
+        if (isGenerator_) dropCompletionGuards();
+
+        // Handlers sharing a target are one try (Hermes splits its range around
+        // code that must not be covered, e.g. an inlined `finally`).
+        std::vector<uint32_t> catchStart;
+        for (const auto& h : handlers) {
+            const uint32_t block = findBlockAtOffset(cfg_, h.target);
+            if (block == NO_BLOCK) return;
+            const uint32_t c = first[block];
+            size_t k = static_cast<size_t>(
+                std::find(catchStart.begin(), catchStart.end(), c) - catchStart.begin());
+            if (k == catchStart.size()) catchStart.push_back(c);
+            for (auto& n : nodes_)
+                if (n.start < h.end && n.end > h.start &&
+                    std::find(n.catches.begin(), n.catches.end(), k) == n.catches.end())
+                    n.catches.push_back(static_cast<uint32_t>(k));
+        }
+
+        if (!computeDominators(catchStart)) return;
+        if (!computeRegions(catchStart)) return;
+        ok_ = computePlacement();
+    }
+
+    static bool has(const Node& n, const char* mnemonic) {
+        return std::any_of(n.ins.begin(), n.ins.end(),
+                           [&](const Instruction* i) { return i->mnemonic == mnemonic; });
+    }
+
+    // The resume dispatch of a generator branches to a completion block on
+    // .return()/.throw(): drop that edge, and the completion blocks behind it.
+    void dropCompletionGuards() {
+        std::vector<uint32_t> work;
+        for (auto& n : nodes_)
+            if (n.term == Term::Cond && has(n, "ResumeGenerator") &&
+                has(nodes_[n.succ[0]], "CompleteGenerator")) {
+                work.push_back(n.succ[0]);
+                n.succ = {n.succ[1]};
+                n.term = Term::Jump;
+            }
+        while (!work.empty()) {
+            Node& n = nodes_[work.back()];
+            work.pop_back();
+            if (n.suppressed) continue;
+            n.suppressed = true;
+            for (uint32_t s : n.succ)
+                if (has(nodes_[s], "CompleteGenerator")) work.push_back(s);
+        }
+    }
+
+    // Reverse postorder, immediate dominators (Cooper-Harvey-Kennedy), forward
+    // predecessors. False if the CFG is irreducible.
+    bool computeDominators(const std::vector<uint32_t>& catchStart) {
+        const size_t n = nodes_.size();
+        std::vector<std::vector<uint32_t>> all(n);  // exception edges first: catches come last in RPO
+        for (size_t i = 0; i < n; i++) {
+            for (uint32_t k : nodes_[i].catches) all[i].push_back(catchStart[k]);
+            all[i].insert(all[i].end(), nodes_[i].succ.begin(), nodes_[i].succ.end());
+        }
+        std::vector<bool> seen(n, false);
+        std::vector<std::pair<uint32_t, size_t>> stack{{entry_, 0}};
+        seen[entry_] = true;
+        while (!stack.empty()) {
+            const uint32_t b = stack.back().first;
+            if (stack.back().second < all[b].size()) {
+                const uint32_t s = all[b][stack.back().second++];
+                if (!seen[s]) { seen[s] = true; stack.push_back({s, 0}); }
+            } else {
+                order_.push_back(b);
+                stack.pop_back();
+            }
+        }
+        std::reverse(order_.begin(), order_.end());
+        rpo_.assign(n, NO_BLOCK);
+        for (uint32_t i = 0; i < order_.size(); i++) rpo_[order_[i]] = i;
+        for (uint32_t b : order_)
+            for (uint32_t s : all[b]) nodes_[s].preds.push_back(b);
+
+        idom_.assign(n, NO_BLOCK);
+        idom_[entry_] = entry_;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (uint32_t b : order_) {
+                if (b == entry_) continue;
+                uint32_t d = NO_BLOCK;
+                for (uint32_t p : nodes_[b].preds)
+                    if (idom_[p] != NO_BLOCK) d = (d == NO_BLOCK) ? p : commonDominator(d, p);
+                if (idom_[b] != d) { idom_[b] = d; changed = true; }
             }
         }
 
-        // ---- Bottom-test (do-while / fall-through for/while): single latch. ----
-        uint32_t latchId = NO_BLOCK;
-        int latchCount = 0;
-        for (uint32_t p : header.predecessors)
-            for (const auto& e : cfg_.blocks[p].successors)
-                if (e.kind == EdgeKind::BackEdge && e.targetId == headerId) {
-                    latchId = p;
-                    latchCount++;
+        // Pre/post numbering of the dominator tree, for O(1) dominance tests.
+        std::vector<std::vector<uint32_t>> kids(n);
+        for (uint32_t b : order_) if (b != entry_) kids[idom_[b]].push_back(b);
+        domIn_.assign(n, 0);
+        domOut_.assign(n, 0);
+        uint32_t clock = 0;
+        stack.assign(1, {entry_, 0});
+        domIn_[entry_] = clock++;
+        while (!stack.empty()) {
+            const uint32_t b = stack.back().first;
+            if (stack.back().second < kids[b].size()) {
+                const uint32_t c = kids[b][stack.back().second++];
+                domIn_[c] = clock++;
+                stack.push_back({c, 0});
+            } else {
+                domOut_[b] = clock++;
+                stack.pop_back();
+            }
+        }
+
+        for (uint32_t b : order_) {
+            for (uint32_t k : nodes_[b].catches)
+                if (rpo_[catchStart[k]] <= rpo_[b]) return false;
+            for (uint32_t s : nodes_[b].succ) {
+                if (rpo_[s] <= rpo_[b]) {
+                    if (!dominates(s, b)) return false;
+                    continue;
+                }
+                auto& fp = nodes_[s].fwdPreds;
+                if (std::find(fp.begin(), fp.end(), b) == fp.end()) fp.push_back(b);
+            }
+        }
+        return true;
+    }
+
+    uint32_t commonDominator(uint32_t a, uint32_t b) const {
+        while (a != b) {
+            while (rpo_[a] > rpo_[b]) a = idom_[a];
+            while (rpo_[b] > rpo_[a]) b = idom_[b];
+        }
+        return a;
+    }
+
+    bool dominates(uint32_t a, uint32_t b) const {
+        return domIn_[a] <= domIn_[b] && domOut_[b] <= domOut_[a];
+    }
+
+    // Adds every block on a path from the entry of the region to a member.
+    void close(Region& r) const {
+        std::vector<uint32_t> work;
+        for (uint32_t b : order_) if (r.in[b] && b != r.entry) work.push_back(b);
+        r.in[r.entry] = true;
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            for (uint32_t p : nodes_[b].preds)
+                if (!r.in[p]) { r.in[p] = true; work.push_back(p); }
+        }
+    }
+
+    bool computeRegions(const std::vector<uint32_t>& catchStart) {
+        const size_t n = nodes_.size();
+        std::map<uint32_t, Region> loops;
+        for (uint32_t b : order_)
+            for (uint32_t s : nodes_[b].succ)
+                if (rpo_[s] <= rpo_[b]) {
+                    Region& r = loops[s];
+                    r.entry = s;
+                    r.in.resize(n, false);
+                    r.in[b] = true;
+                }
+        for (auto& kv : loops) { close(kv.second); regions_.push_back(std::move(kv.second)); }
+
+        for (uint32_t k = 0; k < catchStart.size(); k++) {
+            Region r;
+            r.isTry = true;
+            r.order = k;
+            r.catchId = catchStart[k];
+            r.in.assign(n, false);
+            for (uint32_t b : order_) {
+                const auto& c = nodes_[b].catches;
+                if (std::find(c.begin(), c.end(), k) == c.end()) continue;
+                r.in[b] = true;
+                r.entry = (r.entry == NO_BLOCK) ? b : commonDominator(r.entry, b);
+            }
+            if (r.entry == NO_BLOCK) continue;  // the whole try is unreachable
+            close(r);
+            regions_.push_back(std::move(r));
+        }
+
+        // Make the regions nest. Two that overlap (a `return` inside a try leaves
+        // the enclosing loop's natural set) are fixed by growing the outer one.
+        std::vector<int> top;
+        std::vector<size_t> bySize(regions_.size());
+        for (size_t round = 0;; round++) {
+            if (round > 100 + 4 * regions_.size()) return false;
+            std::vector<size_t> size(regions_.size());
+            for (size_t i = 0; i < regions_.size(); i++) { bySize[i] = i; size[i] = regions_[i].count(); }
+            std::sort(bySize.begin(), bySize.end(), [&](size_t a, size_t b) {
+                if (size[a] != size[b]) return size[a] > size[b];
+                if (regions_[a].isTry != regions_[b].isTry) return regions_[a].isTry;
+                return regions_[a].order > regions_[b].order;
+            });
+            top.assign(n, -1);
+            bool grown = false;
+            for (size_t i : bySize) {
+                Region& r = regions_[i];
+                r.parent = top[r.entry];
+                for (uint32_t b : order_) {
+                    if (!r.in[b] || top[b] == r.parent) continue;
+                    int o = top[b];
+                    if (o < 0 || regions_[static_cast<size_t>(o)].in[r.entry]) o = r.parent;
+                    Region& s = regions_[static_cast<size_t>(o)];
+                    Region& outer = s.in[r.entry] ? s : r;
+                    Region& inner = s.in[r.entry] ? r : s;
+                    if (!outer.in[inner.entry]) return false;
+                    for (size_t j = 0; j < n; j++) if (inner.in[j]) outer.in[j] = true;
+                    close(outer);
+                    grown = true;
                     break;
                 }
-        if (latchCount == 1 && latchId != NO_BLOCK && latchId != headerId) {
-            const BasicBlock& latch = cfg_.blocks[latchId];
-            const CondEdges lce = condEdges(latch);  // CondTaken was rewritten to BackEdge
-            if (lce.fallthru && !latch.instructions.empty() &&
-                isBranchMnemonic(latch.instructions.back().mnemonic) &&
-                latch.instructions.back().operands.size() >= 2) {
-                const uint32_t jt     = jumpTargetBlock(cfg_, latch);  // the back-edge target
-                const uint32_t exitId = lce.fallthru->targetId;
-                if (!inLoop[exitId]) {
-                    std::string cond = conditionText(latch.instructions.back(), ctx_);
-                    if (jt != headerId) cond = negateCond(cond);  // true == repeat
-                    out += ind + "do {\n";
-                    // No continue target: see LoopCtx. Only break (exit) is labeled.
-                    loopStack_.push_back({NO_BLOCK, exitId});
-                    // The body restarts from the header: skip BOTH the loop and
-                    // the try check on that first block. When the header opens a
-                    // try, emitRange reached it via emitTry first (try is checked
-                    // before the loop), so the try is already open here; re-opening
-                    // it would recurse emitTry<->emitLoop forever.
-                    std::string body = emitRange(headerId, latchId, indent + 1,
-                                                 /*skipTryCheckOnFirst=*/true,
-                                                 /*skipLoopCheckOnFirst=*/true);
-                    body += emitBlock(latch, indent + 1, /*skipLastIfBranch=*/true);
-                    loopStack_.pop_back();
-                    visited_[latchId] = true;
-                    stripTrailingContinue(body);
-                    out += body;
-                    out += ind + "} while (" + cond + ");\n";
-                    next = exitId;
-                    return true;
-                }
+                if (grown) break;
+                for (uint32_t b : order_) if (r.in[b]) top[b] = static_cast<int>(i);
             }
+            if (!grown) break;
+        }
+        innermost_ = top;
+        entries_.assign(n, {});
+        catchOf_.assign(n, -1);
+        for (size_t i : bySize) {  // outermost first
+            Region& r = regions_[i];
+            entries_[r.entry].push_back(i);
+            if (!r.isTry) continue;
+            if (!nodes_[r.catchId].fwdPreds.empty() || r.in[r.catchId]) return false;
+            catchOf_[r.catchId] = static_cast<int>(i);
+        }
+        return true;
+    }
+
+    // Instructions that cannot throw: a `return` made only of these can stay
+    // inside a try it is not covered by.
+    static bool cannotThrow(const Node& n) {
+        return std::all_of(n.ins.begin(), n.ins.end(), [](const Instruction* i) {
+            const std::string& m = i->mnemonic;
+            return m == "Ret" || m.rfind("Mov", 0) == 0 || m.rfind("LoadConst", 0) == 0 ||
+                   m.rfind("LoadFromEnvironment", 0) == 0 || m.rfind("LoadParam", 0) == 0 ||
+                   m == "CompleteGenerator";
+        });
+    }
+
+    bool computePlacement() {
+        place_.assign(nodes_.size(), Place::Inline);
+        merges_.assign(nodes_.size(), {});
+        for (uint32_t b : order_) {
+            if (b == entry_) continue;
+            if (catchOf_[b] >= 0) { place_[b] = Place::Catch; continue; }
+            const Node& n = nodes_[b];
+            int left = -1;            // outermost region that b is not part of
+            bool leavesTry = false;
+            for (int r = innermost_[idom_[b]]; r >= 0; r = regions_[static_cast<size_t>(r)].parent)
+                if (!regions_[static_cast<size_t>(r)].in[b]) {
+                    left = r;
+                    leavesTry |= regions_[static_cast<size_t>(r)].isTry;
+                }
+            const bool single = n.fwdPreds.size() == 1;
+            // A `return` that ends the loop's own test stays after the loop, so
+            // that the test can close a do-while.
+            const Node& p = nodes_[idom_[b]];
+            const bool endsLoop = p.term == Term::Cond &&
+                rpo_[p.succ[p.succ[0] == b ? 1 : 0]] <= rpo_[idom_[b]];
+            const bool leaf = single && n.term == Term::Exit && entries_[b].empty() && !endsLoop &&
+                              (!leavesTry || cannotThrow(n));
+            if (left >= 0 && !leaf) {
+                place_[b] = Place::After;
+                regions_[static_cast<size_t>(left)].after.push_back(b);
+            } else if (!single) {
+                place_[b] = Place::Merge;
+                merges_[idom_[b]].push_back(b);
+            }
+        }
+        return true;
+    }
+
+    // ---- Emission -----------------------------------------------------------
+    // `follow` is the block control reaches by falling off the end of the text
+    // being emitted, NO_BLOCK where it must not. Functions returning a block id
+    // hand back the block to continue with at the same indentation and follow, so
+    // straight-line code does not recurse.
+
+    void emitNode(uint32_t b, uint32_t follow, int indent, std::string& out) {
+        struct Pop { int& d; ~Pop() { --d; } } pop{depth_};
+        if (++depth_ > 400) { failed_ = true; return; }
+        while (b != NO_BLOCK && !failed_ && !restart_) {
+            if (emitted_[b]) { failed_ = true; return; }
+            emitted_[b] = ++emitCount_;
+            b = step(b, 0, follow, indent, out);
+        }
+    }
+
+    uint32_t step(uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
+        if (k < entries_[b].size()) {
+            const Region& r = regions_[entries_[b][k]];
+            return emitThen(r.after, follow, indent, out, [&](uint32_t f, std::string& o) {
+                if (r.isTry) emitTry(r, b, k, f, indent, o);
+                else emitLoop(b, k, f, indent, o);
+                return NO_BLOCK;
+            });
+        }
+        const Node& n = nodes_[b];
+        switch (n.term) {
+            case Term::Exit:
+                if (!(isGenerator_ && follow == FUNCTION_END && isImplicitGenEnd(n)))
+                    out += statements(n, indent, 0);
+                return NO_BLOCK;
+            case Term::Yield: {
+                out += statements(n, indent, 1);
+                std::string sent;  // the value passed to .next(), if the resume point reads it
+                const Node& resume = nodes_[n.succ[0]];
+                if (!resume.ins.empty() && resume.ins[0]->mnemonic == "ResumeGenerator" &&
+                    !resume.ins[0]->operands.empty())
+                    sent = regName(ctx_, resume.ins[0]->operands[0].u32) + " = ";
+                out += indentStr(indent) + sent + "yield " +
+                       regName(ctx_, n.ins.back()->operands.at(0).u32) + ";\n";
+                break;
+            }
+            case Term::Switch:
+                out += statements(n, indent, 1);
+                return emitSwitch(b, follow, indent, out);
+            default:
+                out += statements(n, indent, endsInBranch(n) ? 1 : 0);
+        }
+        return emitThen(merges_[b], follow, indent, out, [&](uint32_t f, std::string& o) {
+            return n.term == Term::Cond ? emitCond(b, f, indent, o)
+                                        : jump(n.succ[0], f, indent, o);
+        });
+    }
+
+    // Emits `inner`, then the blocks of `list` in order. A jump to one of them
+    // that is not a plain fall-through breaks out of a labeled block.
+    template <typename Inner>
+    uint32_t emitThen(const std::vector<uint32_t>& list, uint32_t follow, int indent,
+                      std::string& out, Inner inner) {
+        if (list.empty()) return inner(follow, out);
+        for (size_t i = list.size(); i-- > 0;) {
+            Scope s;
+            s.brk = list[i];
+            scopes_.push_back(s);
+        }
+        std::string text;
+        const uint32_t rest = inner(list[0], text);
+        emitNode(rest, list[0], indent, text);
+        for (size_t i = 0; i < list.size(); i++) {
+            const std::string label = scopes_.back().label;
+            scopes_.pop_back();
+            if (!label.empty())
+                text = indentStr(indent) + label + ": {\n" + reindent(text) + indentStr(indent) + "}\n";
+            if (i + 1 < list.size()) emitNode(list[i], list[i + 1], indent, text);
+        }
+        out += text;
+        return list.back();
+    }
+
+    // Continues at `t`: nothing to write if control falls there anyway, a
+    // break/continue if it is an enclosing target, else `t` itself, inline.
+    uint32_t jump(uint32_t t, uint32_t follow, int indent, std::string& out) {
+        if (t == follow || breakOrContinue(t, indent, out)) return NO_BLOCK;
+        if (place_[t] != Place::Inline) { failed_ = true; return NO_BLOCK; }
+        return t;
+    }
+
+    std::string branch(uint32_t t, uint32_t follow, int indent) {
+        std::string out;
+        emitNode(jump(t, follow, indent, out), follow, indent, out);
+        return out;
+    }
+
+    // The innermost loop/switch that an unlabeled break or continue to `t`
+    // would act on, or nullptr.
+    Scope* unlabeled(uint32_t t, bool& isContinue) {
+        bool inBreakable = false, inLoop = false;
+        for (size_t i = scopes_.size(); i-- > 0;) {
+            Scope& s = scopes_[i];
+            if (s.kind != Scope::Loop && s.kind != Scope::Switch) continue;
+            if (s.brk == t && !inBreakable) { isContinue = false; return &s; }
+            if (s.cont == t && !inLoop) { isContinue = true; return &s; }
+            inBreakable = true;
+            inLoop |= s.kind == Scope::Loop;
+        }
+        return nullptr;
+    }
+
+    bool breakOrContinue(uint32_t t, int indent, std::string& out) {
+        bool isContinue = false;
+        Scope* target = unlabeled(t, isContinue);
+        std::string label;
+        for (size_t i = scopes_.size(); !target && i-- > 0;) {
+            Scope& s = scopes_[i];
+            if (s.brk != t && s.cont != t) continue;
+            if (s.kind == Scope::CaseFall) {  // JS has no jump to the next case: undo the chaining
+                noChain_.insert(t);
+                restart_ = true;
+                return true;
+            }
+            target = &s;
+            isContinue = s.cont == t;
+            if (s.label.empty()) s.label = "L" + std::to_string(++labels_);
+            label = " " + s.label;
+        }
+        if (!target) return false;
+        target->contUsed |= isContinue;
+        out += indentStr(indent) + (isContinue ? "continue" : "break") + label + ";\n";
+        return true;
+    }
+
+    // A branch side that is just a return/throw/break/continue.
+    bool leavesAtOnce(uint32_t t) {
+        bool isContinue = false;
+        if (unlabeled(t, isContinue)) return true;
+        return place_[t] == Place::Inline && nodes_[t].term == Term::Exit && entries_[t].empty();
+    }
+
+    uint32_t emitCond(uint32_t b, uint32_t follow, int indent, std::string& out) {
+        const Node& n = nodes_[b];
+        uint32_t t = n.succ[0], e = n.succ[1];
+        if (t == e) return jump(t, follow, indent, out);
+        std::string cond = conditionText(*n.ins.back(), ctx_);
+
+        // Last thing in a loop body, one side repeats and the other leaves: do-while.
+        if (!scopes_.empty()) {
+            Scope& s = scopes_.back();
+            if (s.kind == Scope::Loop && s.allowTail && !s.contUsed && indent == s.bodyIndent &&
+                follow == s.cont && ((t == s.cont && e == s.brk) || (e == s.cont && t == s.brk))) {
+                s.tailCond = (t == s.cont) ? cond : negateCond(cond);
+                return NO_BLOCK;
+            }
+        }
+
+        const bool eLeaves = e != follow && leavesAtOnce(e);
+        bool tLeaves = t != follow && leavesAtOnce(t);
+        const bool both = eLeaves && tLeaves;
+        if (t == follow || (eLeaves && !tLeaves)) {
+            std::swap(t, e);
+            cond = negateCond(cond);
+        }
+        const std::string ind = indentStr(indent);
+        out += ind + "if (" + cond + ") {\n";
+        const std::string body = branch(t, follow, indent + 1);
+        out += body;
+        if (e == follow) { out += ind + "}\n"; return NO_BLOCK; }
+        if (!both && endsWithExit(body, indent + 1)) {  // no `else` needed
+            out += ind + "}\n";
+            return jump(e, follow, indent, out);
+        }
+        out += ind + "} else {\n" + branch(e, follow, indent + 1) + ind + "}\n";
+        return NO_BLOCK;
+    }
+
+    void emitLoop(uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
+        const Node& n = nodes_[b];
+        Scope s;
+        s.kind = Scope::Loop;
+        s.brk = follow;
+        s.cont = b;
+        s.bodyIndent = indent + 1;
+
+        std::string body, cond;
+        // `while (cond)` only when the header is nothing but the test: any other
+        // statement in it runs on every iteration and belongs to the body.
+        if (k + 1 == entries_[b].size() && n.term == Term::Cond && n.succ[0] != n.succ[1] &&
+            (n.succ[0] == follow) != (n.succ[1] == follow) &&
+            n.succ[0] != b && n.succ[1] != b && statements(n, 0, 1).empty()) {
+            cond = conditionText(*n.ins.back(), ctx_);
+            if (n.succ[0] == follow) cond = negateCond(cond);
+            const uint32_t in = n.succ[0] == follow ? n.succ[1] : n.succ[0];
+            scopes_.push_back(s);
+            const uint32_t rest = emitThen(merges_[b], b, indent + 1, body,
+                [&](uint32_t f, std::string& o) { return jump(in, f, indent + 1, o); });
+            emitNode(rest, b, indent + 1, body);
+        } else {
+            s.allowTail = true;
+            scopes_.push_back(s);
+            const uint32_t rest = step(b, k + 1, b, indent + 1, body);
+            emitNode(rest, b, indent + 1, body);
+        }
+        s = scopes_.back();
+        scopes_.pop_back();
+
+        const std::string ind = indentStr(indent);
+        out += ind + (s.label.empty() ? "" : s.label + ": ");
+        if (!s.tailCond.empty())
+            out += "do {\n" + body + ind + "} while (" + s.tailCond + ");\n";
+        else
+            out += "while (" + (cond.empty() ? "true" : cond) + ") {\n" + body + ind + "}\n";
+    }
+
+    void emitTry(const Region& r, uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
+        const std::string ind = indentStr(indent);
+        out += ind + "try {\n";
+        const uint32_t rest = step(b, k + 1, follow, indent + 1, out);
+        emitNode(rest, follow, indent + 1, out);
+
+        const uint32_t before = emitCount_;
+        std::string body;
+        emitNode(r.catchId, follow, indent + 1, body);
+
+        // A catch parameter is local to its block. When the register is also used
+        // elsewhere, bind another name and assign the register explicitly.
+        std::string param = "e";
+        const Node& c = nodes_[r.catchId];
+        if (!c.ins.empty() && c.ins[0]->mnemonic == "Catch" && !c.ins[0]->operands.empty()) {
+            const uint32_t reg = c.ins[0]->operands[0].u32;
+            param = regName(ctx_, reg);
+            if (usedOutside(reg, before)) {
+                body = indentStr(indent + 1) + param + " = caught;\n" + body;
+                param = "caught";
+            }
+        }
+        out += ind + "} catch (" + param + ") {\n" + body + ind + "}\n";
+    }
+
+    // True if a block that is not among those emitted after the first `before`
+    // ones (the catch body just written) mentions the register.
+    bool usedOutside(uint32_t reg, uint32_t before) const {
+        for (uint32_t b : order_) {
+            if (emitted_[b] > before) continue;
+            for (const Instruction* i : nodes_[b].ins)
+                for (const auto& op : i->operands)
+                    if ((op.type == Operand::Type::Reg8 || op.type == Operand::Type::Reg32) &&
+                        op.u32 == reg) return true;
         }
         return false;
     }
 
-    // Reconstructs `switch (disc) { case K: ...; default: ... }` from a SwitchImm
-    // jump table (header already marked visited). `next` receives the block after
-    // the switch (its join), or NO_BLOCK when every case is terminal (all
-    // return/throw, so there is nothing after). Returns false (out untouched) for
-    // anything it can't resolve, so the caller falls back to the raw dump with no
-    // regression. The discriminant is shown as its register name; there is no
-    // value/expression reconstruction for it yet (see B40).
-    bool emitSwitch(uint32_t headId, int indent, std::string& out, uint32_t& next) {
-        const BasicBlock& head = cfg_.blocks[headId];
-        if (head.instructions.empty()) return false;
-        const Instruction& sw = head.instructions.back();
-        if (sw.mnemonic != "SwitchImm" || sw.switchTargets.empty() || sw.operands.size() < 5)
-            return false;
-
-        uint32_t defaultId = NO_BLOCK;
-        for (const auto& e : head.successors)
-            if (e.kind == EdgeKind::SwitchDefault) { defaultId = e.targetId; break; }
-        if (defaultId == NO_BLOCK) return false;
-
+    // `switch` from a SwitchImm jump table. The discriminant is shown as its
+    // register name; there is no value/expression reconstruction for it yet (B40).
+    uint32_t emitSwitch(uint32_t b, uint32_t follow, int indent, std::string& out) {
+        const Node& n = nodes_[b];
+        const Instruction& sw = *n.ins.back();
+        const uint32_t dflt = n.succ[0];
         const uint32_t minVal = sw.operands[3].u32;
 
-        // Distinct case bodies in first-appearance order, each with its case
-        // values. switchTargets[i] is the target for value minVal + i (dense
-        // table); entries that point at the default block are range holes (the
-        // value has no real case) and are dropped.
-        std::vector<uint32_t> bodyOrder;
-        std::vector<std::vector<uint32_t>> bodyValues;
-        auto bodyIndex = [&](uint32_t id) -> int {
-            for (size_t k = 0; k < bodyOrder.size(); k++)
-                if (bodyOrder[k] == id) return static_cast<int>(k);
-            return -1;
-        };
-        for (size_t i = 0; i < sw.switchTargets.size(); i++) {
-            const uint32_t bodyId = findBlockAtOffset(cfg_, sw.switchTargets[i]);
-            if (bodyId == NO_BLOCK) return false;  // corrupt / truncated table
-            if (bodyId == defaultId) continue;     // hole -> default
-            const uint32_t value = minVal + static_cast<uint32_t>(i);
-            const int bi = bodyIndex(bodyId);
-            if (bi < 0) { bodyOrder.push_back(bodyId); bodyValues.push_back({value}); }
-            else bodyValues[static_cast<size_t>(bi)].push_back(value);
-        }
-        if (bodyOrder.empty()) return false;  // nothing but holes
+        // Distinct targets in bytecode order, with their values. Table entries that
+        // point at the default are range holes: the value has no case of its own.
+        std::map<uint32_t, std::vector<uint32_t>> values;
+        values[dflt];
+        if (n.succ.size() != sw.switchTargets.size() + 1) { failed_ = true; return NO_BLOCK; }
+        for (uint32_t i = 1; i < n.succ.size(); i++)
+            if (n.succ[i] != dflt) values[n.succ[i]].push_back(minVal + i - 1);
 
-        // Follow block (after the switch): the block the most case/default
-        // bodies reconverge at via forward edges (at least two of them). NO_BLOCK
-        // when every case is terminal (all return/throw) - a valid switch with
-        // nothing after. The join can itself be a direct case target (an empty
-        // `case K: break;` that Hermes points straight at the follow block), so
-        // it is found by reconvergence, not excluded as a "body".
-        std::vector<uint32_t> allBodies = bodyOrder;
-        allBodies.push_back(defaultId);
-        const uint32_t nblk = static_cast<uint32_t>(cfg_.blocks.size());
-        std::vector<uint32_t> reachCount(nblk, 0);
-        for (uint32_t body : allBodies) {
-            std::vector<bool> seen(nblk, false);
-            std::vector<uint32_t> stack{body};
-            seen[body] = true;
-            while (!stack.empty()) {
-                const uint32_t id = stack.back(); stack.pop_back();
-                for (const auto& e : cfg_.blocks[id].successors) {
-                    if (e.kind == EdgeKind::BackEdge || e.kind == EdgeKind::ExceptionHandler) continue;
-                    if (!seen[e.targetId]) { seen[e.targetId] = true; stack.push_back(e.targetId); }
+        // JS fall-through: a target also reached from the body of exactly one
+        // earlier case goes right after that case instead of after the switch.
+        std::map<uint32_t, uint32_t> next;
+        std::set<uint32_t> chained;
+        for (const auto& kv : values) {
+            const uint32_t t = kv.first;
+            if (!chaining_ || place_[t] != Place::Merge || idom_[t] != b || noChain_.count(t)) continue;
+            uint32_t from = NO_BLOCK;
+            for (const auto& other : values)
+                if (other.first < t && idom_[other.first] == b && !next.count(other.first) &&
+                    (place_[other.first] == Place::Inline || chained.count(other.first)) &&
+                    std::all_of(nodes_[t].fwdPreds.begin(), nodes_[t].fwdPreds.end(),
+                                [&](uint32_t p) { return p == b || dominates(other.first, p); }))
+                    from = other.first;
+            if (from == NO_BLOCK) continue;
+            next[from] = t;
+            chained.insert(t);
+        }
+        std::vector<uint32_t> merges;
+        for (uint32_t m : merges_[b]) if (!chained.count(m)) merges.push_back(m);
+
+        return emitThen(merges, follow, indent, out, [&](uint32_t f, std::string& o) {
+            const std::string ind = indentStr(indent), lind = indentStr(indent + 1);
+            auto labels = [&](uint32_t t) {
+                std::string l;
+                for (uint32_t v : values[t]) l += lind + "case " + std::to_string(v) + ":\n";
+                if (t == dflt) l += lind + "default:\n";
+                return l;
+            };
+            Scope s;
+            s.kind = Scope::Switch;
+            s.brk = f;
+            scopes_.push_back(s);
+            std::string text;
+            // Targets that only leave the switch come first, so that no body
+            // falls into them.
+            std::set<uint32_t> leaving;
+            for (const auto& kv : values) {
+                std::string exit;
+                if (chained.count(kv.first) || !breakOrContinue(kv.first, indent + 2, exit)) continue;
+                leaving.insert(kv.first);
+                if (kv.first == dflt && exit == indentStr(indent + 2) + "break;\n") continue;
+                text += labels(kv.first) + exit;
+            }
+            for (const auto& kv : values) {
+                if (chained.count(kv.first) || leaving.count(kv.first)) continue;
+                if (place_[kv.first] != Place::Inline) { failed_ = true; break; }
+                for (uint32_t t = kv.first; t != NO_BLOCK;) {
+                    const uint32_t to = next.count(t) ? next[t] : NO_BLOCK;
+                    Scope fall;
+                    fall.kind = Scope::CaseFall;
+                    fall.brk = to;
+                    scopes_.push_back(fall);
+                    text += labels(t);
+                    emitNode(t, to, indent + 2, text);
+                    scopes_.pop_back();
+                    t = to;
                 }
             }
-            for (uint32_t b = 0; b < nblk; b++)
-                if (seen[b] && b != body) reachCount[b]++;
-        }
-        uint32_t joinId = NO_BLOCK;
-        for (uint32_t b = 0; b < nblk; b++) {
-            if (reachCount[b] < 2) continue;
-            if (joinId == NO_BLOCK || reachCount[b] > reachCount[joinId] ||
-                (reachCount[b] == reachCount[joinId] &&
-                 cfg_.blocks[b].startOffset < cfg_.blocks[joinId].startOffset))
-                joinId = b;
-        }
-
-        // A case whose target IS the join is an empty case (`case K: break;`):
-        // split those values out so the join block is not emitted as a body.
-        std::vector<uint32_t> emptyValues;
-        if (joinId != NO_BLOCK) {
-            const int ji = bodyIndex(joinId);
-            if (ji >= 0) {
-                emptyValues = bodyValues[static_cast<size_t>(ji)];
-                bodyOrder.erase(bodyOrder.begin() + ji);
-                bodyValues.erase(bodyValues.begin() + ji);
-            }
-        }
-
-        // Emit order: case bodies plus the default body (when it has one, i.e.
-        // the default is not just the join), sorted by start offset = bytecode
-        // order (which preserves JS fall-through between adjacent cases).
-        std::vector<uint32_t> emitOrder = bodyOrder;
-        const bool defaultHasBody = (defaultId != joinId);
-        if (defaultHasBody && bodyIndex(defaultId) < 0) emitOrder.push_back(defaultId);
-        std::sort(emitOrder.begin(), emitOrder.end(), [&](uint32_t x, uint32_t y) {
-            return cfg_.blocks[x].startOffset < cfg_.blocks[y].startOffset;
+            const std::string label = scopes_.back().label;
+            scopes_.pop_back();
+            o += ind + (label.empty() ? "" : label + ": ") + "switch (" +
+                 regName(ctx_, sw.operands[0].u32) + ") {\n" + text + ind + "}\n";
+            return NO_BLOCK;
         });
-
-        const std::string ind = indentStr(indent);
-        const std::string lind = indentStr(indent + 1);
-        const std::string disc = regName(ctx_, sw.operands[0].u32);
-
-        // Statements before the dispatch (discriminant setup, etc.); the trailing
-        // SwitchImm is dropped by emitBlock.
-        out += emitBlock(head, indent, /*skipLastIfBranch=*/false);
-        out += ind + "switch (" + disc + ") {\n";
-
-        switchStack_.push_back(joinId);
-        // Empty cases (`case K: break;`) first: they exit immediately, so there
-        // is no fall-through into the real bodies that follow.
-        for (uint32_t v : emptyValues)
-            out += lind + "case " + std::to_string(v) + ":\n";
-        if (!emptyValues.empty())
-            out += indentStr(indent + 2) + "break;\n";
-        for (size_t k = 0; k < emitOrder.size(); k++) {
-            const uint32_t bodyId = emitOrder[k];
-            if (bodyId == defaultId) {
-                out += lind + "default:\n";
-            } else {
-                for (uint32_t v : bodyValues[static_cast<size_t>(bodyIndex(bodyId))])
-                    out += lind + "case " + std::to_string(v) + ":\n";
-            }
-            // Confine the body to the next case boundary (or the join for the
-            // last one): a case with no `break` flows into the next body, and
-            // recursion stops at that boundary - implicit JS fall-through.
-            const uint32_t stopB = (k + 1 < emitOrder.size()) ? emitOrder[k + 1] : joinId;
-            out += emitRange(bodyId, stopB, indent + 2);
-        }
-        switchStack_.pop_back();
-
-        out += ind + "}\n";
-        next = joinId;
-        return true;
     }
 
-    // Index of the handler whose try range starts inside `bb` (by containment,
-    // see mergeHandlersByTarget), or -1.
-    int findOpeningHandler(const BasicBlock& bb) const {
-        for (size_t i = 0; i < handlers_.size(); i++)
-            if (bb.startOffset <= handlers_[i].start && handlers_[i].start < bb.endOffset)
-                return static_cast<int>(i);
-        return -1;
+    // ---- Text helpers -------------------------------------------------------
+
+    static bool endsInBranch(const Node& n) {
+        return !n.ins.empty() && isBranchMnemonic(n.ins.back()->mnemonic);
     }
 
-    // try { body } catch (e) { handler }. `next` receives the block where
-    // normal flow resumes after the construct.
-    std::string emitTry(uint32_t cur, size_t ehIdx, int indent, uint32_t& next) {
-        // Mark visited BEFORE recursing: the body recursion restarts from this
-        // same block with skipTryCheckOnFirst, so it runs the normal dispatch.
-        visited_[cur] = true;
-
-        const ExceptionHandlerInfo& eh = handlers_[ehIdx];
-        const uint32_t catchId = findBlockAtOffset(cfg_, eh.target);
-        // Re-entry point: first block reachable from both the try body and the
-        // catch body (same technique as the if/else join).
-        const uint32_t afterId = (catchId != NO_BLOCK) ? findJoin(cfg_, cur, catchId) : NO_BLOCK;
-        const std::string ind = indentStr(indent);
-
-        std::string out = ind + "try {\n";
-        out += emitRange(cur, afterId, indent + 1, /*skipTryCheckOnFirst=*/true);
-
-        std::string catchReg = "e";
-        if (catchId != NO_BLOCK && !cfg_.blocks[catchId].instructions.empty()) {
-            const Instruction& first = cfg_.blocks[catchId].instructions[0];
-            if (first.mnemonic == "Catch" && !first.operands.empty())
-                catchReg = regName(ctx_, first.operands[0].u32);
-        }
-        out += ind + "} catch (" + catchReg + ") {\n";
-        if (catchId != NO_BLOCK)
-            out += emitRange(catchId, afterId, indent + 1);
-        out += ind + "}\n";
-
-        next = afterId;
-        return out;
-    }
-
-    // Instructions of a block, with a "// line N" marker when the source line changes.
-    std::string emitBlock(const BasicBlock& bb, int indent, bool skipLastIfBranch,
-                          bool skipLastRet = false) const {
+    // The statements of a node minus its last `skip` instructions, with a
+    // "// line N" marker when the source line changes.
+    std::string statements(const Node& n, int indent, size_t skip) const {
         std::string out;
         const std::string ind = indentStr(indent);
-        bool havePrevLine = false;
-        uint32_t prevLine = 0;
-        const size_t n = bb.instructions.size();
-
-        for (size_t i = 0; i < n; i++) {
-            const Instruction& instr = bb.instructions[i];
-            if (instr.mnemonic == "SwitchImm") continue;  // not structured, see emitRange
-            if (skipLastIfBranch && i + 1 == n && isBranchMnemonic(instr.mnemonic)) continue;
-            if (skipLastRet && i + 1 == n && instr.mnemonic == "Ret") continue;  // yield: Ret is the suspend
-
-            const SourceLocation* loc = src_.lookup(instr.offset);
-            if (loc && (!havePrevLine || loc->line != prevLine)) {
+        const SourceLocation* prev = nullptr;
+        for (size_t i = 0; i + skip < n.ins.size(); i++) {
+            const std::string line = emitExpression(*n.ins[i], ctx_);
+            if (line.empty()) continue;
+            const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
+            if (loc && (!prev || loc->line != prev->line)) {
                 out += ind + "// line " + std::to_string(loc->line) + "\n";
-                prevLine = loc->line;
-                havePrevLine = true;
+                prev = loc;
             }
-
-            const std::string line = emitExpression(instr, ctx_);
-            if (!line.empty()) out += ind + line + "\n";
+            out += ind + line + "\n";
         }
         return out;
     }
 
-    // Marks a generator completion guard (the .return()/.throw() path of a
-    // dispatch) and any chained completion blocks visited, so they are not
-    // emitted. Bounded: only follows successors that are themselves completion
-    // blocks (contain CompleteGenerator), which in practice are dead-end
-    // `CompleteGenerator; Ret` blocks.
-    void suppressCompletion(uint32_t id) {
-        std::vector<uint32_t> stack{id};
-        while (!stack.empty()) {
-            const uint32_t b = stack.back();
-            stack.pop_back();
-            if (b >= cfg_.blocks.size() || visited_[b]) continue;
-            visited_[b] = true;
-            for (const auto& e : cfg_.blocks[b].successors)
-                if (e.kind != EdgeKind::ExceptionHandler &&
-                    e.targetId < cfg_.blocks.size() &&
-                    blockHas(cfg_.blocks[e.targetId], "CompleteGenerator"))
-                    stack.push_back(e.targetId);
+    static std::string reindent(const std::string& text) {
+        std::string out;
+        for (size_t i = 0; i < text.size();) {
+            const size_t nl = text.find('\n', i);
+            const size_t end = nl == std::string::npos ? text.size() : nl + 1;
+            out += "  " + text.substr(i, end - i);
+            i = end;
         }
+        return out;
     }
 
-    // True when `bb` is a generator's implicit end: `LoadConstUndefined u`,
-    // the suppressed `CompleteGenerator`, and `Ret u` of that same register,
-    // with no other real statement. A genuine `return x` (any other value) is
-    // not matched and renders normally.
-    bool isImplicitGenEnd(const BasicBlock& bb) const {
-        if (bb.instructions.empty()) return false;
-        const Instruction& ret = bb.instructions.back();
-        if (ret.mnemonic != "Ret" || ret.operands.empty()) return false;
-        const uint32_t r = ret.operands[0].u32;
+    // True when the last statement of `text`, at its top level, never completes.
+    static bool endsWithExit(const std::string& text, int indent) {
+        if (text.empty()) return false;
+        const size_t nl = text.rfind('\n', text.size() - 2);
+        const std::string last = text.substr(nl == std::string::npos ? 0 : nl + 1);
+        const std::string ind = indentStr(indent);
+        for (const char* kw : {"return", "throw ", "break", "continue"})
+            if (last.rfind(ind + kw, 0) == 0) return true;
+        return false;
+    }
+
+    // A generator's implicit end: `LoadConstUndefined u; CompleteGenerator; Ret u`
+    // and nothing else. A genuine `return x` is not matched.
+    static bool isImplicitGenEnd(const Node& n) {
+        if (n.ins.empty() || n.ins.back()->mnemonic != "Ret" || n.ins.back()->operands.empty())
+            return false;
+        const uint32_t r = n.ins.back()->operands[0].u32;
         bool loadsUndef = false;
-        for (size_t i = 0; i + 1 < bb.instructions.size(); i++) {
-            const Instruction& in = bb.instructions[i];
-            if (in.mnemonic == "LoadConstUndefined" && !in.operands.empty() &&
-                in.operands[0].u32 == r) { loadsUndef = true; continue; }
+        for (size_t i = 0; i + 1 < n.ins.size(); i++) {
+            const Instruction& in = *n.ins[i];
             if (in.mnemonic == "CompleteGenerator") continue;
-            return false;  // a real statement precedes the Ret: genuine return
+            if (in.mnemonic != "LoadConstUndefined" || in.operands.empty() || in.operands[0].u32 != r)
+                return false;
+            loadsUndef = true;
         }
         return loadsUndef;
     }
 
-    // Innermost-first stack of the loops currently being emitted, so a jump to a
-    // loop's continue target / exit becomes continue / break (see emitRange).
-    // continueTarget is the block a JS `continue` resumes at, the header of a
-    // top-test while (the condition). It is NO_BLOCK for a do-while: `continue`
-    // there resumes at the test, but a Hermes `for` keeps its update step in the
-    // latch block, and a bare `continue` would skip it, so such jumps are left to
-    // the if/else structuring instead. `exit` (break) is always safe.
-    struct LoopCtx { uint32_t continueTarget; uint32_t exit; };
+    // Last resort (irreducible CFG, malformed ranges, extreme nesting): every
+    // block in bytecode order with its jumps as comments. Unreadable, not wrong.
+    std::string rawDump() const {
+        std::string out;
+        for (const auto& n : nodes_) {
+            if (n.ins.empty()) continue;
+            out += indentStr(1) + "// unstructured region: B" + std::to_string(n.blockId) + "\n" +
+                   statements(n, 1, 0);
+        }
+        return out;
+    }
 
     const CFGData& cfg_;
-    std::vector<ExceptionHandlerInfo> handlers_;
     const DecompileContext& ctx_;
     const SrcLookup& src_;
-    std::vector<bool> visited_;
-    std::vector<LoopCtx> loopStack_;
-    std::vector<uint32_t> switchStack_;  // innermost-first switch join blocks (break target)
-    bool isGenerator_ = false;           // entry starts with StartGenerator (function*)
-    int depth_ = 0;  // emitRange recursion depth, for the nesting-limit safety net
+    const bool isGenerator_;  // the body starts with StartGenerator (function*)
+
+    std::vector<Node> nodes_;
+    uint32_t entry_ = 0;
+    std::vector<uint32_t> order_;             // reachable nodes in reverse postorder
+    std::vector<uint32_t> rpo_, idom_;        // NO_BLOCK when unreachable
+    std::vector<uint32_t> domIn_, domOut_;
+    std::vector<Region> regions_;
+    std::vector<int> innermost_;              // innermost region holding each node, or -1
+    std::vector<int> catchOf_;                // region whose catch starts here, or -1
+    std::vector<std::vector<size_t>> entries_;    // regions starting at each node, outermost first
+    std::vector<Place> place_;
+    std::vector<std::vector<uint32_t>> merges_;   // merge blocks emitted after each node
+    bool ok_ = false;
+
+    std::vector<uint32_t> emitted_;  // 1-based emission order, 0 = not emitted yet
+    uint32_t emitCount_ = 0;
+    std::vector<Scope> scopes_;
+    std::set<uint32_t> noChain_;
+    bool chaining_ = true, failed_ = false, restart_ = false;
+    int labels_ = 0, depth_ = 0;
 };
 
 } // namespace
@@ -1275,15 +1402,8 @@ std::string structureCFG(
 {
     if (cfg.blocks.empty()) return "";
 
-    SrcLookup srcLookup(srcLocs);
-    Structurer structurer(cfg, mergeHandlersByTarget(exceptionHandlers), ctx, srcLookup,
-                          isGenerator);
-
-    std::string out = structurer.emitRange(cfg.entryId, NO_BLOCK, 1);
-    // Blocks the structuring never reached (switch, irregular CFG) are still
-    // emitted, so no instruction is silently lost.
-    out += structurer.emitUnvisited(1);
-    return out;
+    const SrcLookup srcLookup(srcLocs);
+    return Structurer(cfg, exceptionHandlers, ctx, srcLookup, isGenerator).run();
 }
 
 // =============================================================================
@@ -1292,8 +1412,10 @@ std::string structureCFG(
 
 namespace {
 
-// Register names: rN by default, `this` / param_N from LoadParam/LoadThisNS.
-std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector<Instruction>& instrs) {
+// Register names: rN by default. A register loaded from a parameter takes the
+// parameter's name (`this` / param_N) when the two can be treated as one variable.
+std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector<Instruction>& instrs,
+                                       bool entryIsLoop) {
     uint32_t maxReg = fi.frameSize;
     for (const auto& instr : instrs)
         for (const auto& op : instr.operands)
@@ -1304,44 +1426,31 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
     std::vector<std::string> regNames(maxReg);
     for (uint32_t i = 0; i < maxReg; i++) regNames[i] = "r" + std::to_string(i);
 
-    for (const auto& instr : instrs) {
-        if ((instr.mnemonic == "LoadParam" || instr.mnemonic == "LoadParamLong") &&
-            instr.operands.size() >= 2) {
-            uint32_t dest = instr.operands[0].u32;
-            uint32_t idx  = instr.operands[1].u32;
-            if (dest < regNames.size())
-                regNames[dest] = (idx == 0) ? "this" : ("param_" + std::to_string(idx - 1));
-        } else if (instr.mnemonic == "LoadThisNS" && !instr.operands.empty()) {
-            uint32_t dest = instr.operands[0].u32;
-            if (dest < regNames.size()) regNames[dest] = "this";
-        }
-    }
+    // Hermes reuses registers aggressively, so the name is only safe if:
+    //   - no other register already has it;
+    //   - the register is never written, or (parameters only, `this = x` is a
+    //     SyntaxError) only after a load in the straight-line function prologue.
+    // Otherwise writing the register would clobber a parameter that is still to
+    // be read. The register then stays rN and the load is an explicit copy.
+    std::vector<uint32_t> writes(maxReg, 0);
+    for (const auto& instr : instrs)
+        for (uint32_t r : writtenRegisters(instr))
+            if (r < maxReg) writes[r]++;
 
-    // Hermes reuses registers aggressively: one named "this" can later be
-    // overwritten with an unrelated value (seen on ridemovi.hbc, not in the
-    // synthetic corpus). Emitting `this = <value>;` is a SyntaxError in any
-    // mode, so such registers go back to rN. This is NOT done for param_N:
-    // assigning to a parameter is valid JS, and the name stays more readable.
-    static const std::unordered_set<std::string> NO_DEST_REG0 = {
-        "Ret", "Throw",
-        "PutById", "PutByIdLong", "TryPutById", "TryPutByIdLong",
-        "PutNewOwnByIdShort", "PutNewOwnById", "PutNewOwnByIdLong",
-        "PutNewOwnNEById", "PutNewOwnNEByIdLong",
-        "PutByVal", "PutOwnByVal", "PutOwnByIndex", "PutOwnByIndexL",
-        "StoreToEnvironment", "StoreToEnvironmentL",
-        "StoreNPToEnvironment", "StoreNPToEnvironmentL",
-        "SwitchImm",
-    };
+    std::set<uint32_t> named;
+    std::vector<bool> written(maxReg, false);
+    bool prologue = !entryIsLoop;
     for (const auto& instr : instrs) {
-        if (instr.mnemonic == "LoadParam" || instr.mnemonic == "LoadParamLong" ||
-            instr.mnemonic == "LoadThisNS" || NO_DEST_REG0.count(instr.mnemonic) ||
-            instr.operands.empty())
-            continue;
-        const auto& op0 = instr.operands[0];
-        if (op0.type != Operand::Type::Reg8 && op0.type != Operand::Type::Reg32) continue;
-        uint32_t r = op0.u32;
-        if (r < regNames.size() && regNames[r] == "this")
-            regNames[r] = "r" + std::to_string(r);
+        if (const auto index = loadedParam(instr)) {
+            const uint32_t dest = instr.operands[0].u32;
+            const bool safe = dest < maxReg &&
+                              (writes[dest] <= 1 || (*index > 0 && prologue && !written[dest]));
+            if (safe && named.insert(*index).second)
+                regNames[dest] = *index == 0 ? "this" : "param_" + std::to_string(*index - 1);
+        }
+        for (uint32_t r : writtenRegisters(instr))
+            if (r < maxReg) written[r] = true;
+        if (isBranchMnemonic(instr.mnemonic) || instr.mnemonic == "SwitchImm") prologue = false;
     }
     return regNames;
 }
@@ -1390,7 +1499,8 @@ std::string HBCFile::decompile(uint32_t functionIndex) const {
     const auto cfgData = buildCFG(instrs, fi.bytecodeSizeInBytes, version(),
                                   fi.exceptionHandlers, /*generatorResume=*/true);
 
-    auto regNames = buildRegNames(fi, instrs);
+    auto regNames = buildRegNames(fi, instrs, !cfgData.blocks.empty() &&
+                                              cfgData.blocks[cfgData.entryId].isLoopHeader);
 
     // A Metro factory's parameters are (global, require, importDefault,
     // importAll, module, exports, dependencyMap).
@@ -1516,8 +1626,12 @@ std::string HBCFile::decompile(uint32_t functionIndex) const {
             }
     }
 
+    std::vector<std::string> paramNames;
+    for (uint32_t i = 0; i + 1 < fi.paramCount; i++) paramNames.push_back(paramName(i));
+
     DecompileContext ctx{regNames, funcs, strings(), envSlotNames, ownEnvReg,
-                         array_buffer(), obj_key_buffer(), obj_value_buffer(), bigints(), &annots};
+                         array_buffer(), obj_key_buffer(), obj_value_buffer(), bigints(), &annots,
+                         &paramNames};
 
     std::vector<SourceLocation> srcLocs;
     if (fi.hasDebugInfo) srcLocs = source_locations(functionIndex);

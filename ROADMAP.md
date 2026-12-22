@@ -62,26 +62,26 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   `break`/`continue` and nesting. Previously only self-loops and top-test
   `while` were structured; the rest fell into `// unstructured region` with raw
   `/* Jmp* */`. Complementary to `B23`, which adds the `for (x in/of y)` sugar on
-  top of this skeleton. Remaining: labeled, multi-level `break`/`continue` to
-  outer loops.
+  top of this skeleton. The structurer works on the dominator tree and emits
+  labeled, multi-level `break`/`continue` where needed; its output is run against
+  the original in `tests/integration/decompiler`.
 - **[done]** `B21` reconstruct structured `switch` from `SwitchImm`:
   `switch (d) { case K: ...; default: ... }` from the jump table, with grouped
   labels, JS fall-through, empty cases (`case K: break;`), a `default` body, and
   `break` to the follow block — or no follow block when every case returns.
   Dense integer switches (Hermes' `LowerSwitchIntoJumpTables`, ≥10 contiguous
   cases) are the only `SwitchImm` shape; sparse switches are `JStrictEqual`
-  chains handled by the `if/else` path. Remaining: multi-level/labeled `break`
-  from inside a switch to an enclosing loop (shared with the `B48` deferral);
-  v98/v99 `UIntSwitchImm`/`StringSwitchImm` (no `JumpKind::Switch` yet, so they
-  stay unstructured); and the discriminant as a full expression rather than a
-  register name (`B40`).
+  chains handled by the `if/else` path. Remaining: v98/v99
+  `UIntSwitchImm`/`StringSwitchImm` (no `JumpKind::Switch` yet, so they stay
+  unstructured); and the discriminant as a full expression rather than a register
+  name (`B40`).
 - **[wip]** `B23` generators and the iteration protocol. Done: generator bodies
   reconstruct `function*` and `yield` from the `SaveGenerator`/`ResumeGenerator`
   skeleton and the synthetic `GeneratorResume` edges, dropping the
-  `.return()/.throw()` completion scaffolding. Remaining: `for-in`/`for-of`
-  (consumer side — `IteratorBegin`/`IteratorNext`/`IteratorClose`,
-  `GetPNameList`/`GetNextPName`), `yield*` delegation, the sent-value binding
-  (`x = yield v`), and `async`/`await` sugar (async functions currently render
+  `.return()/.throw()` completion scaffolding, and keep the value sent to
+  `.next()` (`r = yield v`). Remaining: `for-in`/`for-of` (consumer side —
+  `IteratorBegin`/`IteratorNext`/`IteratorClose`, `GetPNameList`/`GetNextPName`),
+  `yield*` delegation, and `async`/`await` sugar (async functions currently render
   as `function*`/`yield`, their underlying mechanism).
 - **[planned]** `B24` reconstruct computed-key getter/setter pairs
   (`PutOwnGetterSetterByVal`).
