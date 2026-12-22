@@ -42,16 +42,29 @@ bool isAccessorDefinition(const std::string& mnemonic);
 // at the 0-based index `from`, `this` excluded.
 bool isRestArgsCopy(const Instruction& instr, const FormatVersion* format);
 
+// Name of the builtin a CallBuiltin* calls, "" for any other instruction.
+std::string calledBuiltin(const Instruction& instr, const FormatVersion* format);
+
 // Marks which accessors a definition sets, and the own property stores that can
-// hit an accessor of the same object, or an inherited one: a plain assignment
-// would call the setter instead of replacing the property. Needs the property
-// names found by annotateObjectLiterals().
+// hit an accessor of the same object, or an inherited one (`__proto__`
+// included): a plain assignment would call the setter instead of defining the
+// property. Needs the property names found by annotateObjectLiterals(), and
+// annotateBuiltinArgs().
 void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& values,
-                       const std::vector<std::string>& strings,
+                       const std::vector<std::string>& strings, int64_t thisReg,
+                       const FormatVersion* format,
                        std::unordered_map<uint32_t, InstrAnnot>& annots);
 
-// Sets InstrAnnot::lastArg on the builtin calls that need it. `thisReg` is the
-// register of the outgoing `this`.
+// Finds the spreads that can be written as such: `[x, ...a]`, `f(x, ...a)`,
+// `o.m(...a)`, `new C(...a)`, `{x: 1, ...o}`. Only when the array or object is
+// built in one basic block and nothing else can tell the difference; the others
+// are spelled out by the emitter. Needs annotateBuiltinArgs().
+void annotateSpreads(const HBCFile& self, const CFGData& cfg, int64_t thisReg,
+                     const std::vector<ExceptionHandlerInfo>& handlers,
+                     std::unordered_map<uint32_t, InstrAnnot>& annots);
+
+// Sets InstrAnnot::lastArg and its variants on the builtin calls, own property
+// stores and additions of constants. `thisReg` is the register of the outgoing `this`.
 void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
                          std::unordered_map<uint32_t, InstrAnnot>& annots);
 

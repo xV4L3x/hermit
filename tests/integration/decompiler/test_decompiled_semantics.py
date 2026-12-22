@@ -174,17 +174,10 @@ def _logged(body):
             " catch (e) { end = 'threw ' + e.message; } return [log, end]; }" % body)
 
 
-# Object rest passes the keys to leave out as an object without a prototype. The
-# decompiled code calls HermesBuiltin, which only compiled code can reach.
+# Object rest passes the keys to leave out as an object without a prototype.
 OBJECT_REST = (
     "function f(o) { var {k, 'a-b': z = 3, toString: t, ...rest} = o; return [k, z, typeof t, rest]; }",
     ["{k: 1, m: 7}", "{'a-b': 2, q: 'x', k: 0}", "[4, 5]"])
-COPY_REST = """
-var HermesBuiltin = {copyDataProperties: function (to, from, skip) {
-  Object.keys(from).forEach(function (k) { if (!(k in skip)) to[k] = from[k]; });
-  return to;
-}, silentSetPrototypeOf: Object.setPrototypeOf};
-"""
 OBJECT_PARENT = (
     "function f(p) { var o = {__proto__: p, a: 1, b: 'x'}, e = {__proto__: p};"
     " return [o.a, o.b, o.q, e.q, Object.getPrototypeOf(o) === p, typeof o.toString]; }",
@@ -331,6 +324,115 @@ REST_SAMPLES = {
 }
 
 
+# reads(log, v, fail): an object that logs what is read from it.
+SOURCES = ITERABLE + DESCRIBE + """
+var sym = Symbol('sym');
+function reads(log, v, fail) {
+  var o = {b: v, get a() { log.push('a'); return v; }, 2: 'two',
+           get c() { log.push('c'); if (fail) throw new Error('c'); return 3; }};
+  o[sym] = 'sym';
+  Object.defineProperty(o, 'hidden', {get: function () { log.push('hidden'); }});
+  Object.defineProperty(o, '__proto__', {value: {z: 1}, enumerable: true});
+  return o;
+}
+function proxy(log, target) {
+  var h = {};
+  ['ownKeys', 'getOwnPropertyDescriptor', 'get'].forEach(function (t) {
+    h[t] = function (o, k) { log.push(t + String(k)); return Reflect[t](o, k); };
+  });
+  return new Proxy(target, h);
+}
+function show(o) {
+  return Reflect.ownKeys(o).map(function (k) { return [String(k), desc(o, k)]; })
+    .concat(Object.getPrototypeOf(o) === Object.prototype);
+}
+function args() { return [this === undefined || this === globalThis ? 'none' : this.v, [].slice.call(arguments)]; }
+args.apply = args.call = function () { return 'own'; };
+function C(a, b) { this.a = a; this.b = b; this.n = arguments.length; this.made = new.target === C; }
+"""
+
+# Bodies of f(mode), with a `log`: see _logged().
+SPREAD_SAMPLES = {
+    "array": "var it = It(log, ['a', 'b'], mode); return [[0, ...it, 1], [...it], [...it, ...it, 2]];",
+    "array_with_holes": (
+        "var e = [], l = [0, , 2], x = [, ...e], y = [, ...l, , ...l, ,], z = [...e, , ,], w = [1, , ...It(log, [7], mode), ,];"
+        " return [x, y, z, w].map(function (v) { return [v.length, Object.keys(v), v]; });"),
+    "not_iterable": (
+        "return [null, undefined, 5, {}, {length: 1}].map(function (v) {"
+        " try { return [1, ...v]; } catch (e) { return e instanceof TypeError; } });"),
+    "string_and_arguments": "return (function () { return [...'a\\u{1F600}b', ...arguments, args(...arguments)]; })(1, 2);",
+    "array_iterator_is_patched": (
+        "var p = Object.getPrototypeOf([][Symbol.iterator]()), next = p.next, v = [1, 2], s = [3];"
+        " s[Symbol.iterator] = function () { log.push('own'); return [8, 9].values(); };"
+        " p.next = function () { log.push('patched'); return next.call(this); };"
+        " try { return [[0, ...v], args(...v), [...s], args(1, ...s), args(...s, 2)]; } finally { p.next = next; }"),
+    "call": (
+        "var it = It(log, ['a', 'b'], mode);"
+        " return [args(...it), args(1, ...it), args(...it, 1), args(...it, ...it), args(...[, 1])];"),
+    "call_of_a_local": "var g = args, it = It(log, [1], mode); return (function (h) { return [h(...it), g(0, ...it, h(...it))]; })(g);",
+    "method": (
+        "var it = It(log, [1, 2], mode), o = {v: 'o', get m() { log.push('m'); return args; }}, k = 'm';"
+        " return [o.m(...it), o.m(0, ...it), o.m(...it, 3), o[k](...it), o[(log.push('k'), k)](log.push('arg'), ...it)];"),
+    "method_replaced_by_its_arguments": (
+        "var o = {v: 'o', m: args}, it = {};"
+        " it[Symbol.iterator] = function () { o.m = function () { return 'new'; }; return [1, 2].values(); };"
+        " return [o.m(...it), o.m(...it)];"),
+    "getter_that_changes_an_argument": (
+        "var v = [1], o = {v: 'o', get m() { v = [2, 3]; return args; }};"
+        " var r = o.m(...v); v = [4]; return [r, o.m(0, ...v), v];"),
+    "iterator_that_changes_a_variable": (
+        "var g = args, w = 1, it = {}; it[Symbol.iterator] = function () { g = null; w++; return [w].values(); };"
+        " return [g(w, ...it, w), w, [w, ...it, w, ...it]];"),
+    "new": (
+        "var it = It(log, ['a', 'b'], mode), n = {C: C}, P = function () { return {own: arguments.length}; };"
+        " return [new C(...it), new C(0, ...it), new C(...it, 5), new n.C(...it), new P(...it), new C(...[]) instanceof C];"),
+    "not_a_function": (
+        "var o = {}, u, it = It(log, [1], mode), r = [];"
+        " [function () { u(...it); }, function () { o.m(...it); }, function () { new u(...it); },"
+        " function () { new o(...it); }, function () { u.m(...it); }].forEach(function (g) {"
+        " try { g(); } catch (e) { r.push(e instanceof TypeError); } }); return r;"),
+    "caught_half_way": (
+        "var x = 'before', it = It(log, [1, 2, 3], mode);"
+        " try { x = [0, ...it, log.push('after')]; } catch (e) { log.push(e.message); }"
+        " try { x = args(x, ...it); } catch (e) { return ['caught', x]; } return x;"),
+    "object": (
+        "var o = reads(log, 'v'); return [show({...o}), show({b: 0, ...o}), show({...o, b: 1, a: 2}),"
+        " show({...o, x: 1, ...o}), show({b: 1, z: 2, ...{b: 3, c: 4}})];"),
+    "object_sources": (
+        "return [null, undefined, 'ab', 7, [1, , 3], Object('x'), function () {}, sym].map(function (v) {"
+        " return show({x: 1, ...v}); });"),
+    "object_getter_throws": "var x = 'before'; try { x = {k: 1, ...reads(log, 1, mode === 1)}; } catch (e) { return [x, e.message]; } return show(x);",
+    "object_over_accessors": (
+        "var o = reads(log, 'v'); return [show({get a() { return 1; }, set b(v) { log.push('set'); }, ...o}),"
+        " show({...o, get a() { return 1; }}), show({a: 1, ...o, set a(v) {}})];"),
+    "object_with_a_parent": (
+        "var p = {set a(v) { log.push('set'); }, set x(v) { log.push('set x'); }}, o = reads(log, 'v');"
+        " return [show({__proto__: p, ...o, x: 1}), show({...o, __proto__: p, x: 1}), show({y: 1, __proto__: 5, ...o}),"
+        " show({y: 1, __proto__: null, ...o}), Object.getPrototypeOf({y: 1, __proto__: p}) === p];"),
+    "proto_as_a_key": (
+        "var k = '__proto__'; return [show({['__proto__']: 1, ...null}), show({[k]: 2}), show({a: 1, [k]: 3, ...{b: 1}}),"
+        " show({[k + '']: 4, [mode]: 5})];"),
+    "object_kept_elsewhere": "var a, b = a = {x: 1, ...{y: 2}}, c = {...a}; a.z = 3; return [a === b, a, b, c];",
+    "object_proxy": (
+        "var p = proxy(log, {a: 1, b: 2, 3: 4}), {a, ...r} = p; return [{...p}, a, r];"),
+    "object_rest": (
+        "var o = reads(log, 'v'), k = ['a', 2, sym, '__proto__'][mode], {b, [k]: w, ...r} = o, {...all} = o;"
+        " return [b, w, show(r), show(all)];"),
+    "object_rest_with_defaults": (
+        "var {a = 1, toString: t, zz = log.push('zz'), ...r} = reads(log, undefined, mode === 1); return [a, typeof t, zz, show(r)];"),
+    "object_rest_sources": (
+        "return [null, undefined, 'ab', 7, [1, , 3]].map(function (v) {"
+        " try { var {0: x, ...r} = v; return [x, show(r)]; } catch (e) { return e instanceof TypeError; } });"),
+    "object_rest_of_null": (
+        "var {...r} = [null, undefined, 'ab', 7][mode]; return show(r);"),
+    "rest_as_a_parameter": "return (function ({a, ...r}, [x, ...y]) { return [a, show(r), x, y]; })(reads(log, 1), It(log, [1, 2], mode));",
+    "generator": (
+        "function* g(log, it) { var x = [yield 1, ...it, yield 2]; var o = {a: yield 3, ...reads(log, 1), b: yield 4};"
+        " return [x, show(o), args(yield 5, ...it)]; }"
+        " var i = g(log, It(log, ['i'], mode)), r = [], s; do { s = i.next(r.length); r.push(s.value); } while (!s.done); return r;"),
+}
+
+
 def _run_js(exe, code, calls, path):
     # Warnings about undeclared registers go to stderr; stdout is what matters.
     path.write_text(code + "\n" + "\n".join(f"print(JSON.stringify(f({c})));" for c in calls))
@@ -388,7 +490,8 @@ def test_array_destructuring(version, sample, opt, tmp_path):
 
 
 def _no_vm_helpers(code):
-    """No raw instruction, and no call to a builtin that reads the caller's frame."""
+    """No raw instruction, and no call to a builtin that JS can't reach."""
+    assert "HermesBuiltin" not in code, code
     assert "copyRestArgs" not in code and "setFunctionName" not in code, code
     assert "GetterSetter" not in code and "ToPropertyKey" not in code, code
 
@@ -456,7 +559,36 @@ def test_rest_that_overlaps_a_parameter(version, opt, tmp_path):
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
 @pytest.mark.parametrize("version", VERSIONS)
 def test_object_rest(version, opt, tmp_path):
-    _check(version, opt, *OBJECT_REST, tmp_path, nested=True, prelude=COPY_REST)
+    _check(version, opt, *OBJECT_REST, tmp_path, nested=True)
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", SPREAD_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_spread(version, sample, opt, tmp_path):
+    _no_vm_helpers(_check(version, opt, _logged(SPREAD_SAMPLES[sample]), _MODES, tmp_path, nested=True, prelude=SOURCES))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("body,shown", [
+    ("return [0, x, ...a];", r"= \[0, \w+, \.\.\.\w+\]"),
+    ("return x(1, ...a);", r"= \w+\(1, \.\.\.\w+\)"),
+    ("return x.m(...a);", r"= \w+\.m\(\.\.\.\w+\)"),
+    ("return new x(...a);", r"= new \w+\(\.\.\.\w+\)"),
+    ("return {...a};", r"= \{\.\.\.\w+\}"),
+])
+def test_readable_spread(version, body, shown, tmp_path):
+    code = _decompile(_hermes(version), "function f(x, a) { %s }" % body, "-O", tmp_path, nested=True)
+    assert re.search(shown, code) and "Reflect" not in code and "reduce" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_arguments_passed_on(version, opt, tmp_path):
+    """v98+ -O calls HermesBuiltin.applyArguments when `apply` is the usual one."""
+    source = "function f(g, a) { g = g || args; a = 0; return g.apply(this, arguments); }"
+    calls = ["", "args", "function () { return [].slice.call(arguments); }, 2, 3", "Math.max, 2"]
+    _no_vm_helpers(_check(version, opt, source, calls, tmp_path, nested=True, prelude=SOURCES))
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

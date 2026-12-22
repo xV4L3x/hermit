@@ -290,17 +290,12 @@ bool isAccessorDefinition(const std::string& mn) {
 
 namespace {
 
-bool callsBuiltin(const Instruction& instr, const FormatVersion* format, const std::string& name) {
-    if (!format || !startsWith(instr.mnemonic, "CallBuiltin") || instr.operands.size() < 3) return false;
-    const char* called = format->builtinName(instr.operands[1].u32);
-    return called && name == called;
-}
-
 // A store that defines an own property whatever the object already has, and its
 // name when it is a constant.
 struct OwnStore {
     bool is = false;
     std::optional<std::string> key;
+    bool maybeProto = false;  // the key can be "__proto__", which an assignment doesn't define
 };
 
 std::optional<std::string> constantKey(const std::optional<AbstractValue>& v) {
@@ -314,24 +309,29 @@ std::optional<std::string> constantKey(const std::optional<AbstractValue>& v) {
 
 } // namespace
 
+std::string calledBuiltin(const Instruction& instr, const FormatVersion* format) {
+    if (!format || !startsWith(instr.mnemonic, "CallBuiltin") || instr.operands.size() < 3) return "";
+    const char* called = format->builtinName(instr.operands[1].u32);
+    return called ? called : "";
+}
+
 bool isRestArgsCopy(const Instruction& instr, const FormatVersion* format) {
     // The "Fast" one (v99) is for typed code: same elements, another array class.
-    return callsBuiltin(instr, format, "HermesBuiltin.copyRestArgs") ||
-           callsBuiltin(instr, format, "HermesBuiltin.copyRestArgsFast");
+    const std::string name = calledBuiltin(instr, format);
+    return name == "HermesBuiltin.copyRestArgs" || name == "HermesBuiltin.copyRestArgsFast";
 }
 
 void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& values,
-                       const std::vector<std::string>& strings,
+                       const std::vector<std::string>& strings, int64_t thisReg,
+                       const FormatVersion* format,
                        std::unordered_map<uint32_t, InstrAnnot>& annots) {
     using Kind = AbstractValue::Kind;
     auto hasParent = [](const std::string& mn) {
         return mn == "NewObjectWithParent" || mn == "NewObjectWithBufferAndParent";
     };
-    bool any = false;
-    for (const auto& bb : cfg.blocks)
-        for (const auto& i : bb.instructions) any |= isAccessorDefinition(i.mnemonic) || hasParent(i.mnemonic);
-    if (!any) return;
-
+    auto setsParent = [&](const Instruction& i) {
+        return calledBuiltin(i, format) == "HermesBuiltin.silentSetPrototypeOf";
+    };
     std::unordered_map<uint32_t, const InstrValues*> valuesAt;
     for (const auto& v : values) valuesAt[v.offset] = &v;
     auto operand = [&](const Instruction& instr, size_t k) -> std::optional<AbstractValue> {
@@ -345,17 +345,39 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
         const std::string& mn = instr.mnemonic;
         const auto& ops = instr.operands;
         if (ops.size() < 3) return {};
-        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") return {true, constantKey(operand(instr, 2))};
-        if (startsWith(mn, "PutNewOwn")) return {true, stringAt(ops[2].u32)};
-        if (startsWith(mn, "DefineOwnById") && ops.size() >= 4) return {true, stringAt(ops[3].u32)};
+        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") {
+            const auto key = operand(instr, 2);
+            const bool primitive = key && (key->kind == Kind::Number || key->kind == Kind::Boolean ||
+                                           key->kind == Kind::Null || key->kind == Kind::Undefined);
+            auto it = annots.find(instr.offset);
+            const bool index = it != annots.end() && it->second.lastArg;
+            return {true, constantKey(key),
+                    key && key->kind == Kind::String ? key->name == "__proto__" : !primitive && !index};
+        }
+        auto named = [&](uint32_t id) -> OwnStore {
+            const auto key = stringAt(id);
+            return {true, key, key == std::optional<std::string>("__proto__")};
+        };
+        if (startsWith(mn, "PutNewOwn")) return named(ops[2].u32);
+        if (startsWith(mn, "DefineOwnById") && ops.size() >= 4) return named(ops[3].u32);
         if (startsWith(mn, "PutOwnByIndex") || startsWith(mn, "DefineOwnByIndex"))
             return {true, std::to_string(ops[2].u32)};
         if (startsWith(mn, "PutOwnBySlotIdx")) {
             auto it = annots.find(instr.offset);
-            if (it != annots.end() && it->second.slotKey) return {true, stringAt(*it->second.slotKey)};
+            if (it != annots.end() && it->second.slotKey) return named(*it->second.slotKey);
         }
         return {};
     };
+
+    bool any = false, accessors = false;
+    std::set<uint32_t> arrays;  // offsets of the array allocations
+    for (const auto& bb : cfg.blocks)
+        for (const auto& i : bb.instructions) {
+            accessors |= isAccessorDefinition(i.mnemonic) || hasParent(i.mnemonic) || setsParent(i);
+            any |= ownStore(i).maybeProto;
+            if (startsWith(i.mnemonic, "NewArray")) arrays.insert(i.offset);
+        }
+    if (!any && !accessors) return;
 
     // nullopt in a key set: some accessor whose name is not known.
     using Keys = std::set<std::optional<std::string>>;
@@ -370,6 +392,12 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
             auto obj = st.holds.find(ops[0].u32);
             if (obj != st.holds.end()) st.accessors[obj->second].insert(constantKey(operand(instr, 1)));
             return;
+        }
+        if (setsParent(instr) && thisReg >= 2) {
+            auto obj = st.holds.find(static_cast<uint32_t>(thisReg - 1));
+            auto known = annots.find(instr.offset);
+            if (obj != st.holds.end() && (known == annots.end() || !known->second.lastIsNull))
+                st.accessors[obj->second].insert(std::nullopt);
         }
         std::optional<uint32_t> held;
         if (startsWith(mn, "New")) {
@@ -418,11 +446,12 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
                 auto obj = st.holds.find(i.operands[0].u32);
                 // An object of unknown origin may be a literal started before a
                 // `yield`: the generator (v98+) reloads it from its environment.
-                bool hit = true;
+                bool hit = accessors || store.maybeProto;
                 if (obj != st.holds.end()) {
                     auto keys = st.accessors.find(obj->second);
-                    hit = keys != st.accessors.end() && !keys->second.empty() &&
-                          (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key));
+                    hit = (store.maybeProto && !arrays.count(obj->second)) ||
+                          (keys != st.accessors.end() && !keys->second.empty() &&
+                          (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key)));
                 }
                 if (hit) annots[i.offset].defineOwn = true;
             }
@@ -434,21 +463,33 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
 void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
                          std::unordered_map<uint32_t, InstrAnnot>& annots) {
     auto wanted = [&](const Instruction& i) {
-        return isRestArgsCopy(i, format) || callsBuiltin(i, format, "HermesBuiltin.setFunctionName");
+        return startsWith(calledBuiltin(i, format), "HermesBuiltin.");
+    };
+    auto isStoreByValue = [](const Instruction& i) {
+        return (i.mnemonic == "PutOwnByVal" || i.mnemonic == "DefineOwnByVal") && i.operands.size() >= 3;
     };
     bool any = false;
     for (const auto& bb : cfg.blocks)
-        for (const auto& i : bb.instructions) any |= wanted(i);
+        for (const auto& i : bb.instructions) any |= wanted(i) || isStoreByValue(i);
     if (!any) return;
 
-    using State = std::map<uint32_t, uint32_t>;  // register -> constant it holds
+    static constexpr int64_t UNDEFINED = -1, NULL_VALUE = -2;
+    using State = std::map<uint32_t, int64_t>;  // register -> constant it holds
     auto apply = [](const Instruction& instr, State& st) {
         const auto& ops = instr.operands;
-        std::optional<uint32_t> v;
+        std::optional<int64_t> v;
         if (instr.mnemonic == "LoadConstZero") v = 0;
+        else if (instr.mnemonic == "LoadConstUndefined") v = UNDEFINED;
+        else if (instr.mnemonic == "LoadConstNull") v = NULL_VALUE;
+        else if ((instr.mnemonic == "Add" || instr.mnemonic == "AddN") && ops.size() >= 3) {
+            // The next index of an array literal, not folded at -O0.
+            auto a = st.find(ops[1].u32), b = st.find(ops[2].u32);
+            if (a != st.end() && b != st.end() && a->second >= 0 && b->second >= 0 &&
+                a->second + b->second < INT32_MAX) v = a->second + b->second;
+        }
         else if (instr.mnemonic == "LoadConstUInt8" && ops.size() >= 2) v = ops[1].u32;
         else if (instr.mnemonic == "LoadConstInt" && ops.size() >= 2 && ops[1].i32 >= 0)
-            v = static_cast<uint32_t>(ops[1].i32);
+            v = ops[1].i32;
         else if ((instr.mnemonic == "Mov" || instr.mnemonic == "MovLong") && ops.size() >= 2) {
             auto it = st.find(ops[1].u32);
             if (it != st.end()) v = it->second;
@@ -466,13 +507,422 @@ void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersio
         State st = *in[bb.id];
         for (const auto& i : bb.instructions) {
             const FrameArgs args = frameArgs(i);
-            if (wanted(i) && args.count >= 2 && args.count <= thisReg + 1) {
-                auto it = st.find(static_cast<uint32_t>(thisReg - (args.count - 1)));
-                if (it != st.end()) annots[i.offset].lastArg = it->second;
+            auto it = st.end();
+            if (isStoreByValue(i)) it = st.find(i.operands[2].u32);
+            else if (wanted(i) && args.count >= 2 && args.count <= thisReg + 1)
+                it = st.find(static_cast<uint32_t>(thisReg - (args.count - 1)));
+            if (it != st.end()) {
+                InstrAnnot& an = annots[i.offset];
+                an.lastIsUndefined = it->second == UNDEFINED;
+                an.lastIsNull = it->second == NULL_VALUE;
+                if (it->second >= 0) an.lastArg = static_cast<uint32_t>(it->second);
             }
             apply(i, st);
+            if (i.mnemonic == "Add") {
+                auto sum = st.find(i.operands[0].u32);
+                if (sum != st.end()) annots[i.offset].lastArg = static_cast<uint32_t>(sum->second);
+            }
         }
     }
+}
+
+namespace {
+
+// Follows one basic block to find the arrays and objects under construction that
+// a spread fills. Values are numbered: 0..regs-1 is what each register holds when
+// the block starts. An instruction marked as dropped no longer writes anything,
+// so what registers really hold is recomputed by replaying the block.
+class SpreadFinder {
+public:
+    SpreadFinder(const HBCFile& self, const CFGData& cfg, int64_t thisReg,
+                 const std::vector<ExceptionHandlerInfo>& handlers,
+                 std::unordered_map<uint32_t, InstrAnnot>& annots)
+        : self_(self), format_(formatForVersion(self.version())), cfg_(cfg), thisReg_(thisReg),
+          handlers_(handlers), annots_(annots) {
+        for (const auto& bb : cfg.blocks) blocks_[bb.id] = &bb;
+    }
+
+    void run() {
+        for (const auto& bb : cfg_.blocks)
+            if (std::any_of(bb.instructions.begin(), bb.instructions.end(), [&](const Instruction& i) {
+                    const std::string b = calledBuiltin(i, format_);
+                    return b == "HermesBuiltin.arraySpread" || b == "HermesBuiltin.copyDataProperties";
+                }))
+                block(bb);
+    }
+
+private:
+    using Held = std::map<uint32_t, uint32_t>;  // register -> value, when not the initial one
+
+    // An array or object literal while only its own construction uses it.
+    struct Literal {
+        bool     isArray = false;
+        size_t   start = 0;              // the allocation
+        Held     before;                 // registers just before it
+        std::vector<size_t> own;         // instructions that only build it or copy it around
+        ListText list;                   // array: elements stored so far
+        std::vector<uint32_t> elements;  // the values of list.regs
+        size_t   count = 0;
+        bool     empty = true;           // object: nothing in it yet
+        // Array with one spread, its last element, which can still move into a call.
+        bool     spreadDone = false;
+        size_t   spreadAt = 0;
+        uint32_t source = 0, length = 0; // values: what is spread, the index returned
+    };
+    struct Method { size_t at = 0; uint32_t base = 0, id = 0; };
+
+    static uint32_t valueIn(const Held& held, uint32_t reg) {
+        auto it = held.find(reg);
+        return it == held.end() ? reg : it->second;
+    }
+    uint32_t valueOf(uint32_t reg) const { return valueIn(held_, reg); }
+
+    Held replay(const Literal& lit, size_t to, const std::set<size_t>& without) const {
+        Held held = lit.before;
+        for (size_t k = lit.start; k < to; ++k)
+            if (!without.count(k))
+                for (const auto& [reg, value] : writes_[k]) held[reg] = value;
+        return held;
+    }
+
+    // Registers the instruction reads, frame arguments included.
+    std::vector<uint32_t> reads(const Instruction& instr) const {
+        std::vector<uint32_t> out;
+        const auto written = writtenRegisters(instr);
+        for (size_t k = written.empty() ? 0 : 1; k < instr.operands.size(); ++k)
+            if (isRegisterOperand(instr.operands[k])) out.push_back(instr.operands[k].u32);
+        const FrameArgs args = frameArgs(instr);
+        for (uint32_t k = args.hasThis ? 0 : 1; args.used && k < args.count && k <= thisReg_; ++k)
+            out.push_back(static_cast<uint32_t>(thisReg_ - k));
+        return out;
+    }
+
+    // Registers holding `value` that are read after instruction `at`, which
+    // overwrites `dest`.
+    std::vector<uint32_t> liveHolders(uint32_t value, size_t at, uint32_t dest) const {
+        std::vector<uint32_t> out;
+        for (const auto& [reg, v] : held_)
+            if (v == value && reg != dest && mayBeRead(cfg_, blocks_, *bb_, at + 1, reg, thisReg_))
+                out.push_back(reg);
+        return out;
+    }
+
+    // Can't run user code nor throw, and gives the same value wherever user code
+    // runs: a captured variable doesn't.
+    bool isPureAt(size_t k) const {
+        const std::string& mn = bb_->instructions[k].mnemonic;
+        // An element of the array, or its index, both computed from constants.
+        auto it = annots_.find(bb_->instructions[k].offset);
+        if (it != annots_.end() && (it->second.drop || (mn == "Add" && it->second.lastArg))) return true;
+        return startsWith(mn, "LoadConst") || startsWith(mn, "LoadParam") || startsWith(mn, "Mov") ||
+               startsWith(mn, "NewArray") || startsWith(mn, "NewObject") || startsWith(mn, "CreateClosure") ||
+               startsWith(mn, "ReifyArguments") || startsWith(mn, "PutOwnByIndex") ||
+               startsWith(mn, "DefineOwnByIndex") || startsWith(mn, "DefineOwnInDenseArray") ||
+               mn == "LoadThisNS" || mn == "GetGlobalObject" || mn == "GetEnvironment" ||
+               mn == "GetParentEnvironment" || mn == "AddN" || mn == "StrictEq" ||
+               mn == "StrictNeq" || mn == "TypeOf" || mn == "Not";
+    }
+
+    bool sameTryRanges(size_t from, size_t to) const {
+        const uint32_t a = bb_->instructions[from].offset, b = bb_->instructions[to].offset;
+        for (const auto& h : handlers_)
+            for (uint32_t bound : {h.start, h.end})
+                if (bound > a && bound <= b) return false;
+        return true;
+    }
+
+    void drop(const std::vector<size_t>& indices) {
+        for (size_t k : indices) {
+            annots_[bb_->instructions[k].offset].drop = true;
+            writes_[k].clear();
+        }
+    }
+
+    // True if the registers of `list` still hold its elements in `held`.
+    static bool available(const Literal& lit, const Held& held) {
+        for (size_t k = 0; k < lit.elements.size(); ++k)
+            if (valueIn(held, lit.list.regs[k]) != lit.elements[k]) return false;
+        return true;
+    }
+
+    // Nothing but `at` reads `value` from instruction `from` on.
+    bool onlyMovedUntil(uint32_t value, size_t from, size_t at) const {
+        return std::none_of(uses_.begin(), uses_.end(), [&](const auto& use) {
+            return use.first == value && use.second >= from && use.second < at &&
+                   !startsWith(bb_->instructions[use.second].mnemonic, "Mov");
+        });
+    }
+
+    void block(const BasicBlock& bb) {
+        bb_ = &bb;
+        held_.clear();
+        literals_.clear();
+        methods_.clear();
+        uses_.clear();
+        writes_.assign(bb.instructions.size(), {});
+        next_ = 0;
+        for (const auto& i : bb.instructions) {
+            for (const auto& op : i.operands)
+                if (isRegisterOperand(op)) next_ = std::max(next_, op.u32 + 1);
+        }
+        next_ = std::max(next_, static_cast<uint32_t>(thisReg_ + 1));
+
+        for (size_t at = 0; at < bb.instructions.size(); ++at) {
+            const Instruction& instr = bb.instructions[at];
+            const std::string& mn = instr.mnemonic;
+            const auto& ops = instr.operands;
+            const std::string builtin = calledBuiltin(instr, format_);
+            const FrameArgs args = frameArgs(instr);
+            const bool inFrame = args.used && static_cast<int64_t>(args.count) <= thisReg_ + 1;
+            auto frame = [&](uint32_t k) { return static_cast<uint32_t>(thisReg_ - k); };
+
+            for (uint32_t r : reads(instr)) uses_.push_back({valueOf(r), at});
+
+            if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+                const uint32_t v = valueOf(ops[1].u32);
+                for (auto& [value, lit] : literals_)
+                    if (value == v || (lit.spreadDone && lit.length == v)) lit.own.push_back(at);
+                write(at, ops[0].u32, v);
+                continue;
+            }
+            if (builtin == "HermesBuiltin.arraySpread" && inFrame && args.count == 4 &&
+                spread(at, frame(1), frame(2))) continue;
+            if (builtin == "HermesBuiltin.copyDataProperties" && inFrame && copy(at, args.count, frame(1), frame(2)))
+                continue;
+            if (builtin == "HermesBuiltin.apply" && inFrame && (args.count == 3 || args.count == 4))
+                apply(at, args.count == 3);
+
+            if (!elementStore(at)) {
+                for (uint32_t r : reads(instr)) {
+                    auto lit = literals_.find(valueOf(r));
+                    if (lit == literals_.end()) continue;
+                    if (!lit->second.isArray && propertyStore(instr) && ops[0].u32 == r && ops[1].u32 != r)
+                        lit->second.empty = false;
+                    else literals_.erase(lit);
+                }
+            }
+
+            const Held before = held_;
+            for (uint32_t r : writtenRegisters(instr)) write(at, r, next_++);
+            if (writes_[at].empty()) continue;
+            const uint32_t made = writes_[at].front().second;
+            const bool array = startsWith(mn, "NewArray");
+            if (array || mn == "NewObject" || mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") {
+                Literal lit;
+                lit.isArray = array;
+                lit.start = at;
+                lit.before = before;
+                lit.own = {at};
+                lit.empty = mn == "NewObject";
+                if (startsWith(mn, "NewArrayWithBuffer")) {
+                    if (ops.size() < 4 || !decodeSLP(self_.array_buffer(), ops[3].u32, ops[2].u32,
+                                                     format_->literalTag6IsUndefined())) continue;
+                    lit.list.literal = &instr;
+                    lit.count = ops[2].u32;
+                }
+                literals_[made] = std::move(lit);
+            } else if (isGetById(mn) && !startsWith(mn, "Try") && ops.size() >= 4) {
+                methods_[made] = {at, valueIn(before, ops[1].u32), ops[3].u32};
+            }
+        }
+    }
+
+    void write(size_t at, uint32_t reg, uint32_t value) {
+        held_[reg] = value;
+        writes_[at].push_back({reg, value});
+    }
+
+    // `[a, b]`: the next element of an array being built.
+    bool elementStore(size_t at) {
+        const Instruction& instr = bb_->instructions[at];
+        const std::string& mn = instr.mnemonic;
+        const auto& ops = instr.operands;
+        std::optional<uint32_t> index;
+        if (ops.size() < 3) return false;
+        if (startsWith(mn, "PutOwnByIndex") || startsWith(mn, "DefineOwnByIndex") ||
+            startsWith(mn, "DefineOwnInDenseArray")) index = ops[2].u32;
+        else if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") {
+            auto it = annots_.find(instr.offset);
+            if (it != annots_.end()) index = it->second.lastArg;
+        }
+        auto lit = literals_.find(valueOf(ops[0].u32));
+        if (!index || lit == literals_.end() || !lit->second.isArray || lit->second.spreadDone ||
+            lit->second.count != *index || valueOf(ops[1].u32) == lit->first) return false;
+        const uint32_t element = valueOf(ops[1].u32);
+        lit->second.own.push_back(at);
+        lit->second.list.regs.push_back(ops[1].u32);
+        lit->second.elements.push_back(element);
+        lit->second.count++;
+        literals_.erase(element);  // out of our hands from here on
+        return true;
+    }
+
+    // Stores that leave `{...o}` a faithful copy of a plain object literal.
+    bool propertyStore(const Instruction& instr) const {
+        const std::string& mn = instr.mnemonic;
+        const auto& ops = instr.operands;
+        if (ops.size() < 3) return false;
+        if (startsWith(mn, "PutNewOwn")) return !startsWith(mn, "PutNewOwnNE");
+        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal")
+            return ops.size() < 4 || (ops[3].u32 && ops[2].u32 != ops[0].u32);
+        // v96 -O fills the placeholders of a literal with it.
+        if ((mn == "PutById" || mn == "PutByIdLong") && ops.size() >= 4)
+            return ops[3].u32 < self_.strings().size() && self_.strings()[ops[3].u32] != "__proto__";
+        return startsWith(mn, "DefineOwnById") || startsWith(mn, "PutOwnBySlotIdx") ||
+               startsWith(mn, "PutOwnByIndex") || startsWith(mn, "DefineOwnByIndex");
+    }
+
+    bool spread(size_t at, uint32_t targetReg, uint32_t sourceReg) {
+        const Instruction& instr = bb_->instructions[at];
+        const uint32_t target = valueOf(targetReg), source = valueOf(sourceReg);
+        auto it = literals_.find(target);
+        auto known = annots_.find(instr.offset);
+        if (it == literals_.end() || !it->second.isArray || it->second.spreadDone || source == target ||
+            known == annots_.end() || known->second.lastArg != std::optional<uint32_t>(it->second.count))
+            return false;
+        Literal& lit = it->second;
+        const std::set<size_t> own(lit.own.begin(), lit.own.end());
+        const Held real = replay(lit, at, own);
+        if (!available(lit, real) || valueIn(real, sourceReg) != source || !sameTryRanges(lit.start, at))
+            return false;
+
+        literals_.erase(source);
+        const uint32_t dest = instr.operands[0].u32;
+        SpreadText text;
+        text.targets = liveHolders(target, at, dest);
+        text.list = lit.list;
+        text.list->spread = text.source = sourceReg;
+        annots_[instr.offset].spread = text;
+        // What `apply` would have to drop too, if the whole array moves there.
+        lit.list.spread = sourceReg;
+        lit.source = source;
+        lit.spreadAt = at;
+        lit.spreadDone = true;
+        lit.length = next_++;
+        drop(lit.own);
+        lit.own.clear();
+
+        held_ = replay(lit, at, {});
+        for (uint32_t r : text.targets) write(at, r, target);
+        write(at, dest, lit.length);
+        return true;
+    }
+
+    bool copy(size_t at, uint32_t count, uint32_t targetReg, uint32_t sourceReg) {
+        const Instruction& instr = bb_->instructions[at];
+        const uint32_t target = valueOf(targetReg), source = valueOf(sourceReg);
+        auto it = literals_.find(target);
+        if (it == literals_.end() || it->second.isArray || source == target || count < 3 ||
+            (count > 3 && !annots_[instr.offset].lastIsUndefined) || !sameTryRanges(it->second.start, at))
+            return false;
+        Literal& lit = it->second;
+        const uint32_t dest = instr.operands[0].u32;
+        SpreadText text;
+        text.source = sourceReg;
+        text.targets = liveHolders(target, at, dest);
+        text.targets.push_back(dest);
+        if (lit.empty) {
+            const std::set<size_t> own(lit.own.begin(), lit.own.end());
+            if (valueIn(replay(lit, at, own), sourceReg) != source) return false;
+            drop(lit.own);
+            held_ = replay(lit, at, {});
+        } else {
+            text.base = targetReg;
+            // The registers that aren't assigned keep the old object.
+            const uint32_t old = next_++;
+            for (auto& [reg, value] : held_)
+                if (value == target) value = old;
+            for (auto& written : writes_)
+                for (auto& [reg, value] : written)
+                    if (value == target) value = old;
+        }
+        literals_.erase(source);
+        lit.empty = false;
+        lit.own.clear();
+        annots_[instr.offset].spread = text;
+        for (uint32_t r : text.targets) write(at, r, target);
+        return true;
+    }
+
+    void apply(size_t at, bool construct) {
+        const Instruction& instr = bb_->instructions[at];
+        auto frame = [&](uint32_t k) { return static_cast<uint32_t>(thisReg_ - k); };
+        const uint32_t array = valueOf(frame(2)), callee = valueOf(frame(1));
+        auto it = literals_.find(array);
+        if (it == literals_.end() || !it->second.spreadDone || callee == array ||
+            (!construct && valueOf(frame(3)) == array)) return;
+        const Literal& lit = it->second;
+        for (size_t k = lit.spreadAt + 1; k < at; ++k)
+            if (!isPureAt(k)) return;
+        if (!sameTryRanges(lit.spreadAt, at)) return;
+        // Neither the array nor its length may be needed anywhere else.
+        const uint32_t dest = instr.operands[0].u32;
+        if (!onlyMovedUntil(array, lit.spreadAt + 1, at) || !onlyMovedUntil(lit.length, lit.spreadAt + 1, at) ||
+            !liveHolders(array, at, dest).empty() || !liveHolders(lit.length, at, dest).empty()) return;
+
+        std::set<size_t> gone(lit.own.begin(), lit.own.end());
+        gone.insert(lit.spreadAt);
+        auto usable = [&](const std::set<size_t>& without, bool withCallee) {
+            const Held real = replay(lit, at, without);
+            return available(lit, real) && valueIn(real, lit.list.spread) == lit.source &&
+                   (!withCallee || valueIn(real, frame(1)) == callee) &&
+                   (construct || valueIn(real, frame(3)) == valueOf(frame(3)));
+        };
+        if (!usable(gone, true)) return;
+        ApplyText text;
+        text.list = lit.list;
+
+        // `o.m(...a)` reads o.m before it runs the iterator, as long as nothing
+        // could tell the original position of the read.
+        auto method = methods_.find(callee);
+        if (!construct && method != methods_.end() && method->second.base == valueOf(frame(3)) &&
+            onlyMovedUntil(callee, method->second.at, at) && liveHolders(callee, at, dest).empty() &&
+            sameTryRanges(method->second.at, at)) {
+            bool pure = true;
+            for (size_t k = method->second.at + 1; k < at; ++k)
+                pure &= k == lit.spreadAt || isPureAt(k);
+            std::set<size_t> alsoGone = gone;
+            std::vector<size_t> loads{method->second.at};
+            for (size_t k = method->second.at + 1; k < at; ++k)
+                for (const auto& [reg, value] : writes_[k])
+                    if (value == callee) loads.push_back(k);
+            alsoGone.insert(loads.begin(), loads.end());
+            // `before` of the array may already hold the method: fine, since only
+            // registers proved to hold something else are read.
+            if (pure && usable(alsoGone, false)) {
+                text.methodId = method->second.id;
+                drop(loads);
+            }
+        }
+        annots_[bb_->instructions[lit.spreadAt].offset].spread.reset();
+        drop(std::vector<size_t>(gone.begin(), gone.end()));
+        annots_[instr.offset].apply = text;
+        held_ = replay(lit, at, {});
+    }
+
+    const HBCFile& self_;
+    const FormatVersion* format_;
+    const CFGData& cfg_;
+    const int64_t thisReg_;
+    const std::vector<ExceptionHandlerInfo>& handlers_;
+    std::unordered_map<uint32_t, InstrAnnot>& annots_;
+    std::map<uint32_t, const BasicBlock*> blocks_;
+
+    const BasicBlock* bb_ = nullptr;
+    Held held_;
+    std::map<uint32_t, Literal> literals_;  // by value
+    std::map<uint32_t, Method> methods_;    // by value
+    std::vector<std::pair<uint32_t, size_t>> uses_;                    // (value, instruction)
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> writes_;   // per instruction: (register, value)
+    uint32_t next_ = 0;
+};
+
+} // namespace
+
+void annotateSpreads(const HBCFile& self, const CFGData& cfg, int64_t thisReg,
+                     const std::vector<ExceptionHandlerInfo>& handlers,
+                     std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    if (thisReg >= 0) SpreadFinder(self, cfg, thisReg, handlers, annots).run();
 }
 
 bool canRepeat(const CFGData& cfg, uint32_t block) {

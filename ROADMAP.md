@@ -100,8 +100,11 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   same way instead of assigned. Remaining: the `{get [k]() {...}}` sugar.
 - **[done]** Rest parameters: `copyRestArgs` becomes `...param_N`, and parameters
   from the first default value on get `= undefined`, so that `length` is kept.
-  Remaining: spread in calls and arrays (`HermesBuiltin.arraySpread` / `apply`),
-  still written as VM builtins that JS can't reach.
+- **[done]** Spread and object rest: `[x, ...a]`, `f(...a)`, `o.m(...a)`,
+  `new C(...a)`, `{...o}` when the array or object is built in one basic block;
+  otherwise `Reflect.apply` / `Reflect.construct` and explicit stores. Remaining:
+  tagged templates, `class` and `yield*` still call VM builtins, and object rest
+  is spelled out instead of `{a, ...rest} = o`.
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`
   engine guard paired with `DeclareGlobalVar`.
 - **[planned]** `B22` JS semantics for the WASM/asm.js opcodes (`0xC0`–`0xCD`).
