@@ -78,6 +78,7 @@ struct Value {
 } // namespace
 
 void annotateCalls(const CFGData& cfg, int64_t thisReg,
+                   const std::vector<ExceptionHandlerInfo>& handlers,
                    std::unordered_map<uint32_t, InstrAnnot>& annots) {
     std::map<uint32_t, const BasicBlock*> blocks;
     for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
@@ -97,6 +98,25 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
         }
         if (dead.size() > 1 && mayBeRead(cfg, blocks, bb, end, static_cast<uint32_t>(thisReg), thisReg)) return;
         for (const Instruction* d : dead) annots[d->offset].drop = true;
+    };
+
+    // Whether the call at position `at` is the only reader of the method loaded
+    // by `method`, and no try range starts or ends in between.
+    auto onlyReadBy = [&](const BasicBlock& bb, const Value& method, size_t at) {
+        const Instruction& call = bb.instructions[at];
+        const uint32_t reg = method.source->operands[0].u32;
+        if (call.operands[1].u32 != reg) return false;
+        for (size_t k = method.at + 1; k < at; ++k)
+            if (readsRegister(bb.instructions[k], reg, thisReg)) return false;
+        for (size_t k = 2; k < call.operands.size(); ++k)
+            if (isRegisterOperand(call.operands[k]) && call.operands[k].u32 == reg) return false;
+        const FrameArgs args = frameArgs(call);
+        if (args.used && static_cast<int64_t>(reg) <= thisReg &&
+            thisReg - static_cast<int64_t>(reg) < static_cast<int64_t>(args.count)) return false;
+        for (const auto& h : handlers)
+            for (uint32_t bound : {h.start, h.end})
+                if (bound > method.source->offset && bound <= call.offset) return false;
+        return call.operands[0].u32 == reg || !mayBeRead(cfg, blocks, bb, at + 1, reg, thisReg);
     };
 
     for (const auto& bb : cfg.blocks) {
@@ -146,8 +166,12 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                     // The method is read again at the call, which is only the same
                     // thing if nothing could have replaced it in the meantime.
                     const Value callee = values[valueOf(ops[1].u32)];
-                    if (callee.kind == Value::Prop && callee.base == self && callee.at >= sideEffect)
+                    if (callee.kind == Value::Prop && callee.base == self && callee.at >= sideEffect &&
+                        onlyReadBy(bb, callee, i)) {
+                        // Reading it once matters: it may be a getter.
+                        annots[callee.source->offset].drop = true;
                         annots[instr.offset].methodId = callee.source->operands[3].u32;
+                    }
                 }
             } else if (mn == "SelectObject" && ops.size() >= 3) {
                 // `new` already returns the object SelectObject would pick.
@@ -175,7 +199,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
             if (store ? values[valueOf(ops[0].u32)].kind != Value::Fresh
                       : startsWith(mn, "Call") || startsWith(mn, "Construct") || startsWith(mn, "DelBy") ||
                         startsWith(mn, "DirectEval") || startsWith(mn, "Iterator") ||
-                        startsWith(mn, "ResumeGenerator"))
+                        startsWith(mn, "ResumeGenerator") || mn == "ToPropertyKey")
                 sideEffect = i + 1;
 
             const bool copy = (mn == "Mov" || mn == "MovLong") && ops.size() >= 2;
@@ -258,6 +282,245 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
             apply(i, st);
         }
     }
+}
+
+bool isAccessorDefinition(const std::string& mn) {
+    return mn == "PutOwnGetterSetterByVal" || mn == "DefineOwnGetterSetterByVal";
+}
+
+namespace {
+
+bool callsBuiltin(const Instruction& instr, const FormatVersion* format, const std::string& name) {
+    if (!format || !startsWith(instr.mnemonic, "CallBuiltin") || instr.operands.size() < 3) return false;
+    const char* called = format->builtinName(instr.operands[1].u32);
+    return called && name == called;
+}
+
+// A store that defines an own property whatever the object already has, and its
+// name when it is a constant.
+struct OwnStore {
+    bool is = false;
+    std::optional<std::string> key;
+};
+
+std::optional<std::string> constantKey(const std::optional<AbstractValue>& v) {
+    if (v && v->kind == AbstractValue::Kind::String) return v->name;
+    // Other numbers would need JS number formatting.
+    if (v && v->kind == AbstractValue::Kind::Number && v->number >= 0 && v->number < 4294967296.0 &&
+        v->number == static_cast<double>(static_cast<uint32_t>(v->number)))
+        return std::to_string(static_cast<uint32_t>(v->number));
+    return std::nullopt;
+}
+
+} // namespace
+
+bool isRestArgsCopy(const Instruction& instr, const FormatVersion* format) {
+    // The "Fast" one (v99) is for typed code: same elements, another array class.
+    return callsBuiltin(instr, format, "HermesBuiltin.copyRestArgs") ||
+           callsBuiltin(instr, format, "HermesBuiltin.copyRestArgsFast");
+}
+
+void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& values,
+                       const std::vector<std::string>& strings,
+                       std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    using Kind = AbstractValue::Kind;
+    auto hasParent = [](const std::string& mn) {
+        return mn == "NewObjectWithParent" || mn == "NewObjectWithBufferAndParent";
+    };
+    bool any = false;
+    for (const auto& bb : cfg.blocks)
+        for (const auto& i : bb.instructions) any |= isAccessorDefinition(i.mnemonic) || hasParent(i.mnemonic);
+    if (!any) return;
+
+    std::unordered_map<uint32_t, const InstrValues*> valuesAt;
+    for (const auto& v : values) valuesAt[v.offset] = &v;
+    auto operand = [&](const Instruction& instr, size_t k) -> std::optional<AbstractValue> {
+        auto it = valuesAt.find(instr.offset);
+        return it != valuesAt.end() && k < it->second->operands.size() ? it->second->operands[k] : std::nullopt;
+    };
+    auto stringAt = [&](uint32_t id) {
+        return id < strings.size() ? std::optional<std::string>(strings[id]) : std::nullopt;
+    };
+    auto ownStore = [&](const Instruction& instr) -> OwnStore {
+        const std::string& mn = instr.mnemonic;
+        const auto& ops = instr.operands;
+        if (ops.size() < 3) return {};
+        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") return {true, constantKey(operand(instr, 2))};
+        if (startsWith(mn, "PutNewOwn")) return {true, stringAt(ops[2].u32)};
+        if (startsWith(mn, "DefineOwnById") && ops.size() >= 4) return {true, stringAt(ops[3].u32)};
+        if (startsWith(mn, "PutOwnByIndex") || startsWith(mn, "DefineOwnByIndex"))
+            return {true, std::to_string(ops[2].u32)};
+        if (startsWith(mn, "PutOwnBySlotIdx")) {
+            auto it = annots.find(instr.offset);
+            if (it != annots.end() && it->second.slotKey) return {true, stringAt(*it->second.slotKey)};
+        }
+        return {};
+    };
+
+    // nullopt in a key set: some accessor whose name is not known.
+    using Keys = std::set<std::optional<std::string>>;
+    struct State {
+        std::map<uint32_t, uint32_t> holds;  // register -> offset of the object's allocation
+        std::map<uint32_t, Keys> accessors;  // allocation -> accessors it may have
+    };
+    auto apply = [&](const Instruction& instr, State& st) {
+        const auto& ops = instr.operands;
+        const std::string& mn = instr.mnemonic;
+        if (isAccessorDefinition(mn) && ops.size() >= 5) {
+            auto obj = st.holds.find(ops[0].u32);
+            if (obj != st.holds.end()) st.accessors[obj->second].insert(constantKey(operand(instr, 1)));
+            return;
+        }
+        std::optional<uint32_t> held;
+        if (startsWith(mn, "New")) {
+            // An object of an earlier iteration is no longer told apart.
+            for (auto it = st.holds.begin(); it != st.holds.end();)
+                it = it->second == instr.offset ? st.holds.erase(it) : std::next(it);
+            st.accessors.erase(instr.offset);
+            if (hasParent(mn)) {
+                const auto parent = operand(instr, 1);
+                if (!parent || parent->kind != Kind::Null) st.accessors[instr.offset].insert(std::nullopt);
+            }
+            held = instr.offset;
+        } else if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+            auto it = st.holds.find(ops[1].u32);
+            if (it != st.holds.end()) held = it->second;
+        }
+        const auto written = writtenRegisters(instr);
+        for (uint32_t r : written) st.holds.erase(r);
+        if (held && !written.empty()) st.holds[written.front()] = *held;
+    };
+    const auto in = forwardDataflow(
+        cfg, State{},
+        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
+        [](State& into, const State& from) {
+            bool changed = intersectEqual(into.holds, from.holds);
+            for (const auto& [object, keys] : from.accessors)
+                for (const auto& key : keys) changed |= into.accessors[object].insert(key).second;
+            return changed;
+        });
+
+    auto present = [&](const Instruction& instr, size_t k) -> std::optional<bool> {
+        const auto v = operand(instr, k);
+        if (!v) return std::nullopt;
+        if (v->kind == Kind::Undefined) return false;
+        if (v->kind == Kind::Closure) return true;
+        return std::nullopt;
+    };
+    for (const auto& bb : cfg.blocks) {
+        if (bb.id >= in.size() || !in[bb.id]) continue;
+        State st = *in[bb.id];
+        for (const auto& i : bb.instructions) {
+            if (isAccessorDefinition(i.mnemonic) && i.operands.size() >= 5) {
+                annots[i.offset].hasGetter = present(i, 2);
+                annots[i.offset].hasSetter = present(i, 3);
+            } else if (const OwnStore store = ownStore(i); store.is) {
+                auto obj = st.holds.find(i.operands[0].u32);
+                // An object of unknown origin may be a literal started before a
+                // `yield`: the generator (v98+) reloads it from its environment.
+                bool hit = true;
+                if (obj != st.holds.end()) {
+                    auto keys = st.accessors.find(obj->second);
+                    hit = keys != st.accessors.end() && !keys->second.empty() &&
+                          (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key));
+                }
+                if (hit) annots[i.offset].defineOwn = true;
+            }
+            apply(i, st);
+        }
+    }
+}
+
+void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
+                         std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    auto wanted = [&](const Instruction& i) {
+        return isRestArgsCopy(i, format) || callsBuiltin(i, format, "HermesBuiltin.setFunctionName");
+    };
+    bool any = false;
+    for (const auto& bb : cfg.blocks)
+        for (const auto& i : bb.instructions) any |= wanted(i);
+    if (!any) return;
+
+    using State = std::map<uint32_t, uint32_t>;  // register -> constant it holds
+    auto apply = [](const Instruction& instr, State& st) {
+        const auto& ops = instr.operands;
+        std::optional<uint32_t> v;
+        if (instr.mnemonic == "LoadConstZero") v = 0;
+        else if (instr.mnemonic == "LoadConstUInt8" && ops.size() >= 2) v = ops[1].u32;
+        else if (instr.mnemonic == "LoadConstInt" && ops.size() >= 2 && ops[1].i32 >= 0)
+            v = static_cast<uint32_t>(ops[1].i32);
+        else if ((instr.mnemonic == "Mov" || instr.mnemonic == "MovLong") && ops.size() >= 2) {
+            auto it = st.find(ops[1].u32);
+            if (it != st.end()) v = it->second;
+        }
+        const auto written = writtenRegisters(instr);
+        for (uint32_t r : written) st.erase(r);
+        if (v && !written.empty()) st[written.front()] = *v;
+    };
+    const auto in = forwardDataflow(
+        cfg, State{},
+        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
+        [](State& into, const State& from) { return intersectEqual(into, from); });
+    for (const auto& bb : cfg.blocks) {
+        if (bb.id >= in.size() || !in[bb.id]) continue;
+        State st = *in[bb.id];
+        for (const auto& i : bb.instructions) {
+            const FrameArgs args = frameArgs(i);
+            if (wanted(i) && args.count >= 2 && args.count <= thisReg + 1) {
+                auto it = st.find(static_cast<uint32_t>(thisReg - (args.count - 1)));
+                if (it != st.end()) annots[i.offset].lastArg = it->second;
+            }
+            apply(i, st);
+        }
+    }
+}
+
+bool canRepeat(const CFGData& cfg, uint32_t block) {
+    std::map<uint32_t, const BasicBlock*> blocks;
+    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    std::set<uint32_t> seen;
+    std::vector<uint32_t> work{block};
+    while (!work.empty()) {
+        const uint32_t b = work.back();
+        work.pop_back();
+        for (const auto& e : blocks[b]->successors) {
+            if (e.targetId == block) return true;
+            if (blocks.count(e.targetId) && seen.insert(e.targetId).second) work.push_back(e.targetId);
+        }
+    }
+    return false;
+}
+
+std::optional<uint32_t> loadedParam(const Instruction& instr) {
+    const auto& op = instr.operands;
+    if ((instr.mnemonic == "LoadParam" || instr.mnemonic == "LoadParamLong") && op.size() >= 2)
+        return op[1].u32;
+    if (instr.mnemonic == "LoadThisNS" && !op.empty()) return 0;
+    return std::nullopt;
+}
+
+std::optional<uint32_t> restParameter(const CFGData& cfg, uint32_t headerParams,
+                                      const FormatVersion* format,
+                                      std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    const Instruction* copy = nullptr;
+    uint32_t block = 0, params = 0;
+    for (const auto& bb : cfg.blocks)
+        for (const auto& i : bb.instructions) {
+            if (const auto index = loadedParam(i)) params = std::max(params, *index);
+            if (!isRestArgsCopy(i, format)) continue;
+            if (copy) return std::nullopt;
+            copy = &i;
+            block = bb.id;
+        }
+    if (!copy || canRepeat(cfg, block)) return std::nullopt;
+    auto it = annots.find(copy->offset);
+    if (it == annots.end() || !it->second.lastArg) return std::nullopt;
+    const uint32_t from = *it->second.lastArg;
+    // Hermes counts the rest parameter in `length` up to v96, so its parser gives
+    // `...param` the same extra one.
+    if (from > 254 || params > from || headerParams > from + 1) return std::nullopt;
+    it->second.isRestParam = true;
+    return from;
 }
 
 } // namespace hbc

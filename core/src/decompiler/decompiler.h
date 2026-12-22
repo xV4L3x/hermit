@@ -33,6 +33,12 @@ struct InstrAnnot {
     bool selectsNew = false;  // SelectObject after `new`: a plain copy of its result
     std::optional<uint32_t> newInto;     // Construct: register that gets the new object
     bool drop       = false;  // the instruction has no effect of its own in JS
+    // Accessor definitions: whether the getter / setter register holds one.
+    // Unset when unknown (an absent one is `undefined` in the bytecode).
+    std::optional<bool> hasGetter, hasSetter;
+    bool defineOwn  = false;  // own property store that an accessor could intercept
+    std::optional<uint32_t> lastArg;     // CallBuiltin: its last argument, when a constant
+    bool isRestParam = false; // copyRestArgs: the function's rest parameter
     std::optional<LiteralRef> literal;   // NewObjectWithBuffer*, v98+
     std::optional<uint32_t>   slotKey;   // PutOwnBySlotIdx: string id of the property
     std::string comment;      // appended as `// comment`
