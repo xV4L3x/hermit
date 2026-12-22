@@ -3,6 +3,7 @@
 
 #include "decompiler/decompiler.h"
 #include "decompiler/local_facts.h"
+#include "decompiler/step_generator.h"
 #include "cfg/cfg.h"
 #include "analysis/dataflow.h"
 #include "util/slp.h"
@@ -928,7 +929,7 @@ public:
     Structurer(const CFGData& cfg, const std::vector<ExceptionHandlerInfo>& handlers,
                const DecompileContext& ctx, const SrcLookup& src, BodyKind kind,
                std::set<uint32_t>& notForOf, bool& resumedWithFlag)
-        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(kind.generator), kind_(kind), notForOf_(notForOf),
+        : cfg_(cfg), ctx_(ctx), src_(src), isGenerator_(kind.generator), notForOf_(notForOf), kind_(kind),
           resumedWithFlag_(resumedWithFlag) {
         build(handlers);
     }
@@ -2284,7 +2285,7 @@ private:
             std::string line = emitExpression(*n.ins[i], ctx_);
             if (line.empty()) continue;
             const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
-            if (loc && (!prev || loc->line != prev->line)) {
+            if (loc && loc->line && (!prev || loc->line != prev->line)) {
                 out += ind + "// line " + std::to_string(loc->line) + "\n";
                 prev = loc;
             }
@@ -2548,13 +2549,14 @@ struct NestedScopes {
     std::vector<uint32_t> active;  // functions being written, outermost first
     std::vector<std::pair<EnvKey, EnvKey>> standsFor;  // assumed environment, actual one
     std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
+    std::set<EnvKey> unread;             // state of generators that keep it in registers now
 
 private:
     // The function whose call the variables of `env` live as long as.
     uint32_t declaringFunction(EnvKey env) const {
         for (int i = 0; i < 8; i++) {
             const auto holder = self.environment_holder(env);
-            if (!holder || !tree.count(holder->function)) break;
+            if (!holder || !tree.count(holder->function) || unread.count(*holder)) break;
             env = actual(*holder);
         }
         return env.function;
@@ -2657,70 +2659,91 @@ std::string functionExpression(const FunctionInfo& fi, const std::string& params
     return "({" + key + value + "})" + propAccess("", fi.name);
 }
 
-// An async function is compiled to three (v94-96):
-//     f:     return spawnAsync(shell, this, arguments)
-//     shell: makes the generator object; also runs it up to its first yield when
-//            the parameters have default values
-//     body:  the generator, with a yield for each await
-// At -O0 the first two also fill variables, functions included, that nobody reads.
-struct AsyncParts {
+// Hermes compiles a generator to two functions and an async function to three:
+//     function: async only: return spawnAsync(shell, this, arguments)
+//     shell:    makes the generator object; also runs it up to its first yield when
+//               the parameters have default values
+//     body:     what the source has, with a yield for each await
+// At -O0 the first ones also fill variables, functions included, that nobody reads.
+struct LoweredParts {
     uint32_t function = 0, shell = 0, body = 0;
-    bool setupYield = false;
+    bool async = false, setupYield = false;
 };
 
-std::optional<AsyncParts> asyncParts(const HBCFile& self, uint32_t functionIndex) {
+std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionIndex) {
     const auto& funcs = self.functions();
     const FormatVersion* format = formatForVersion(self.version());
-    // The function that `f` makes, if everything else it does is among `allowed`.
-    auto onlyChild = [&](uint32_t f, std::initializer_list<const char*> allowed, size_t& calls,
-                         bool& spawns) -> std::optional<uint32_t> {
-        std::optional<uint32_t> child;
+    static const char* const BOOKKEEPING[] = {
+        "CreateEnvironment", "CreateFunctionEnvironment", "GetEnvironment", "GetParentEnvironment", "Mov",
+        "LoadConst", "LoadParam", "LoadThisNS", "CoerceThisNS", "GetNewTarget", "ReifyArguments",
+        "CreateArguments", "Store", "Ret"};
+    struct Contents {
+        std::optional<uint32_t> child;  // the next of the parts
+        bool isBody = false;            // ... is the last
+        bool spawns = false;
+        size_t calls = 0, reads = 0;
+    };
+    // nullopt if `f` does anything else.
+    auto contents = [&](uint32_t f) -> std::optional<Contents> {
+        Contents c;
         if (f >= funcs.size() || !funcs[f].exceptionHandlers.empty()) return std::nullopt;
         for (const auto& i : self.disasm(f)) {
             const std::string& mn = i.mnemonic;
             if (isClosureOrGenerator(mn) && i.operands.size() >= 3) {
                 const uint32_t made = i.operands[2].u32;
-                const bool part = !isClosureCreation(mn) ||
-                                  (made < funcs.size() && funcs[made].name.rfind("?anon_0_", 0) == 0);
-                if (part && child) return std::nullopt;
-                if (part) child = made;
+                const bool isBody = !isClosureCreation(mn);
+                if (isBody || (made < funcs.size() && funcs[made].name.rfind("?anon_0_", 0) == 0)) {
+                    if (c.child) return std::nullopt;
+                    c.child = made;
+                    c.isBody = isBody;
+                }
             } else if (mn == "GetBuiltinClosure" && i.operands.size() >= 2) {
                 const char* name = format->builtinName(i.operands[1].u32);
                 if (!name || std::string(name) != "HermesBuiltin.spawnAsync") return std::nullopt;
-                spawns = true;
-            } else if (mn.rfind("Call", 0) == 0 && mn.rfind("CallBuiltin", 0) != 0) {
-                calls++;
-            } else if (std::none_of(allowed.begin(), allowed.end(),
+                c.spawns = true;
+            } else if (mn.rfind("CallBuiltin", 0) == 0) {
+                if (!isRestArgsCopy(i, format)) return std::nullopt;
+            } else if (mn.rfind("Call", 0) == 0) {
+                c.calls++;
+            } else if (mn.rfind("GetById", 0) == 0) {
+                c.reads++;
+            } else if (std::none_of(std::begin(BOOKKEEPING), std::end(BOOKKEEPING),
                                     [&](const char* p) { return mn.rfind(p, 0) == 0; })) {
                 return std::nullopt;
             }
         }
-        return child;
+        if (!c.child) return std::nullopt;
+        return c;
     };
-    AsyncParts parts;
-    parts.function = functionIndex;
-    size_t calls = 0;
-    bool spawns = false;
-    const auto shell = onlyChild(functionIndex, {"LoadConstUndefined", "ReifyArguments", "CreateArguments", "Mov",
-        "CreateEnvironment", "GetEnvironment", "LoadThisNS", "CoerceThisNS", "GetNewTarget", "Store", "LoadParam", "Ret"}, calls, spawns);
-    if (!shell || !spawns || calls != 1) return std::nullopt;
-    calls = 0;
-    spawns = false;
-    const auto body = onlyChild(*shell, {"CreateEnvironment", "GetEnvironment", "GetById", "Mov",
-        "LoadConstUndefined", "LoadThisNS", "CoerceThisNS", "GetNewTarget", "Store", "LoadParam", "Ret"}, calls, spawns);
-    if (!body || spawns || calls > 1 || *body >= funcs.size()) return std::nullopt;
-    const auto code = self.disasm(*body);
-    if (code.empty() || code.front().mnemonic != "StartGenerator") return std::nullopt;
-    parts.shell = *shell;
-    parts.body = *body;
-    parts.setupYield = calls == 1;
+    LoweredParts parts;
+    parts.function = parts.shell = functionIndex;
+    auto shell = contents(functionIndex);
+    if (!shell) return std::nullopt;
+    if (shell->spawns) {
+        if (shell->isBody || shell->calls != 1 || shell->reads) return std::nullopt;
+        parts.async = true;
+        parts.shell = *shell->child;
+        shell = contents(parts.shell);
+    }
+    if (!shell || !shell->isBody || shell->spawns || shell->calls != shell->reads) return std::nullopt;
+    if (shell->calls > 1) return std::nullopt;
+    parts.setupYield = shell->calls == 1;
+    parts.body = *shell->child;
+    if (parts.body >= funcs.size()) return std::nullopt;
+    const auto code = self.disasm(parts.body);
+    if (code.empty() || (code.front().mnemonic != "StartGenerator" && !rebuildStepGenerator(self, parts.body)))
+        return std::nullopt;
+    // The body computes the default values of the parameters: in a `function*` that
+    // would be at the first next(), not at the call.
+    if (!parts.async && parts.setupYield) return std::nullopt;
     return parts;
 }
 
 // `creationVisible`: false for a function that no code can see, only its calls.
-// `async`: `functionIndex` is the body of this async function.
+// `lowered`: `functionIndex` is the body of this generator or async function.
+// Returns "" if it can't be written as one function.
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible = true, const AsyncParts* async = nullptr);
+                              bool creationVisible = true, const LoweredParts* lowered = nullptr);
 
 } // namespace
 
@@ -2739,7 +2762,7 @@ std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
 namespace {
 
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible, const AsyncParts* async) {
+                              bool creationVisible, const LoweredParts* lowered) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -2748,16 +2771,17 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             " out of range (functionCount=" + std::to_string(funcs.size()) + ")");
     }
 
-    if (!async)
-        if (const auto parts = asyncParts(self, functionIndex);
+    if (!lowered)
+        if (const auto parts = loweredParts(self, functionIndex);
             parts && !(funcs[functionIndex].hasPreservedSource && !funcs[functionIndex].sourceIsHidden && !isInner)) {
             std::string code = decompileFunction(self, parts->body, nest, creationVisible, &*parts);
             // Not if something does read a variable of the functions left out.
-            if (!nest || (nest->declaredBy(parts->function).empty() && nest->declaredBy(parts->shell).empty()))
+            if (!code.empty() &&
+                (!nest || (nest->declaredBy(parts->function).empty() && nest->declaredBy(parts->shell).empty())))
                 return code;
         }
     const FunctionInfo& fi = funcs[functionIndex];
-    const uint32_t shownIndex = async ? async->function : functionIndex;
+    const uint32_t shownIndex = lowered ? lowered->function : functionIndex;
     const FunctionInfo& shown = funcs[shownIndex];  // the one the code outside knows
 
     // "show source" directive (see Function Source Table): Hermes kept the
@@ -2772,12 +2796,20 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         return out.str();
     }
 
-    const auto instrs  = self.disasm(functionIndex);
+    const auto original = self.disasm(functionIndex);
+    // The body of a generator on v98+: from here on as on v94-96.
+    const auto step = rebuildStepGenerator(self, functionIndex);
+    const auto& instrs = step ? step->instrs : original;
     // Generator resume edges (SaveGenerator block -> its resume point) let the
     // structurer reconstruct `function*`/`yield` (B23); a non-generator has no
     // SaveGenerator, so this adds no edges there.
-    const auto cfgData = buildCFG(instrs, fi.bytecodeSizeInBytes, self.version(),
-                                  fi.exceptionHandlers, /*generatorResume=*/true);
+    const auto cfgData = step ? step->cfg
+                              : buildCFG(instrs, fi.bytecodeSizeInBytes, self.version(),
+                                         fi.exceptionHandlers, /*generatorResume=*/true);
+    const auto& handlers = step ? step->handlers : fi.exceptionHandlers;
+    // What the analyses below see of them: they compare instructions of one block,
+    // and a rebuilt block is never cut by a `try`.
+    const auto& handlersAt = step ? std::vector<ExceptionHandlerInfo>{} : fi.exceptionHandlers;
 
     const FormatVersion* format = formatForVersion(self.version());
     const int64_t extra = format->callerExtraRegisters();
@@ -2887,7 +2919,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         };
 
         std::unordered_map<uint32_t, const Instruction*> instrAt;
-        for (const auto& i : instrs) instrAt[i.offset] = &i;
+        for (const auto& i : original) instrAt[i.offset] = &i;
         const auto values = self.value_flow(functionIndex);
         for (const auto& iv : values) {
             auto ii = instrAt.find(iv.offset);
@@ -2925,9 +2957,22 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         annotateObjectLiterals(self, cfgData, annots);
         annotateTemplates(cfgData, thisReg, format, annots);
         annotateAccessors(cfgData, values, self.strings(), thisReg, format, annots);
-        annotateSpreads(self, cfgData, thisReg, fi.exceptionHandlers, annots);
-        annotateCalls(cfgData, thisReg, fi.exceptionHandlers, annots);
-        for (const auto& [off, a] : envAt) annots[off].slotName = slotName(a);
+        annotateSpreads(self, cfgData, thisReg, handlersAt, annots);
+        annotateCalls(cfgData, thisReg, handlersAt, annots);
+        // The body of a v98+ generator that could be rebuilt takes its parameters
+        // from the call: nothing reads the ones copied for it.
+        std::set<EnvKey> unread;
+        if (step)
+            if (const auto env = stepGeneratorState(self, functionIndex)) unread.insert(*env);
+        for (const auto& i : original)
+            if (isClosureOrGenerator(i.mnemonic) && !isClosureCreation(i.mnemonic) && i.operands.size() >= 3 &&
+                rebuildStepGenerator(self, i.operands[2].u32))
+                if (const auto env = stepGeneratorState(self, i.operands[2].u32)) unread.insert(*env);
+        if (nest) nest->unread.insert(unread.begin(), unread.end());
+        for (const auto& [off, a] : envAt) {
+            if (a.resolved && unread.count(a.env)) annots[off].drop = true;
+            else annots[off].slotName = slotName(a);
+        }
         for (const auto& rc : self.resolved_calls(functionIndex))
             if (rc.via == ResolvedCall::Via::Export) {
                 auto& an = annots[rc.offset];
@@ -2969,6 +3014,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     std::vector<SourceLocation> srcLocs;
     if (fi.hasDebugInfo) srcLocs = self.source_locations(functionIndex);
+    // The instructions made by rebuildStepGenerator are past the end: no line.
+    if (!srcLocs.empty()) { srcLocs.push_back({}); srcLocs.back().address = fi.bytecodeSizeInBytes; }
 
     // Declare the scope variables, or `count = ...;` would assign to an
     // undeclared identifier (ReferenceError in strict mode).
@@ -2989,11 +3036,16 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (nest) nest->active.push_back(functionIndex);
     bool resumedWithFlag = false;
     const std::string code =
-        structureCFG(cfgData, fi.exceptionHandlers, srcLocs, ctx,
-                     {isGenerator, async != nullptr, async && async->setupYield}, &resumedWithFlag);
+        structureCFG(cfgData, handlers, srcLocs, ctx,
+                     {isGenerator, lowered && lowered->async, lowered && lowered->setupYield}, &resumedWithFlag);
+    if (lowered && resumedWithFlag) {
+        if (nest) nest->active.pop_back();
+        return "";
+    }
     if (nest) nest->active.pop_back();
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
+    const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
     std::string params;
     bool simpleParams = true;
     for (uint32_t i = 0; i < jsParams; i++) {
@@ -3032,11 +3084,11 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     if (isInner) {
         const std::string rest = "(" + params + ") {  // func[" + std::to_string(shownIndex) + "] " +
-                                 commentText(shown.name) + (async ? ", body in func[" + std::to_string(functionIndex) + "]" : "") +
+                                 commentText(shown.name) + (lowered ? ", body in func[" + std::to_string(functionIndex) + "]" : "") +
                                  "\n" + body + "}";
-        if (async) return strictOpen + functionExpression(shown, params, rest, body, true, "async function") + strictClose;
+        if (lowered) return strictOpen + functionExpression(shown, params, rest, body, true, keyword) + strictClose;
         if (isGenerator || !creationVisible)
-            return strictOpen + "function" + (isGenerator ? "*" : "") + rest + strictClose;
+            return strictOpen + keyword + rest + strictClose;
         return strictOpen + functionExpression(fi, params, rest, body, usesOwnThis(instrs) || copiesArguments) +
                strictClose;
     }
@@ -3054,17 +3106,15 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     std::ostringstream out;
     out << "// func[" << shownIndex << "] " << commentText(shown.name) << " \xe2\x80\x94 decompiled by hermit\n";
-    if (async) out << "// async function, body in func[" << functionIndex << "]\n";
+    if (lowered) out << (lowered->async ? "// async function" : "// generator") << ", body in func[" << functionIndex << "]\n";
     out << "// paramCount = " << shown.paramCount << " (this + " << jsParams
         << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
     if (moduleId >= 0) out << "// module #" << moduleId << "\n";
 
-    const char* star = isGenerator && !async ? "*" : "";
-    const char* keyword = async ? "async function" : "function";
     if (calledDirectly && strictOpen.empty())
-        out << keyword << star << " " << name << "(" << params << ") {\n";
+        out << keyword << " " << name << "(" << params << ") {\n";
     else
-        out << "const " << name << " = " << strictOpen << keyword << star << "(" << params << ") {\n";
+        out << "const " << name << " = " << strictOpen << keyword << "(" << params << ") {\n";
     out << body;
     out << "}" << strictClose << "\n";
 

@@ -27,4 +27,8 @@ CFGData buildCFG(
     const std::vector<ExceptionHandlerInfo>& handlers = {},
     bool                                     generatorResume = true);
 
+// Finds the back-edges of a graph built by hand: sets their kind, isLoopHeader
+// and hasLoops.
+void markLoops(CFGData& cfg);
+
 } // namespace hbc

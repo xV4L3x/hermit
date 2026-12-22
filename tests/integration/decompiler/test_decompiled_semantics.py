@@ -531,7 +531,9 @@ def test_for_of(version, sample, opt, tmp_path):
 @pytest.mark.parametrize("sample", GENERATOR_SAMPLES)
 @pytest.mark.parametrize("version", VERSIONS)
 def test_generator(version, sample, opt, tmp_path):
-    _check(version, opt, *GENERATOR_SAMPLES[sample], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
+    code = _check(version, opt, *GENERATOR_SAMPLES[sample], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
+    # Not as the state machine v98+ compiles it to.
+    assert "function*" in code and "yield " in code and "(step)" not in code, code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

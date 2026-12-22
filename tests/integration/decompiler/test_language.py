@@ -4,12 +4,13 @@ UNSUPPORTED lists what the decompiler can't do yet: a sample that starts to work
 must be taken off the list (the xfail is strict).
 """
 
+import re
 import subprocess
 
 import pytest
 
 import _libhbc
-from test_decompiled_semantics import VERSIONS, _hermes
+from test_decompiled_semantics import VERSIONS, _decompile, _hermes
 
 _RUN = "function run(g) { var r = [], x; for (var i = 0; i < 9; i++) { try { x = g.next(i); r.push([x.value, x.done]);" \
        " if (x.done) break; } catch (e) { r.push('T' + e); break; } } return r; }\n"
@@ -26,6 +27,8 @@ SAMPLES = {
     'generator for-of': (
         _RUN + 'function f(a){function*g(){for(var x of a)yield x*2}return run(g())}',
         '[1,2,3]'),
+    'throwing builtin before catch': (
+        'function f(a){try{({}=a[9])}catch(e){return "caught"}return "no"}', '"caught"'),
     'generator nested loops': (
         _RUN + 'function f(a){function*g(){for(var x of a)for(var y in a){if(y==1)continue;yield x+y}}return run(g())}',
         '[1,2,3]'),
@@ -291,7 +294,6 @@ SAMPLES = {
 
 # name -> HBC versions
 UNSUPPORTED = {
-    'generator nested loops': (98, 99),
     'yield*': (94, 95, 96, 98, 99),
     'yield* return/throw': (94, 95, 96, 98, 99),
     'class': (98, 99),
@@ -328,3 +330,17 @@ def test_construct(version, name, opt, tmp_path, request):
     code = "\n".join(f.decompile(i, nested=True) for i, fn in enumerate(f.functions())
                      if fn.name == "f" or (fn.name == "run" and source.startswith(_RUN)))
     assert run(code) == run(source), code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", (94, 95, 96, 98, 99))
+def test_generators_and_async_functions_are_written_as_such(version, opt, tmp_path):
+    """v98+ compiles both to a step(action, value) function with its state outside."""
+    exe = _hermes(version)
+    if exe is None:
+        pytest.skip(f"no hermes for HBC {version}")
+    code = _decompile(exe, "function f(a) { return [function* g(x, y) { try { yield x; } catch (e) { return y; } },"
+                           " async function h(x, ...y) { for (var i of x) await i; return y; }]; }", opt, tmp_path, nested=True)
+    assert "function* g(param_0, param_1) {" in code and "async function h(param_0, ...param_1) {" in code, code
+    assert len(re.findall(r"\byield ", code)) == 1 and len(re.findall(r"\bawait ", code)) == 1, code
+    assert "(step)" not in code and "Generator functions may not" not in code, code

@@ -1,6 +1,6 @@
 // Algorithm:
-//   1. Leaders: the first instruction, every jump target, the instruction
-//      after every jump or terminator, and every generator resume point
+//   1. Leaders: the first instruction, every jump target, every catch, the
+//      instruction after every jump or terminator, and every generator resume point
 //      (SaveGenerator target; SaveGenerator itself does not end its block).
 //   2. Blocks: the ranges [leader_i, leader_{i+1}).
 //   3. Successors, from the jumpKind of each block's last instruction.
@@ -12,6 +12,7 @@
 
 #include "cfg/cfg.h"
 #include "format/opcodes.h"
+#include "hbc/format_version.h"
 
 #include <algorithm>
 #include <functional>
@@ -38,6 +39,15 @@ static uint32_t switchDefaultTarget(const Instruction& instr) {
     return relativeTarget(instr, instr.operands[instr.mnemonic == "StringSwitchImm" ? 3 : 2].i32);
 }
 
+// A call to a builtin that always throws. From v98 on nothing else marks the end of
+// the block: a catch, for one, can come right after.
+static bool alwaysThrows(const Instruction& instr, const FormatVersion* format) {
+    if (instr.mnemonic.rfind("CallBuiltin", 0) != 0 || instr.operands.size() < 2 || !format) return false;
+    const char* name = format->builtinName(instr.operands[1].u32);
+    const std::string builtin = name ? name : "";
+    return builtin == "HermesBuiltin.throwTypeError" || builtin == "HermesBuiltin.throwReferenceError";
+}
+
 static bool isFullSwitch(const Instruction& instr) {
     return instr.operands.size() >= 5;
 }
@@ -58,9 +68,14 @@ CFGData buildCFG(
     std::unordered_set<uint32_t> leaders;
     leaders.insert(instrs[0].offset);
 
+    const FormatVersion* format = formatForVersion(version);
+    std::unordered_set<uint32_t> targets;
+    for (const auto& eh : handlers) targets.insert(eh.target);
+
     for (uint32_t i = 0; i < instrs.size() && table; i++) {
         const Instruction& instr = instrs[i];
         const OpcodeInfo& info = table[instr.opcode];
+        if (targets.count(instr.offset)) leaders.insert(instr.offset);
         if (!info.mnemonic || info.jumpKind == JumpKind::None) continue;
 
         // SaveGenerator does not end its block (it falls through to the Ret
@@ -144,7 +159,7 @@ CFGData buildCFG(
 
             case JumpKind::None:
             case JumpKind::GeneratorSave:  // a resume point right after it splits the block
-                if (hasNext)
+                if (hasNext && !alwaysThrows(last, format))
                     addEdge(b, cfg.blocks[b + 1].startOffset, EdgeKind::FallThrough);
                 break;
 
@@ -200,7 +215,11 @@ CFGData buildCFG(
                 addEdge(b, jumpTarget(instr), EdgeKind::GeneratorResume);
         }
 
-    // ---- 5. Back-edges ------------------------------------------------------
+    markLoops(cfg);
+    return cfg;
+}
+
+void markLoops(CFGData& cfg) {
     enum class Color : uint8_t { White, Gray, Black };
     std::vector<Color> color(cfg.blocks.size(), Color::White);
 
@@ -219,8 +238,6 @@ CFGData buildCFG(
     };
 
     dfs(cfg.entryId);
-
-    return cfg;
 }
 
 } // namespace hbc
