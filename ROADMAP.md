@@ -57,6 +57,8 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
 
 ## Decompiler
 
+How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompiler.md).
+
 - **[done]** `B48` general natural-loop reconstruction from CFG back-edges:
   `while`/`for`/`do-while` with the test on top or at the latch, plus
   `break`/`continue` and nesting. Previously only self-loops and top-test
@@ -82,14 +84,13 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   `.next()` (`r = yield v`); a generator that runs code on `.return()` (`finally`)
   gets it as a flag, `[r, returning] = yield v`, instead of a `finally` block;
   `for (k in o)` from `GetPNameList`/`GetNextPName` (a loop whose header also merges registers falls back to an explicit key list).
-  On v98/v99 generators are state machines over a plain step function: they are
-  written as such, with the iterator object around them, and the ones with jumps
-  into a loop stay unstructured. `for (x of o)` from
+  `for (x of o)` from
   `IteratorBegin`/`IteratorNext`/`IteratorClose`; array destructuring, and the
   loops that don't fit, spell out the iterator calls. Async functions:
   `async function` and `await`, with the functions Hermes makes of one put back
   together. On v98/v99 the state machine that generators and async functions are
-  compiled to is undone first (`core/src/decompiler/step_generator.cpp`).
+  compiled to is undone first (`core/src/decompiler/step_generator.cpp`); one that
+  isn't understood is written as the state machine it is.
   `yield*`, a loop in the bytecode, is recognised on every version.
   Remaining: `[a, b] = o` sugar, `for-of` inside v98/v99 generators, and a tagged
   template in a `finally`: Hermes compiles the `finally` once per way out, and each

@@ -35,11 +35,13 @@ file round-trips byte for byte.
 - **Parser**: header, string table (UTF-16 and overflow entries included),
   function table (overflow headers and shared bytecode bodies included),
   literal buffers, exception handlers, debug info, function source table.
-- **Disassembler** with per-version opcode tables (94, 95, 96, 98).
+- **Disassembler** with per-version opcode tables (94, 95, 96, 98, 99).
 - **Control-flow graph** with DOT export, call graph, string cross-references,
   Metro module recovery.
-- **Decompiler** from the CFG to readable JavaScript: if/else, loops,
-  try/catch, closures, array and object literals. Deterministic, no AI.
+- **Decompiler** from the CFG to JavaScript that can be run: control flow,
+  closures, generators, async functions, destructuring, spread and, on v98/v99,
+  classes. Deterministic, no AI. Tested by running its output against the
+  original on the Hermes VM. See [`doc/decompiler.md`](doc/decompiler.md).
 - **Structural patcher**: edit a function body, change string and literal
   values, add a function. Branch relaxation, exception-handler relocation,
   overflow function headers, byte-identical round-trip.
@@ -52,6 +54,7 @@ file round-trips byte for byte.
 | **96** | Primary target. What shipping React Native apps use: RN 0.73 to 0.83, and RN 0.84+ with Hermes V1 disabled. |
 | 94, 95 | Validated. The format is identical to 96, only the opcode tables differ. |
 | **98** | Static Hermes (Hermes V1), the default from RN 0.84. A separate wire format (12-byte function headers, object shape table, renumbered opcodes); parsed, round-tripped and patched like 96. |
+| 99 | Static Hermes, a small delta over 98. No React Native stable release emits it by default. |
 
 Per-version differences are handled by a `FormatVersion` module selected at
 runtime (like the opcode tables), not by inline version branches. Format notes
@@ -361,9 +364,9 @@ Some tests also use real bundles under `seeder/real-apps/`.
 
 Many tests patch a file and run it on the Hermes VM to check its output. They
 need a `hermes` binary on your `PATH` (HBC 96), and for the multi-version tests
-a binary per version: `$HERMES94` / `$HERMES95` / `$HERMES98`, or
-`~/.local/share/hermit/hermes/hermes{94,95,98}`. Tests whose VM is not
-available are skipped. (HBC 98 is built from the Static Hermes `static_h` branch;
+a binary per version: `$HERMES94` / `$HERMES95` / `$HERMES98` / `$HERMES99`, or
+`~/.local/share/hermit/hermes/hermes{94,95,98,99}`. Tests whose VM is not
+available are skipped. (HBC 98 and 99 are built from the Static Hermes `static_h` branch;
 see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md).)
 
 ## Project layout
@@ -376,10 +379,13 @@ see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md)
 | `packaging/` | Distribution: PyPI (`pyproject.toml` + `packaging/pypi/`), Homebrew formula, `nfpm` Debian config, PyInstaller `build-release.sh`. |
 | `seeder/` | Corpus generation: samples compiled with the Hermes compiler. |
 | `tests/` | Catch2 unit tests (`unit/`), pytest integration tests (`integration/`) and the decompiler fuzzer (`fuzz/`). |
-| `doc/` | HBC format notes. |
+| `doc/` | HBC format notes, the [decompiler](doc/decompiler.md), the [Python API](doc/python-api.md). |
 
 ## Limitations
 
+- Decompiled code keeps the registers of the VM as variables. What can't be turned
+  into JavaScript is marked in the output; see the
+  [known limits](doc/decompiler.md#known-limits).
 - Object-literal *resize* on v94-96 rewrites inline operands; on v98 it appends a
   new object shape entry. Both are supported, but editing the *keys* of an
   existing shared shape is not.

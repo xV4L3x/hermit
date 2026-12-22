@@ -46,7 +46,7 @@ Function and module identifiers are indices: `func_N` is `functions()[N]`,
 | `string_entries()` | `list[StringEntry]` | raw per-string metadata |
 | `disasm(func_index)` | `list[Instruction]` | decoded instructions of one function |
 | `cfg(func_index)` | `CFGData` | basic blocks + edges |
-| `decompile(func_index, nested=False)` | `str` | deterministic JavaScript; `nested=True` writes closures in place and declares every variable |
+| `decompile(func_index, nested=False)` | `str` | deterministic JavaScript; `nested=True` writes closures in place and declares every variable (see [decompiler.md](decompiler.md)) |
 
 ### Metro modules
 

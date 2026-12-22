@@ -1,0 +1,204 @@
+# The decompiler
+
+hermit turns the bytecode of a function into JavaScript. The result is
+deterministic and works at register level: it keeps the registers of the VM
+(`r0`, `r1`, ...) as variables, so each line can be traced back to the
+instructions it comes from. The aim is that **the output behaves like the
+bytecode**. Readability comes second, and is still limited.
+
+- [Usage](#usage)
+- [What is reconstructed](#what-is-reconstructed)
+- [Reading the output](#reading-the-output)
+- [How it works](#how-it-works)
+- [Fidelity to the VM](#fidelity-to-the-vm)
+- [Known limits](#known-limits)
+- [How it is tested](#how-it-is-tested)
+- [Adding a construct](#adding-a-construct)
+
+## Usage
+
+In the REPL:
+
+```
+decompile func:<N|name> [--nested]
+decompile module:<id>
+decompile all [--output=<dir>]
+```
+
+In Python: `HBCFile.decompile(func_index, nested=False)`.
+
+| Mode | Inner functions | Variables | Use |
+|---|---|---|---|
+| default | named, not shown | not declared | reading one function |
+| nested | written in place | registers and captured variables declared | running the code, or reading a function with its closures |
+
+Nested output can be run when it starts from the outermost function involved. A
+function decompiled on its own still refers to the captured variables of the
+functions around it (`f0_slot2` is slot 2 of the environment of function 0).
+
+This source, compiled for HBC 99 with `-O`:
+
+```js
+async function ping(url) { try { return await send(url); } catch (e) { return null; } }
+```
+
+gives, in nested mode:
+
+```js
+const ping = async function(param_0) {
+  var r0, r8, r9, r11, r12, r23;
+  try {
+    r9 = globalThis;
+    r8 = undefined;
+    r12 = param_0;
+    // line 1
+    r11 = globalThis.send;
+    r12 = send(r12);
+    r0 = await r12;
+    // line 1
+    return r0;
+  } catch (caught) {
+    r11 = caught;
+    r11 = null;
+    // line 1
+    return r11;
+  }
+}
+```
+
+## What is reconstructed
+
+On every supported version (94, 95, 96, 98, 99) unless noted.
+
+| Construct | Written as |
+|---|---|
+| Branches and loops | `if`/`else`, `while`, `do`/`while`, labelled `break` and `continue` |
+| `switch` with a jump table | `switch`, fall-through included; over integers, and over strings on v98/v99 |
+| Exceptions | `try`/`catch`; a `finally` appears once per way out, as Hermes compiles it |
+| `for (k in o)`, `for (x of o)` | the same loops |
+| Array destructuring | the iterator calls, spelled out |
+| Calls | `o.m(a)`, `f(a)`, or `f.call(o, a)` when `this` is something else |
+| `new`, closures, arrows, methods | the same; closures keep their `name` and whether `new` accepts them |
+| Default and rest parameters | `param_1 = undefined`, `...param_2`, so that `length` is right |
+| Spread | `[x, ...a]`, `f(...a)`, `new C(...a)`, `{...o}` |
+| Accessors and computed keys | `Object.defineProperty` |
+| Generators | `function*`, `yield`, `yield*` |
+| Async functions | `async function`, `await` |
+| Classes (v98/v99) | `class A extends B`, `super(...)`, fields, static blocks, private names |
+| Regular expressions, BigInt, `**` | the same |
+| Tagged templates | the strings object, then the call of the tag with it |
+
+Compilers for v94-v96 have no native classes: bundles for those versions contain
+the functions that Babel makes of a class, and that is what hermit shows.
+
+## Reading the output
+
+- `param_N` is parameter N, `rN` a register, `fF_slotS` a captured variable: slot
+  S of the environment of function F.
+- `// line N` comes from the debug info, when there is any.
+- `// func[N] name` after an inner function is its index, for `disasm func:<N>`.
+- **A comment with an instruction in it, `/* JmpTrue ... */`, or `// unstructured
+  region`, marks code that could not be turned into JavaScript.** That function
+  is incomplete and must not be run. Read its disassembly instead.
+- In a generator, `[r1, r2] = yield v` also takes whether the caller used
+  `.return()`. It appears where the source had a `finally`, whose code runs then.
+- A private name `#p` becomes a small class that adds, reads and tests the field:
+  `r3.get(o)` is `o.#p`, `r3.has(o)` is `#p in o`, `new r3(o, v)` adds it.
+- A class contains its constructor. Its methods and fields are defined on it by
+  the lines that follow, as in the bytecode.
+
+## How it works
+
+1. **Control-flow graph** (`core/src/analysis`): basic blocks, with the edges to
+   exception handlers.
+2. **Generators and async functions of v98/v99**
+   (`decompiler/step_generator.cpp`). Up to v96 the VM itself suspends a
+   generator. Static Hermes compiles it to a plain state machine instead: a
+   function called at each step, with a switch on a hidden variable. The
+   decompiler follows that variable, whose values are constants, and connects each
+   `yield` to the code that runs after it, which gives the graph an older version
+   would have. `yield*`, a loop in the bytecode of every version, is then folded
+   back into one instruction. If anything isn't understood, the function is left
+   as it is.
+3. **Values and environments** (`analysis/values.cpp`, `environments.cpp`): what
+   each register holds, and which captured variable each access means.
+4. **Annotations** (`decompiler/local_facts.cpp`): facts about single
+   instructions, such as "this call takes `this` from the object the method was
+   read from", "this array is a spread argument", "this copy is not needed".
+5. **Structuring** (`Structurer` in `decompiler/decompiler.cpp`): the graph
+   becomes nested statements, using its dominator tree.
+6. **Emission** (`emitExpression`): each instruction becomes a line of text.
+
+Differences between versions belong in the `FormatVersion` modules or in the
+opcode tables, not in `if (version >= 98)` checks.
+
+## Fidelity to the VM
+
+The decompiled code follows what the VM does with the bytecode, with one
+exception on v98. Two cases where
+the VM and the language disagree:
+
+- `super.x = v` that can't store does not always throw. The language wants a
+  `TypeError`; Hermes ignores the store when `this` already has a read-only `x`
+  or an accessor `x`, or is a primitive. The output does the same, which is why
+  the condition written for it is long.
+- On v98, a static field with the name of a static method is not made enumerable
+  by the VM. The output defines it as enumerable, as the language says and v99
+  does.
+
+The text of some error messages also differs, since it depends on how a call is
+written. The type of the error doesn't.
+
+## Known limits
+
+- **`for-of` inside a generator of v98/v99** can stay unstructured.
+- **`this` read before `super()`** should throw a `ReferenceError`; the output
+  doesn't check it.
+- **A tagged template in a `finally`** gets one strings object per copy of the
+  `finally`, where the source has a single one.
+- **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
+  has a `call` property of its own.
+- Destructuring and object rest are spelled out rather than written as
+  `[a, b] = o` and `{a, ...rest} = o`.
+- Expressions are not joined together: there is one assignment per instruction.
+
+`ROADMAP.md` lists what is planned about them.
+
+## How it is tested
+
+Comparing text can't show that a branch was lost, so the tests **run** the
+decompiled code: each sample is compiled, decompiled, and both forms are run on
+the Hermes VM of that version. Results, and the order of side effects, must match.
+
+| Where | What |
+|---|---|
+| `tests/integration/decompiler/test_language.py` | one small program per construct of the language |
+| `tests/integration/decompiler/test_decompiled_semantics.py` | the hard cases: iterators that throw, `return` out of loops, accessors that log, classes |
+| `tests/fuzz/decompiler_fuzz.py` | random programs; not part of the pytest suite |
+
+`UNSUPPORTED` in `test_language.py` lists what doesn't work yet. Those tests are
+expected to fail, and one that starts to pass must be taken off the list.
+
+Run the fuzzer after any change to the decompiler, on seeds not used before:
+
+```bash
+.venv/bin/python tests/fuzz/decompiler_fuzz.py -n 500           # every version, random seed
+.venv/bin/python tests/fuzz/decompiler_fuzz.py -v 99 --opt O --seed 7 --index 59   # one program
+```
+
+`WRONG` means a difference between the two runs. `not compared` counts the
+programs that hermit itself marks as incomplete, and `original not runnable` those
+that the VM can't run in the first place. A `WRONG` program can also be a bug of
+Hermes: check what Node does with the source before changing the decompiler.
+
+## Adding a construct
+
+1. Compile a small sample with `-O` and with `-O0`, on every version that has the
+   construct, and read the disassembly: the shapes often differ.
+2. Look up the instructions in the Hermes source for that version. The behaviour
+   in the corner cases is in the interpreter, not in the name of the opcode.
+3. Add the sample to `test_language.py`, then the hard cases to
+   `test_decompiled_semantics.py`.
+4. Teach the fuzzer to generate the construct, and run several seeds before
+   committing.
+5. Update the tables on this page and `ROADMAP.md`.
