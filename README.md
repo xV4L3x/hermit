@@ -375,7 +375,7 @@ see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md)
 | `cli/` | Python REPL (`repl.py`), project state (`project.py`), output formatting, and the editors in `editor/`. |
 | `packaging/` | Distribution: PyPI (`pyproject.toml` + `packaging/pypi/`), Homebrew formula, `nfpm` Debian config, PyInstaller `build-release.sh`. |
 | `seeder/` | Corpus generation: samples compiled with the Hermes compiler. |
-| `tests/` | Catch2 unit tests (`unit/`) and pytest integration tests (`integration/`). |
+| `tests/` | Catch2 unit tests (`unit/`), pytest integration tests (`integration/`) and the decompiler fuzzer (`fuzz/`). |
 | `doc/` | HBC format notes. |
 
 ## Limitations

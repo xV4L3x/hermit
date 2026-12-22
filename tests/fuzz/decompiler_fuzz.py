@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Differential fuzzer for the decompiler.
+
+Generates random JS functions, compiles them, decompiles the bytecode and runs
+both forms on the Hermes VM of that version: the results and the log of side
+effects must be equal. Not part of the pytest suite.
+
+    .venv/bin/python tests/fuzz/decompiler_fuzz.py                  # every version
+    .venv/bin/python tests/fuzz/decompiler_fuzz.py -v 94 -n 2000 --seed 7
+    .venv/bin/python tests/fuzz/decompiler_fuzz.py -v 94 --opt O0 --seed 7 --index 59
+
+A program depends only on the seed and its index, so the last form reproduces
+one failure and prints both sources. Exit status: 0 if all agree, 1 if some
+differ, 2 if nothing could run.
+"""
+
+import argparse
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+try:
+    import _libhbc
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "build" / "bindings"))
+    import _libhbc
+
+VERSIONS = [94, 95, 96, 98, 99]
+OPTS = ["O", "O0"]
+BATCH = 50      # programs per VM run
+TIMEOUT = 20    # seconds per VM run
+
+# Shared by both forms. `tick` bounds every loop. Hermes words the error for a
+# value that isn't iterable in two ways, so J makes them equal before cutting.
+PRELUDE = r"""
+var HermesBuiltin = {arraySpread: function (to, from, i) { for (var x of from) to[i++] = x; return i; }};
+var steps = 0;
+function tick() { if (++steps > 25) throw new Error('fuel'); }
+function same(s) { return s.replace(/iterator method is not callable|undefined is not a function/g, 'NOT-ITERABLE'); }
+function J(v) {
+  try {
+    var s = JSON.stringify(v);
+    return s === undefined ? same(String(v)).slice(0, 80) : same(s).slice(0, 300);
+  } catch (e) { return 'cyc'; }
+}
+function P(a, b) { this.a = a; this.b = b; }
+P.prototype.sum = function (c) { return J(this.a) + J(this.b) + J(c); };
+var fn = function () {
+  return J(Array.prototype.slice.call(arguments)) + (this === undefined || this === globalThis ? 'g' : J(this));
+};
+// Logs what the engine calls. mode: 1 = return() throws, 2 = the third next()
+// throws, 3 = no return().
+function It(log, values, mode) {
+  var it = {};
+  it[Symbol.iterator] = function () {
+    log.push('I');
+    var i = 0, r = {next: function () {
+      log.push('n');
+      if (mode === 2 && i === 2) throw new Error('nx');
+      return i < values.length ? {value: values[i++], done: false} : {value: 9, done: true};
+    }};
+    if (mode !== 3) r.return = function () { log.push('r'); if (mode === 1) throw new Error('rt'); return {}; };
+    return r;
+  };
+  return it;
+}
+function check(name, f) {
+  print(name + ' ' + [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
+    steps = 0;
+    try {
+      var r = f(a[0], a[1], 9);
+      if (!r || !r.next) return String(r);
+      var out = [], x = r.next();
+      while (!x.done && out.length < 20) { out.push(J(x.value)); x = r.next(out.length); }
+      return out.join('~') + x.value + J(Object.keys(x));
+    } catch (e) { return 'THROW ' + same(String(e.message)); }
+  }).join(' ; ').replace(/[\r\n]/g, ' '));
+}
+"""
+
+
+class Generator:
+    """One random function `t<index>(a, b)`, maybe a generator."""
+
+    def __init__(self, seed, index):
+        self.rnd = random.Random(f"{seed}/{index}")
+        self.index = index
+        self.count = 0  # suffix of the names declared so far
+        self.in_generator = self.rnd.random() < .15
+
+    def function(self):
+        star = "*" if self.in_generator else ""
+        body = " ".join(self.statement(["a", "b", "c", "d"]) for _ in range(self.rnd.randint(2, 5)))
+        return (f"function{star} t{self.index}(a, b) {{ var c = 1, d = 'q', log = [], o2 = {{k: 1, z: 2}}; "
+                "var o = {v: 7, m: function (x, y) { return J([this.v, x, y, arguments.length]); }}; "
+                f"{body} return J([log, a, b, c, d]); }}")
+
+    def expr(self, names, depth=0):
+        rnd = self.rnd
+        k = rnd.random()
+
+        def sub():
+            return self.expr(names, depth + 1)
+
+        def args(most):
+            return ", ".join(sub() for _ in range(rnd.randint(0, most)))
+
+        if k < .35 or depth > 2:
+            return rnd.choice(names)
+        if k < .45:
+            return str(rnd.randint(0, 9))
+        if k < .50:
+            return rnd.choice(["'x'", "'ab'", "null", "undefined", "true"])
+        if k < .60:
+            return f"({sub()} {rnd.choice(['+', '-', '*', '===', '<'])} {sub()})"
+        if k < .66:
+            return f"o.m({args(5)})"
+        if k < .70:
+            return f"fn({args(6)})"
+        if k < .74:
+            return f"new P({args(3)}).sum(({sub()}))"
+        if k < .78:
+            return f"J({{k: {sub()}, z: [1, {sub()}, 3], 'a-b': {sub()}, n: 5}})"
+        if k < .81:
+            return f"J([{sub()}, {sub()}])"
+        if k < .84:
+            return "o.v"
+        if k < .87:
+            return f"fn.call({sub()}, {sub()}, {sub()})"
+        if k < .90:
+            return f"('' + {sub()}).slice({rnd.randint(0, 2)}).concat({sub()}, '|')"
+        if k < .93:
+            return f"typeof {sub()}"
+        if k < .97:
+            return f"({sub()} ? {sub()} : {sub()})"
+        return f"(arguments.length + J(arguments[{rnd.randint(0, 3)}]))"
+
+    def block(self, names, depth):
+        return "{ " + " ".join(self.statement(names, depth + 1) for _ in range(self.rnd.randint(1, 3))) + " }"
+
+    def target(self, names):
+        """A variable to assign, for-in keys excluded."""
+        return self.rnd.choice([n for n in names if n[0] != "k"])
+
+    def statement(self, names, depth=0):
+        rnd = self.rnd
+        self.count += 1
+        i = self.count
+        if self.in_generator and rnd.random() < .25:
+            return f"{self.target(names)} = yield {self.expr(names)};"
+        k = rnd.random()
+        if depth > 3 or k < .2:
+            return f"{self.target(names)} = {self.expr(names)};"
+        if depth < 3 and k < .4:
+            return self.iteration(names, depth)
+        if depth < 3 and k < .46:
+            return self.switch(names, depth)
+        k = rnd.random()
+        if k < .16:
+            return f"log.push(J({self.expr(names)}));"
+        if k < .31:
+            other = f" else {self.block(names, depth)}" if rnd.random() < .5 else ""
+            return f"if ({self.expr(names)}) {self.block(names, depth)}{other}"
+        if k < .49:
+            key = f"k{i}"
+            source = rnd.choice(["{k: 1, z: 2, y: 3}", "[4, 5]", "null", "o2", rnd.choice(names)])
+            leave = rnd.choice(["", f"if ({key} === 'z') break;", f"if ({key} === 'k') continue;"])
+            return (f"for (var {key} in {source}) {{ tick(); log.push({key}); {leave} "
+                    f"{self.block(names + [key], depth)} }}")
+        if k < .58:
+            n = f"i{i}"
+            return (f"for (var {n} = 0; {n} < {rnd.randint(1, 3)}; {n}++) "
+                    f"{{ tick(); {self.block(names + [n], depth)} }}")
+        if k < .78:
+            return self.closure(names, depth, i)
+        if k < .87:
+            return (f"try {{ {self.statement(names, depth + 2)} "
+                    f"if ({self.expr(names)}) throw new Error({self.expr(names)}); "
+                    f"{self.statement(names, depth + 2)} }} "
+                    f"catch (e) {{ log.push(e.message); {self.statement(names, depth + 2)} }}")
+        if k < .92:
+            return f"delete o2.{rnd.choice('kzh')}; o2.w = {self.expr(names)}; log.push(J(o2));"
+        if k < .96:
+            return f"o2[{self.expr(names)}] = {self.expr(names)};"
+        return "log.push(J(this === undefined), J(o.m(1)));"
+
+    def closure(self, names, depth, i):
+        rnd = self.rnd
+        outer, self.in_generator = self.in_generator, False
+        params = [f"p{i}", f"q{i}"]
+        body = " ".join(self.statement(names + params, depth + 2) for _ in range(rnd.randint(1, 2)))
+        rest = f"(p{i}, q{i}) {{ tick(); {body} return {self.expr(names + params)}; }}"
+        self.in_generator = outer
+        call = rnd.choice([
+            f"log.push(J(f{i}({self.expr(names)}, {self.expr(names)})));",
+            f"o2 = {{h: f{i}}}; log.push(J(o2.h({self.expr(names)})));",
+            f"log.push(J([1, 2].map(f{i})));",
+            f"log.push(J(f{i}(1)), J(f{i}(2, 3)));"])
+        return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
+
+    def switch(self, names, depth):
+        """Enough cases for a jump table, or for StringSwitchImm on v98+."""
+        rnd = self.rnd
+        strings = rnd.random() < .6
+        cases = []
+        for i in range(rnd.randint(10, 14)):
+            label = f"'{'abxqkzwhvm'[i % 10]}{i if i > 9 else ''}'" if strings else str(i)
+            body = ""
+            if rnd.random() < .8:
+                body = self.statement(names, depth + 2) + (" break;" if rnd.random() < .8 else "")
+            cases.append(f"case {label}: {body}")
+        if rnd.random() < .7:
+            cases.append(f"default: {self.statement(names, depth + 2)}")
+        return f"switch ({self.expr(names)}) {{ {' '.join(cases)} }}"
+
+    def iterable(self, names):
+        if self.rnd.random() < .35:
+            return self.rnd.choice(["[1, 'q', 3]", "'ab'", "[]", "[c, d, 5]"])
+        return f"It(log, [{self.expr(names)}, 2, 'z'], {self.rnd.randint(0, 3)})"
+
+    def iteration(self, names, depth):
+        """Destructuring, spread or for-of over an iterator that logs its calls."""
+        rnd = self.rnd
+        v, w, label = f"v{self.count}x", f"w{self.count}x", f"L{self.count}x"
+        k = rnd.random()
+        if k < .22:
+            pattern = rnd.choice([f"[{v}]", f"[{v}, , {w} = {self.expr(names)}]", f"[{v} = 4, {w}]",
+                                  f"[{v}, ...{w}]", f"[, {v}, [{w}] = 'k']", f"[...{v}]"])
+            shown = f"[{v}, {w}]" if w in pattern else v
+            return f"var {pattern} = {self.iterable(names)}; log.push(J({shown}));"
+        if k < .30:
+            return f"log.push(J([0, ...{self.iterable(names)}, {self.expr(names)}]));"
+        inner = names + [v]
+        loop = (f"{label}: for ({rnd.choice(['var', 'let'])} {v} of {self.iterable(names)}) "
+                f"{{ tick(); log.push(J({v})); {self.leave(inner, w, label, depth)} "
+                f"{self.statement(inner, depth + 1)} {self.leave(inner, w, label, depth)} }}")
+        return loop if rnd.random() < .5 else f"try {{ {loop} }} catch (e) {{ log.push(e.message); }}"
+
+    def leave(self, names, w, label, depth):
+        """A way out of a for-of: each one closes the iterator differently."""
+        rnd = self.rnd
+        k = rnd.random()
+        when = self.expr(names)
+        out = rnd.choice(["break", "continue"])
+        if k < .45:
+            return f"if ({when}) {out};"
+        if k < .55:
+            return f"if ({when}) {{ {self.statement(names, depth + 2)} break; }}"
+        if k < .65:
+            return f"if ({when}) return J([log, {self.expr(names)}]);"
+        if k < .75:
+            return f"if ({when}) throw new Error(J({self.expr(names)}));"
+        if k < .85:
+            nested = names + [w]
+            return (f"for (var {w} of {self.iterable(names)}) {{ tick(); log.push({w}); "
+                    f"if ({self.expr(nested)}) {out} {label}; {self.statement(nested, depth + 2)} }}")
+        if k < .93:
+            return (f"try {{ {self.statement(names, depth + 2)} if ({when}) {out}; }} "
+                    "catch (e) { log.push(e.message); } finally { log.push('f'); }")
+        return ""
+
+
+def find_hermes(version):
+    if version == 96:
+        return shutil.which("hermes")
+    env = os.environ.get(f"HERMES{version}")
+    if env and Path(env).exists():
+        return env
+    path = Path.home() / ".local/share/hermit/hermes" / f"hermes{version}"
+    return str(path) if path.exists() else None
+
+
+def incomplete(code):
+    """What the decompiler itself says it left out, None if nothing."""
+    if "unstructured region" in code:
+        return "unstructured"
+    if "unreachable code" in code:  # its jumps are comments, and never run
+        code = re.sub(r"/\* Jmp\w* ", "", code)
+    m = re.search(r"not resolved|envSlot_|/\* [A-Z]\w*", code)
+    return m.group(0).lstrip("/* ") if m else None
+
+
+def run(exe, opt, sources, path):
+    """{index: output} of `sources` ({index: code}). A batch that fails is rerun
+    one program at a time, so that only the guilty one is lost."""
+    results = {}
+    indices = list(sources)
+    batches = [indices[i:i + BATCH] for i in range(0, len(indices), BATCH)]
+    while batches:
+        batch = batches.pop()
+        path.write_text(PRELUDE + "\n".join(sources[i] for i in batch) + "\n"
+                        + "\n".join(f"check({i}, t{i});" for i in batch), encoding="utf-8")
+        try:
+            r = subprocess.run([exe, f"-{opt}", "-w", str(path)], capture_output=True,
+                               encoding="utf-8", errors="replace", timeout=TIMEOUT)
+            error = None if r.returncode == 0 else f"VM ERROR {r.stderr[:300]}"
+        except subprocess.TimeoutExpired:
+            error = "VM TIMEOUT"
+        if error is None:
+            for line in r.stdout.split("\n"):
+                index, sep, text = line.partition(" ")
+                if sep:
+                    results[int(index)] = text
+        elif len(batch) > 1:
+            batches += [[i] for i in batch]
+        else:
+            results[batch[0]] = error
+    return results
+
+
+def fuzz(version, opt, seed, indices):
+    exe = find_hermes(version)
+    sources = {i: Generator(seed, i).function() for i in indices}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        js, hbc = tmp / "in.js", tmp / "in.hbc"
+        js.write_text("\n".join(sources.values()) + "\n"
+                      + "\n".join(f"globalThis.t{i} = t{i};" for i in sources), encoding="utf-8")
+        subprocess.run([exe, f"-{opt}", "-w", "-emit-binary", "-out", str(hbc), str(js)], check=True)
+        f = _libhbc.HBCFile.open(str(hbc))
+        decompiled = {}
+        for n, function in enumerate(f.functions()):
+            m = re.fullmatch(r"t(\d+)", function.name)
+            if m and int(m[1]) not in decompiled:  # a generator's body has the same name
+                decompiled[int(m[1])] = f.decompile(n, nested=True)
+        left_out = {i: why for i, code in decompiled.items() if (why := incomplete(code))}
+        expected = run(exe, opt, {i: s for i, s in sources.items() if i not in left_out}, tmp / "original.js")
+        no_reference = [i for i, out in expected.items() if out.startswith("VM ")]
+        for i in no_reference:
+            del expected[i]
+        # Always -O0: the optimizer of Hermes 94/95 miscompiles some decompiled code.
+        actual = run(exe, "O0", {i: decompiled[i] for i in expected if i in decompiled}, tmp / "decompiled.js")
+    wrong = [(i, out, actual.get(i, "MISSING")) for i, out in sorted(expected.items()) if actual.get(i) != out]
+    return {"version": version, "opt": opt, "equal": len(expected) - len(wrong), "wrong": wrong,
+            "left_out": Counter(left_out.values()), "no_reference": len(no_reference),
+            "sources": sources, "decompiled": decompiled}
+
+
+def excerpt(a, b):
+    """Both outputs around the first difference."""
+    n = len(os.path.commonprefix([a, b]))
+    return "\n".join(f"      {name} {s[max(0, n - 40):n + 80]!r}" for name, s in (("original  ", a), ("decompiled", b)))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Differential fuzzer for the decompiler.")
+    ap.add_argument("-v", "--version", type=int, action="append", choices=VERSIONS, help="HBC version (repeatable)")
+    ap.add_argument("--opt", action="append", choices=OPTS, help="how the sample is compiled (repeatable)")
+    ap.add_argument("-n", type=int, default=400, help="programs per version and level (default 400)")
+    ap.add_argument("--seed", type=int, help="default: random, printed")
+    ap.add_argument("--index", type=int, help="run this program only, and print it")
+    ap.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    args = ap.parse_args()
+    seed = args.seed if args.seed is not None else random.randrange(10**6)
+    indices = range(args.n) if args.index is None else [args.index]
+
+    targets = []
+    for version in args.version or VERSIONS:
+        if find_hermes(version):
+            targets += [(version, opt) for opt in args.opt or OPTS]
+        else:
+            print(f"v{version}: skipped, no Hermes VM")
+    if not targets:
+        return 2
+    print(f"seed {seed}", flush=True)
+    failed = False
+    with ProcessPoolExecutor(args.jobs) as pool:
+        for job in [pool.submit(fuzz, version, opt, seed, indices) for version, opt in targets]:
+            r = job.result()
+            name = f"-v {r['version']} --opt {r['opt']}"
+            notes = "".join(f", {n} not compared ({why})" for why, n in r["left_out"].most_common())
+            if r["no_reference"]:
+                notes += f", {r['no_reference']} original not runnable"
+            print(f"v{r['version']} -{r['opt']}: {r['equal']} equal, {len(r['wrong'])} WRONG{notes}", flush=True)
+            failed |= bool(r["wrong"])
+            for i, expected, actual in r["wrong"][:5]:
+                print(f"   {name} --seed {seed} --index {i}\n{excerpt(expected, actual)}")
+            if args.index is not None:
+                print(r["sources"][args.index], r["decompiled"].get(args.index, "not found"), sep="\n\n")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
