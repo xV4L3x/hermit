@@ -26,6 +26,10 @@ from cli.editor.common import (
     INCOMPLETE_MARK_STYLE, INFO_STYLE, MNEMONIC_STYLE, SEL_STYLE,
     bind_abort, bind_exit_prompt, fmt_num, run_screen, strip_kind_suffix, view_height,
 )
+# Re-exported for existing callers.
+from cli.editor.encoder import (  # noqa: F401
+    assemble_committed_function, encode_committed_lines,
+)
 
 _T = _libhbc.OperandType
 
@@ -536,145 +540,6 @@ def _parse_operand(raw: str, slot: _Slot, strings: list) -> object:
     if rng and not (rng[0] <= n <= rng[1]):
         raise _EditError(f"out of range for {_OP_KIND_NAME.get(t, t)} ({rng[0]}–{rng[1]})")
     return n
-
-
-# Commit buffer -> bytes
-
-def encode_committed_lines(state: "EditorState") -> dict[int, bytes]:
-    """Re-encodes the modified lines, keyed by ABSOLUTE file offset
-    (`func.offset + line.offset`). Each result must have exactly the length of
-    the original instruction.
-
-    Raises `ValueError` for an unknown opcode, `SwitchImm` (its jump table
-    isn't relocated), empty slots, or an encoded length different from the original."""
-    if state.version is None:
-        raise ValueError("HBC version unknown to the editor - cannot encode")
-
-    base = state.func.offset
-    out: dict[int, bytes] = {}
-    for i in state.nav_indices:
-        ln = state.lines[i]
-        if not ln.dirty:
-            continue
-        if not ln.complete:
-            raise ValueError(
-                f"line @{ln.offset:#06x} incomplete - fill it in or press R to restore it")
-
-        desc = state.op_by_mn.get(ln.mnemonic)
-        if desc is None:
-            raise ValueError(f"line @{ln.offset:#06x}: unknown opcode {ln.mnemonic!r}")
-        if desc.jump_kind == "Switch":
-            raise ValueError(
-                f"line @{ln.offset:#06x}: editing SwitchImm is not supported "
-                f"(the attached jump table is not relocated)")
-
-        orig_types = [t for (t, _v, _r) in ln.orig[2]]
-        expected = 1 + sum(_libhbc.operand_size(t) for t in orig_types)
-
-        enc = _libhbc.encode_instruction(
-            state.version, ln.opcode, [s.value for s in ln.slots])
-
-        if len(enc) != expected:
-            raise ValueError(
-                f"line @{ln.offset:#06x}: encoded {len(enc)} B ≠ expected {expected} B "
-                f"- the edit is not same-size")
-
-        out[base + ln.offset] = enc
-    return out
-
-
-# Structural commit -> Module (insert / delete)
-
-_REG_TYPES = (_T.Reg8, _T.Reg32)
-
-
-def assemble_committed_function(state: "EditorState"):
-    """The buffer (inserts and deletes included) as the AsmInstr list for
-    `Module.set_function_body`: `(func_idx, asm_instrs, frame_size, warnings, edit_all)`,
-    where `warnings` are non-blocking.
-
-    Raises `ValueError` for incomplete lines, unknown opcodes, SwitchImm, an
-    inserted jump with no target, the target of a deleted jump, a deleted
-    exception handler boundary, or a frameSize bump on a function with an
-    exception handler."""
-    if state.version is None:
-        raise ValueError("HBC version unknown to the editor")
-
-    nav = [state.lines[i] for i in state.nav_indices]
-    warnings: list[str] = []
-
-    # ORIGINAL byte offset -> index in nav, to resolve existing jump targets.
-    byte_to_idx = {ln.offset: k for k, ln in enumerate(nav) if ln.offset is not None}
-
-    # A deleted instruction must not be an exception handler boundary.
-    if state.func.hasExceptionHandler:
-        surviving = set(byte_to_idx)
-        deleted = {o for o in state._orig_offsets if o is not None} - surviving
-        if deleted:
-            eh_bounds: set[int] = set()
-            for e in state.func.exceptionHandlers:
-                eh_bounds |= {e.start, e.end, e.target}
-            bad = sorted(deleted & eh_bounds)
-            if bad:
-                raise ValueError(
-                    "deleted an instruction that is an exception handler boundary "
-                    f"(offset {[hex(b) for b in bad]}) - move the try/catch first")
-
-    max_reg = -1
-    asm = []
-    for k, ln in enumerate(nav):
-        if not ln.complete:
-            raise ValueError(f"line {k}: incomplete instruction - fill it in or cancel")
-        desc = state.op_by_mn.get(ln.mnemonic)
-        if desc is None:
-            raise ValueError(f"line {k}: unknown opcode {ln.mnemonic!r}")
-        if desc.jump_kind == "Switch":
-            raise ValueError(f"line {k}: SwitchImm not supported")
-
-        operands = [float(s.value) for s in ln.slots]
-
-        jt, ap = -1, -1
-        if desc.jump_kind in ("Unconditional", "Conditional"):
-            ap = 0
-            if ln.inserted:
-                if ln.jump_target is None:
-                    raise ValueError(f"line {k}: inserted jump has no target (press Enter on the Addr operand)")
-                jt = int(ln.jump_target)
-            else:
-                orig_addr = ln.orig[2][0][1]        # original displacement
-                tgt_byte = ln.offset + int(orig_addr)
-                if tgt_byte not in byte_to_idx:
-                    raise ValueError(
-                        f"line {k}: the jump target ({tgt_byte:#x}) was "
-                        f"deleted or is no longer aligned to an instruction")
-                jt = byte_to_idx[tgt_byte]
-
-        for s in ln.slots:
-            if s.type in _REG_TYPES and s.value is not None:
-                max_reg = max(max_reg, int(s.value))
-
-        asm.append((ln.opcode, operands, jt, ap,
-                    -1 if ln.offset is None else int(ln.offset)))
-
-    frame_size = max(state.func.frameSize, max_reg + 1)
-    if frame_size > 127 and not getattr(state.func, "overflowed", False):
-        raise ValueError(f"frameSize {frame_size} > 127 (7-bit field) - "
-                         f"the function would need to become overflowed (not supported)")
-    if frame_size > state.func.frameSize and state.func.hasExceptionHandler:
-        raise ValueError(
-            "the inserted instruction would use a new register, but the function has "
-            "an exception handler - use only registers < {} (frameSize bump is not "
-            "safe with EH)".format(state.func.frameSize))
-
-    # soft warning: the last instruction is not a terminator
-    if nav:
-        last = state.op_by_mn.get(nav[-1].mnemonic)
-        if last is not None and last.jump_kind not in ("Return", "Throw"):
-            warnings.append(
-                f"the last instruction ({nav[-1].mnemonic}) is not Ret/Throw - "
-                f"the function might execute past the end of the bytecode")
-
-    return state.func.index, asm, frame_size, warnings, bool(getattr(state, "edit_all", False))
 
 
 # Rendering

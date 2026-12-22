@@ -26,57 +26,10 @@ from cli.editor.common import (
 )
 
 
-class _StrEditError(Exception):
-    pass
-
-
-def _encode_for_entry(value: str, entry, *, same_length: bool) -> bytes:
-    """`value` encoded for `entry`: ASCII on an 8-bit entry, UTF-16LE (BMP
-    only) on a UTF-16 one. With `same_length` the byte length must also match
-    the entry's."""
-    if value == "":
-        raise _StrEditError(
-            "empty value - the same-length edit does not delete the string "
-            "(length change needs relocation)" if same_length
-            else "empty value - the relocation path does not delete the string")
-
-    if getattr(entry, "is_utf16", False):
-        for ch in value:
-            cp = ord(ch)
-            if 0xD800 <= cp <= 0xDFFF:
-                raise _StrEditError(
-                    "isolated surrogate not allowed (BMP only on same-length edits)"
-                    if same_length else "isolated surrogate not allowed (BMP only)")
-            if cp > 0xFFFF:
-                raise _StrEditError(
-                    f"code point U+{cp:04X} outside the BMP (non-BMP / UTF-16 4B needs relocation)"
-                    if same_length
-                    else f"code point U+{cp:04X} outside the BMP (non-BMP not yet supported)")
-        enc = value.encode("utf-16-le")
-    else:
-        try:
-            enc = value.encode("ascii")
-        except UnicodeEncodeError:
-            raise _StrEditError(
-                "non-ASCII character on an ASCII (8-bit) entry - the entry would have to "
-                "become UTF-16 (not supported)")
-
-    if same_length and len(enc) != entry.byte_length:
-        raise _StrEditError(
-            f"{len(enc)} bytes ≠ {entry.byte_length} original bytes "
-            f"(length change needs relocation)")
-    return enc
-
-
-def encode_string_value(value: str, entry) -> bytes:
-    """Same-length edit: `value` encoded for `entry` (`_libhbc.StringEntry`, or
-    anything with `.is_utf16` / `.byte_length`), with the original byte length."""
-    return _encode_for_entry(value, entry, same_length=True)
-
-
-def encode_string_new_value(value: str, entry) -> bytes:
-    """Relocation path: same encoding as `encode_string_value`, any length."""
-    return _encode_for_entry(value, entry, same_length=False)
+# Re-exported for existing callers.
+from cli.editor.encoder import (  # noqa: F401
+    _StrEditError, encode_new_string, encode_string_new_value, encode_string_value,
+)
 
 
 def encode_string_commit(state: "StringEditState") -> dict:
