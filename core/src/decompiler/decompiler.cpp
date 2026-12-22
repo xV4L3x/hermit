@@ -675,10 +675,16 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "GetByValWithReceiver" && op.size() >= 4)
         return reg(0) + " = Reflect.get(" + reg(1) + ", " + reg(2) + ", " + reg(3) + ");";
     if (mn == "PutByValWithReceiver" && op.size() >= 5) {
-        // As the language says: the VM throws only if the parent refuses the store,
-        // not if the receiver does.
-        const std::string set = "Reflect.set(" + reg(0) + ", " + reg(1) + ", " + reg(2) + ", " + reg(3) + ")";
-        return op[4].u32 ? "if (!" + set + ") throw new TypeError(\"Cannot assign to read-only property\");" : set + ";";
+        auto set = [&](const std::string& receiver) {
+            return "Reflect.set(" + reg(0) + ", " + reg(1) + ", " + reg(2) + ", " + receiver + ")";
+        };
+        if (!op[4].u32) return set(reg(3)) + ";";
+        // The language throws whenever the store fails. The VM doesn't if what refuses
+        // it is a property the receiver already has, or a primitive receiver: it does
+        // if a property can't be added, or if the parent refuses (then so does `{}`).
+        return "if (!" + set(reg(3)) + " && ((Object(" + reg(3) + ") === " + reg(3) +
+               " && !Object.prototype.hasOwnProperty.call(" + reg(3) + ", " + reg(1) + ")) || !" + set("{}") +
+               ")) throw new TypeError(\"Cannot assign to read-only property\");";
     }
     if (mn == "CreatePrivateName" && op.size() >= 2)
         return reg(0) + " = " + privateName(strAt(ctx, op[1].u32)) + ";";

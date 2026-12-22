@@ -305,6 +305,10 @@ function logged(body) {
 }
 """
 CLASS_SAMPLES = {
+    "spread_in_a_constructor": (
+        "var o = {m: function () { return [this === o].concat([].slice.call(arguments)).join(); }}, list = [a, 'z']; "
+        "class Z extends P { constructor() { log.push(o.m(1, undefined, ...list)); super(...list, 3); "
+        "log.push([0, ...list, 9].join(), new P(...list, 5).x, o.m(...list)); } } return new Z().x"),
     "name_len_desc": (
         "class Z { constructor(a,b=1,c){} m(a,b){} static s(){} get g(){return 1} static m2(){} } return "
         "[Z.name,Z.length,Object.getOwnPropertyNames(Z).join(),Object.getOwnPropertyNames(Z.prototype).join(),JSON.stringify(Object.getOwnPropertyDescriptor(Z,'prototype')),Object.keys(Z).join(),Z.prototype.m.name,typeof "
@@ -745,6 +749,31 @@ def test_yield_star_after_a_folded_test(version, tmp_path):
     })(); }); }"""
     code = _check(version, "-O", source, ["0", "1"], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
     assert "yield*" in code and "HermesBuiltin" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_failed_store_through_super(version, opt, tmp_path):
+    """The VM ignores some of the stores that the language says must throw."""
+    source = """function f(parent, own, how) {
+      var kinds = {none: null, data: {value: 1, writable: true, configurable: true}, fixed: {value: 1},
+                   setter: {set(v) {}, configurable: true}, getter: {get() { return 1; }, configurable: true}};
+      function make(kind) { var o = {}; if (kinds[kind]) Object.defineProperty(o, 'k', kinds[kind]); return o; }
+      class K { named(v) { super.k = v; } computed(v, k) { super[k] = v; } }
+      Object.setPrototypeOf(K.prototype, make(parent));
+      return ['named', 'computed'].map(function (method) {
+        var self = how === 'primitive' ? 5 : make(own);
+        if (how === 'frozen') Object.freeze(self);
+        if (how === 'proxy') self = new Proxy(self, {});
+        var result = 'ok';
+        try { K.prototype[method].call(self, 7, 'k'); } catch (e) { result = e.name; }
+        return result + JSON.stringify(Object.getOwnPropertyDescriptor(Object(self), 'k'));
+      });
+    }"""
+    kinds = ["none", "data", "fixed", "setter", "getter"]
+    calls = [f"'{parent}', '{own}', '{how}'" for parent in kinds for own in kinds
+             for how in ("plain", "frozen", "primitive", "proxy")]
+    _check(version, opt, source, calls, tmp_path, nested=True)
 
 
 @pytest.mark.skipif(_hermes(99) is None, reason="no hermes for HBC 99")

@@ -316,6 +316,14 @@ void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersio
     auto reads = [&](const Instruction& i, uint32_t reg) {
         const InstrAnnot* a = annotOf(i);
         if (a && (a->drop || a->isThis)) return false;
+        // A list written as `[a, ...b]` where it is used reads registers that the
+        // instruction itself doesn't.
+        auto inList = [&](const ListText& list) {
+            return list.spread == reg || std::find(list.regs.begin(), list.regs.end(), reg) != list.regs.end();
+        };
+        if (a && a->apply && inList(a->apply->list)) return true;
+        if (a && a->spread && (a->spread->source == reg || a->spread->base == reg ||
+                               (a->spread->list && inList(*a->spread->list)))) return true;
         const std::string& mn = i.mnemonic;
         const int64_t argument = thisReg - static_cast<int64_t>(reg);  // 0: `this`
         if (mn == "CreateThisForSuper") return false;
@@ -336,6 +344,8 @@ void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersio
             bool overwritten = false;
             for (size_t k = start; k < bb->instructions.size() && !overwritten; k++) {
                 if (reads(bb->instructions[k], reg)) return true;
+                // What isn't written out doesn't overwrite anything either.
+                if (const InstrAnnot* a = annotOf(bb->instructions[k]); a && a->drop) continue;
                 const auto w = writtenRegisters(bb->instructions[k]);
                 overwritten = std::find(w.begin(), w.end(), reg) != w.end();
             }

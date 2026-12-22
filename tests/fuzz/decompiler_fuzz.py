@@ -353,7 +353,7 @@ class Generator:
                                    "(() => super.g)()"])
             return self.expr(used if inside else names)
 
-        def body(static=False):
+        def body():
             out = []
             for _ in range(rnd.randint(1, 2)):
                 k = rnd.random()
@@ -362,9 +362,7 @@ class Generator:
                     out.append(rnd.choice([f"this.{p} = {value()};", f"this.{p} += {value()};",
                                            f"log.push({p} in o, {p} in this);", f"log.push(J(o.{p}));",
                                            f"o.{p} = {value()};"]))
-                elif base and k < .4 and not static:
-                    # In a static member `this` can have a setter of that name: the VM
-                    # then ignores the store, and the language throws.
+                elif base and k < .4:
                     out.append(rnd.choice([f"super.x = {value()};", f"super.s = {value()};",
                                            f"super[{self.expr(names)}] = {value()};"]))
                 elif k < .75:
@@ -395,13 +393,13 @@ class Generator:
                 key = free.pop(rnd.randrange(len(free)))
             members.append(static + rnd.choice([
                 f"{key} = {outside(value)};", f"{key};",
-                f"{key}(w) {{ tick(); {body(static)} return {value()}; }}",
-                f"{key}(w) {{ tick(); {body(static)} return {value()}; }}",
-                f"*{key}(w) {{ tick(); {body(static)} yield {value()}; }}",
+                f"{key}(w) {{ tick(); {body()} return {value()}; }}",
+                f"{key}(w) {{ tick(); {body()} return {value()}; }}",
+                f"*{key}(w) {{ tick(); {body()} yield {value()}; }}",
                 f"get {key}() {{ log.push('get'); return {value()}; }}",
-                f"set {key}(w) {{ log.push('set'); {body(static)} }}"]))
+                f"set {key}(w) {{ log.push('set'); {body()} }}"]))
         if rnd.random() < .2:
-            members.append(f"static {{ (() => {{ {outside(lambda: body(True))} }})(); log.push(J(this.s)); }}")  # no `return` in the block itself
+            members.append(f"static {{ (() => {{ {outside(body)} }})(); log.push(J(this.s)); }}")  # no `return` in the block itself
         k = rnd.random()
         if k < .6 and not base:
             leave = rnd.choice(["", "", f"return {self.expr(names)};", f"if ({self.expr(names)}) return o2;"])
