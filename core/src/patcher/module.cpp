@@ -338,8 +338,8 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
     std::vector<Instruction> orig = disassemble(
         bytecodeBlob_.data() + bodyPos, fsRef.origSize, version_, {}, {});
     for (const Instruction& x : orig) {
-        if (x.mnemonic == "SwitchImm")
-            throw std::runtime_error("Module: the function contains SwitchImm - not supported");
+        if (isTableSwitch(x.mnemonic))
+            throw std::runtime_error("Module: the function contains " + x.mnemonic + " - not supported");
         if (x.mnemonic.rfind("SaveGenerator", 0) == 0)
             throw std::runtime_error("Module: the function is a generator (SaveGenerator) - not supported");
         if (x.mnemonic == "???")
@@ -733,7 +733,7 @@ uint32_t Module::add_function(std::vector<AsmInstr> ir, uint32_t frameSize) {
             throw std::runtime_error("Module::add_function: opcode " +
                                      std::to_string(a.opcode) + " unknown");
         if (info.jumpKind == JumpKind::Switch)
-            throw std::runtime_error("Module::add_function: SwitchImm not supported");
+            throw std::runtime_error("Module::add_function: " + std::string(info.mnemonic) + " not supported");
     }
 
     // Raise the caller's frameSize to a safe minimum if it's too small for the

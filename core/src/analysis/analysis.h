@@ -29,6 +29,11 @@ struct EnvModel {
     std::vector<std::vector<EnvAccess>>       accesses;
     std::vector<std::vector<EnvironmentInfo>> environments;
     std::vector<std::optional<EnvKey>>        captured;
+    // Environment -> the one whose slot keeps it alive between calls (the body
+    // scope of a v98+ generator).
+    std::map<EnvKey, EnvKey> keptIn;
+    // (function, offset of a closure instruction) -> environment it captures.
+    std::map<std::pair<uint32_t, uint32_t>, EnvKey> closureEnv;
     std::map<std::pair<EnvKey, uint32_t>, std::vector<EnvSlotUse>> slotUses;
 };
 

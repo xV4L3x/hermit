@@ -101,6 +101,19 @@ public:
     // value buffer on v94-96, the object shape table on v98.
     virtual const char* objValueWordSection()   const = 0;
 
+    // Meaning of tag 6 in the literal buffers: a string with a 1-byte index on
+    // v94-96, `undefined` without a payload from v98 on.
+    virtual bool literalTag6IsUndefined() const = 0;
+
+    // JS name of a CallBuiltin / JmpBuiltinIs target, nullptr if out of range.
+    // `HermesBuiltin.*` are the VM's internal helpers.
+    virtual const char* builtinName(uint32_t id) const = 0;
+
+    // Registers the VM reserves at the end of a caller's frame. The outgoing
+    // `this` sits just below them, the arguments follow downwards
+    // (StackFrameLayout::CallerExtraRegistersAtEnd in the Hermes source).
+    virtual uint32_t callerExtraRegisters() const = 0;
+
     // Operand index of the value-buffer index in a NewObjectWithBuffer[Long]
     // instruction (4 on v94-96, 2 on v98).
     virtual uint32_t objectValueOperandIndex() const = 0;

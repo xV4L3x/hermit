@@ -112,6 +112,23 @@ TEST_CASE("slp: stops at count even in the middle of a run", "[slp]") {
     CHECK(r->size() == 2);
 }
 
+TEST_CASE("slp: tag 6 is a byte string up to v96 and undefined from v98", "[slp]") {
+    // One tag-6 element, then Integer 1.
+    SECTION("v96: the element has a one-byte string index") {
+        auto r = decodeSLP(bytes({0x61, 0x09, 0x71, 1, 0, 0, 0}), 0, 2);
+        REQUIRE(r.has_value());
+        CHECK((*r)[0].tag == SLPTag::ByteString);
+        CHECK((*r)[0].stringIndex == 9);
+        CHECK((*r)[1].integer == 1);
+    }
+    SECTION("v98: the element has no payload") {
+        auto r = decodeSLP(bytes({0x61, 0x71, 1, 0, 0, 0}), 0, 2, true);
+        REQUIRE(r.has_value());
+        CHECK((*r)[0].tag == SLPTag::Undefined);
+        CHECK((*r)[1].integer == 1);
+    }
+}
+
 TEST_CASE("slp: truncated or wrong-offset buffers return nullopt", "[slp]") {
     SECTION("fewer elements than count") {
         CHECK_FALSE(decodeSLP(bytes({0x02}), 0, 3).has_value());

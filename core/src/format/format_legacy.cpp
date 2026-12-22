@@ -6,6 +6,7 @@
 #include "hbc/format_version.h"
 #include "hbc/format.h"
 
+#include <iterator>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,25 @@
 namespace hbc {
 
 namespace {
+
+// CallBuiltin numbering, from include/hermes/FrontEndDefs/Builtins.def at hermes-2023-09-26-RNv0.73.0
+// (the same on HBC 94, 95 and 96).
+static const char* const kBuiltins[] = {
+    "Array.isArray", "Date.UTC", "Date.parse", "JSON.parse", "JSON.stringify", "Math.abs",
+    "Math.acos", "Math.asin", "Math.atan", "Math.atan2", "Math.ceil", "Math.cos", "Math.exp",
+    "Math.floor", "Math.hypot", "Math.imul", "Math.log", "Math.max", "Math.min", "Math.pow",
+    "Math.round", "Math.sin", "Math.sqrt", "Math.tan", "Math.trunc", "Object.create",
+    "Object.defineProperties", "Object.defineProperty", "Object.freeze",
+    "Object.getOwnPropertyDescriptor", "Object.getOwnPropertyNames", "Object.getPrototypeOf",
+    "Object.isExtensible", "Object.isFrozen", "Object.keys", "Object.seal", "String.fromCharCode",
+    "HermesBuiltin.silentSetPrototypeOf", "HermesBuiltin.requireFast",
+    "HermesBuiltin.getTemplateObject", "HermesBuiltin.ensureObject", "HermesBuiltin.getMethod",
+    "HermesBuiltin.throwTypeError", "HermesBuiltin.generatorSetDelegated",
+    "HermesBuiltin.copyDataProperties", "HermesBuiltin.copyRestArgs", "HermesBuiltin.arraySpread",
+    "HermesBuiltin.apply", "HermesBuiltin.exportAll", "HermesBuiltin.exponentiationOperator",
+    "HermesBuiltin.initRegexNamedGroups", "HermesBuiltin.getOriginalNativeErrorConstructor",
+    "HermesBuiltin.spawnAsync",
+};
 
 class FormatLegacy final : public FormatVersion {
 public:
@@ -92,6 +112,11 @@ public:
     const char* objValueBufferSection() const override { return "object value buffer"; }
     const char* objValueWordSection()   const override { return "object value buffer"; }
     uint32_t objectValueOperandIndex()   const override { return 4; }
+    const char* builtinName(uint32_t id) const override {
+        return id < std::size(kBuiltins) ? kBuiltins[id] : nullptr;
+    }
+    bool     literalTag6IsUndefined()    const override { return false; }
+    uint32_t callerExtraRegisters()      const override { return 6; }
     bool     objectLiteralUsesShapeTable() const override { return false; }
 
     void writeFuncHeader(uint8_t* fhBase, uint32_t index,

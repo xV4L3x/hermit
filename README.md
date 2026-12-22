@@ -245,7 +245,7 @@ by index or value (`string:42`, `string:"hello"`), literal sites by index
 | `xrefs string:<value\|N>` | Every instruction that uses a string. |
 | `xrefs func:<N\|name> [--callees]` | Callers of a function (who creates or calls it); `--callees` for what it creates or calls. |
 | `xrefs module:<id> [--callees]` | Modules that include a Metro module (with its position in their dependencyMap); `--callees` for the modules it includes. |
-| `decompile func:<N\|name>` | Decompiled JavaScript. |
+| `decompile func:<N\|name> [--nested]` | Decompiled JavaScript. `--nested` writes inner functions in place and declares every variable, so the output can be run. |
 | `decompile module:<id>` | Decompiled JavaScript of every function of a Metro module in sequence, each under a `[N] name  # module X` header. |
 | `decompile all [--output=<dir>]` | Decompile every function to `.js` files. |
 | `edit func:<N\|name\|new>` | Bytecode editor; `func:new` builds a new function. |

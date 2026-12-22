@@ -19,6 +19,7 @@
 #include "hbc/format_version.h"
 #include "hbc/format_v98.h"
 
+#include <iterator>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -42,6 +43,25 @@ static inline void fillFlags(FuncHeaderFields& r, uint8_t flags) {
     r.hasDebugInfo        = (flags >> 4) & 1;
     r.kind                = (flags >> 6) & 0x3;
 }
+
+// CallBuiltin numbering, from include/hermes/FrontEndDefs/Builtins.def on static_h.
+inline constexpr char* const kBuiltinsV98[] = {
+    "Symbol", "eval", "Array.isArray", "Date.UTC", "Date.parse", "JSON.parse", "JSON.stringify",
+    "Math.abs", "Math.acos", "Math.asin", "Math.atan", "Math.atan2", "Math.ceil", "Math.cos",
+    "Math.exp", "Math.floor", "Math.hypot", "Math.imul", "Math.log", "Math.max", "Math.min",
+    "Math.pow", "Math.round", "Math.sin", "Math.sqrt", "Math.tan", "Math.trunc", "Object.create",
+    "Object.defineProperties", "Object.defineProperty", "Object.freeze",
+    "Object.getOwnPropertyDescriptor", "Object.getOwnPropertyNames", "Object.getPrototypeOf",
+    "Object.isExtensible", "Object.isFrozen", "Object.keys", "Object.seal", "String.fromCharCode",
+    "HermesBuiltin.silentSetPrototypeOf", "HermesBuiltin.requireFast",
+    "HermesBuiltin.getTemplateObject", "HermesBuiltin.ensureObject", "HermesBuiltin.getMethod",
+    "HermesBuiltin.throwTypeError", "HermesBuiltin.throwReferenceError",
+    "HermesBuiltin.copyDataProperties", "HermesBuiltin.copyRestArgs", "HermesBuiltin.arraySpread",
+    "HermesBuiltin.apply", "HermesBuiltin.applyArguments", "HermesBuiltin.applyWithNewTarget",
+    "HermesBuiltin.exportAll", "HermesBuiltin.exponentiationOperator",
+    "HermesBuiltin.initRegexNamedGroups", "Function.prototype.apply", "Function.prototype.call",
+    "HermesBuiltin.spawnAsync", "HermesBuiltin.makeAsyncIterator",
+};
 
 // Small-header word layout (two uint32 words + three bytes + flags):
 //   w1: Offset[0:25] ParamCount[25:30] LoopDepth[30:32]
@@ -128,6 +148,11 @@ public:
     const char* objValueBufferSection() const override { return "literal value buffer"; }
     const char* objValueWordSection()   const override { return "object shape table"; }
     uint32_t objectValueOperandIndex()   const override { return 2; }
+    const char* builtinName(uint32_t id) const override {
+        return id < std::size(kBuiltinsV98) ? kBuiltinsV98[id] : nullptr;
+    }
+    bool     literalTag6IsUndefined() const override { return true; }
+    uint32_t callerExtraRegisters() const override { return 7; }
     bool     objectLiteralUsesShapeTable() const override { return true; }
 
     // The tail header words (segmentID, cjsModuleCount, functionSourceCount,

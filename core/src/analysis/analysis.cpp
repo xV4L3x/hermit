@@ -83,10 +83,11 @@ struct LiteralStringHit {
 };
 
 std::vector<LiteralStringHit> stringsInLiteral(
-    const std::string& buffer, uint32_t offset, uint32_t count, size_t stringCount)
+    const std::string& buffer, uint32_t offset, uint32_t count, size_t stringCount,
+    bool tag6IsUndefined)
 {
     std::vector<LiteralStringHit> hits;
-    auto elems = decodeSLP(buffer, offset, count);
+    auto elems = decodeSLP(buffer, offset, count, tag6IsUndefined);
     if (!elems) return hits;  // truncated or wrong offset: no reference reported
     std::unordered_map<uint32_t, size_t> slot;  // stringIndex -> position in hits
     for (uint32_t i = 0; i < elems->size(); ++i) {
@@ -118,7 +119,9 @@ std::vector<StringXRef> computeStringXrefs(const HBCFile& self) {
         auto key = SegmentKey{&buffer, offset, count};
         auto it = segments.find(key);
         if (it == segments.end())
-            it = segments.emplace(key, stringsInLiteral(buffer, offset, count, strs.size())).first;
+            it = segments.emplace(key, stringsInLiteral(
+                buffer, offset, count, strs.size(),
+                formatForVersion(self.version())->literalTag6IsUndefined())).first;
         return it->second;
     };
     auto addLiteralSites = [&](const LiteralSite& lit, XRefKind kind,
@@ -174,7 +177,9 @@ StringXRef computeStringXref(const HBCFile& self, uint32_t stringIndex) {
         auto key = std::make_tuple(&buffer, offset, count);
         auto it = segments.find(key);
         if (it == segments.end())
-            it = segments.emplace(key, stringsInLiteral(buffer, offset, count, strs.size())).first;
+            it = segments.emplace(key, stringsInLiteral(
+                buffer, offset, count, strs.size(),
+                formatForVersion(self.version())->literalTag6IsUndefined())).first;
         return it->second;
     };
 
@@ -378,7 +383,8 @@ MetroModules computeModules(const HBCFile& self) {
         } else if ((mn == "NewArrayWithBuffer" || mn == "NewArrayWithBufferLong") &&
                    ops.size() >= 4) {
             v.kind = RegValue::Kind::Array;
-            auto elems = decodeSLP(arrBuf, ops[3].u32, ops[2].u32);
+            auto elems = decodeSLP(arrBuf, ops[3].u32, ops[2].u32,
+                                   formatForVersion(self.version())->literalTag6IsUndefined());
             if (!elems) {
                 v.idsKnown = false;
             } else {

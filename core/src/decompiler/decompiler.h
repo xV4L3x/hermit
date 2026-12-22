@@ -4,16 +4,22 @@
 
 #include "hbc/hbc.h"
 
+#include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace hbc {
 
+class FormatVersion;
+
 // What the analyses know about one instruction, in render form (built by
 // HBCFile::decompile() from value_flow(), env_accesses(), resolved_calls()).
 // Empty strings mean "nothing known": the emitter then falls back to the plain
 // register / slot names.
+struct LiteralRef { uint32_t keys = 0, count = 0, values = 0; };  // offsets in the literal buffers
+
 struct InstrAnnot {
     // Per operand: the name of the value a SOURCE register holds (module_2,
     // module_2.AppRegistry, require, exports, dependencyMap[3], func_84, ...).
@@ -21,8 +27,14 @@ struct InstrAnnot {
     std::vector<std::string> operandNames;
     std::string slotName;   // Load/Store*Environment: the resolved slot's name
     std::string loadValue;  // LoadFromEnvironment: the name of the loaded value
-    bool dropThis   = false;  // Call1-4: `this` is undefined -> f(args)
+    bool dropThis   = false;  // `this` is undefined -> f(args)
     bool methodCall = false;  // Call1-4: `this` is the callee's base -> base.m(args)
+    std::optional<uint32_t> methodId;    // string id: the callee is `this`.<methodId>
+    bool selectsNew = false;  // SelectObject after `new`: a plain copy of its result
+    std::optional<uint32_t> newInto;     // Construct: register that gets the new object
+    bool drop       = false;  // the instruction has no effect of its own in JS
+    std::optional<LiteralRef> literal;   // NewObjectWithBuffer*, v98+
+    std::optional<uint32_t>   slotKey;   // PutOwnBySlotIdx: string id of the property
     std::string comment;      // appended as `// comment`
 };
 
@@ -57,6 +69,14 @@ struct DecompileContext {
     const std::unordered_map<uint32_t, InstrAnnot>* annots = nullptr;
     // Names of the JS parameters (without `this`), or nullptr for param_N.
     const std::vector<std::string>* paramNames = nullptr;
+    // Register of the outgoing `this` of a call, the arguments being in the ones
+    // below it; -1 when unknown.
+    int64_t thisReg = -1;
+    // For the names of builtins, or nullptr.
+    const FormatVersion* format = nullptr;
+    // Source of a closure as a function expression, or "" to name it instead.
+    // Unset: always name it.
+    std::function<std::string(const Instruction&, uint32_t)> closureText;
 };
 
 // One leaf (non control-flow) instruction as a line of pseudo-JS; also Ret and

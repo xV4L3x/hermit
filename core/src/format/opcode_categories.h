@@ -39,6 +39,17 @@ inline bool isEnvStore(const std::string& mn) {
            mn == "StoreNPToEnvironment" || mn == "StoreNPToEnvironmentL";
 }
 
+// Switches with a table after the bytecode. UIntSwitchImm (v98+) is SwitchImm
+// under another name; the table of StringSwitchImm (v98+) also holds the labels.
+inline bool isTableSwitch(const std::string& mn) {
+    return mn == "SwitchImm" || mn == "UIntSwitchImm" || mn == "StringSwitchImm";
+}
+
+inline bool createsEnvironment(const std::string& mn) {
+    return mn == "CreateEnvironment" || mn == "CreateInnerEnvironment" ||
+           mn == "CreateFunctionEnvironment" || mn == "CreateTopLevelEnvironment";
+}
+
 inline bool isGetById(const std::string& mn) {
     return mn == "GetById" || mn == "GetByIdShort" || mn == "GetByIdLong" ||
            mn == "TryGetById" || mn == "TryGetByIdLong";

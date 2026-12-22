@@ -33,8 +33,7 @@ VERSIONS = [
     for v in (94, 95, 96, 98, 99)
 ]
 
-# name -> (source, argument lists). Plain arithmetic only: method calls, for-in
-# and closures are not rendered as runnable JS yet.
+# name -> (source, argument lists).
 SAMPLES = {
     "while_early_return": (
         "function f(a, x) { for (var i = 0; i < a.length; i++) { if (a[i] === x) return i; } return -1; }",
@@ -81,12 +80,66 @@ SAMPLES = {
         ["1, 2", '"x", "y"']),
 }
 
-# Needs SwitchImm: UIntSwitchImm (v98+) is not structured yet.
+# Ten or more string cases: a StringSwitchImm table from v98 on, comparisons before.
+STRING_SWITCH = (
+    "function f(x, n) { var r = 0; switch (x) { "
+    + " ".join(f"case 'k{i}': r += {i};{' break;' if i % 3 else ''}" for i in range(14))
+    + " case 'a\\n\"': return 'esc'; case 'dup': case 'same': r = 50; break; default: r = -1; } return r + n; }",
+    [f'"k{i}", 1' for i in range(15)] + ['"a\\n\\"", 1', '"dup", 1', '"same", 1', "3, 1", "undefined, 1"])
+
+# Compiled to a jump table: SwitchImm, or UIntSwitchImm from v98 on.
 DENSE_SWITCH = (
     "function f(x, n) { var r = 0; for (var i = 0; i < n; i++) { switch (x + i) { "
     + " ".join(f"case {k}: r = r * 2 + {k};" + (" break;" if k % 3 else "") for k in range(12))
     + " case 12: continue; default: r += 5; } r++; } return r; }",
     ["0, 1", "0, 14", "3, 2", "11, 3", "50, 1"])
+
+
+# These need nested=True: a closure and the variables it captures share a scope.
+NESTED_SAMPLES = {
+    "method_calls": (
+        'function f(s) { var r = []; for (var i = s.length - 1; i >= 0; i--) r.push(s.charAt(i));'
+        ' return r.join("") + "|" + s.replace(/a/g, "b"); }',
+        ['"banana"', '""']),
+    "this_and_many_arguments": (
+        "function f(a) { var o = {v: a, m: function (x, y, z, w, q) { return [this.v, x, y, z, w, q, arguments.length]; }};"
+        " var g = o.m; return [o.m(1, 2, 3, 4, 5), o.m(), g.call({v: 9}, a)]; }",
+        ["7"]),
+    "constructors": (
+        "function f(x) { function P(a, b) { this.a = a; this.b = b; } P.prototype.sum = function () { return this.a + this.b; };"
+        ' try { if (x < 0) throw new Error("neg" + x); return new P(x, 2).sum(); } catch (e) { return e.message; } }',
+        ["4", "-1"]),
+    "captured_variables": (
+        "function f(n) { var c = n; function inc(d) { c += d; return c; } inc(1); inc(2);"
+        " return [c, [1, 2].map(function (v) { c++; return v * c; }), c]; }",
+        ["5"]),
+    "for_in": (
+        "function f(o) { var r = []; for (var k in o) { if (k === 'skip') continue; if (k === 'stop') break; r.push(k + o[k]); }"
+        " return r; }",
+        ["{a: 1, skip: 2, b: 3, stop: 4, c: 5}", "null", "[7, 8]", "{}"]),
+    "for_in_then_code": (
+        "function f(o) { var n = 0, last; for (var k in o) { for (var j in o[k]) n += o[k][j]; last = k; } return [n, last, k]; }",
+        ["{a: [1, 2], b: {x: 3}}", "undefined"]),
+    "object_literals": (
+        "function f(a, b) { var o = {k: a, z: [1, 2, b], u: undefined, 'x-y': b, n: 1}; o.w = o.k + o.z[2]; delete o.k;"
+        " o[a] = b; return [o, 'u' in o, Object.keys(o)]; }",
+        ["1, 2", '"p", null']),
+    "arguments_object": (
+        "function f(a) { var s = 0; a = 50; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return [s, a]; }",
+        ["1, 2, 3", ""]),
+    "array_spread_key_order": (
+        "function f(a) { var o = {}; o[a] = 'v'; return [o, [a, 1]]; }", ['"key"']),
+    "typeof_tests": (
+        "function f(x) { if (typeof x === 'object') return 'o'; if (typeof x === 'string' || typeof x === 'number') return 'sn';"
+        " return typeof x === 'undefined' ? 'u' : 'other'; }",
+        ["null", "{}", '"s"', "1", "undefined", "true"]),
+    "generator": (
+        "function f(n) { function* g(a) { var x = yield a; for (var i = 0; i < 2; i++) x += yield x * 2; return x; }"
+        " var it = g(n), r = [], v = it.next(); while (!v.done) { r.push(v.value); v = it.next(r.length); } return [r, v.value]; }",
+        ["3"]),
+    "same_closure_twice": (
+        "function f(a) { function mk(p) { return function () { return p + a; }; } return [mk(1)(), mk(2)()]; }", ["10"]),
+}
 
 
 def _run_js(exe, code, calls, path):
@@ -97,18 +150,18 @@ def _run_js(exe, code, calls, path):
     return r.stdout.splitlines()
 
 
-def _decompile(exe, source, opt, tmp_path):
+def _decompile(exe, source, opt, tmp_path, nested=False):
     src, hbc = tmp_path / "sample.js", tmp_path / "sample.hbc"
     src.write_text(source + "\nglobalThis.f = f;\n")
     subprocess.run([exe, opt, "-emit-binary", "-out", str(hbc), str(src)], check=True, timeout=60)
     f = _libhbc.HBCFile.open(str(hbc))
     index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
-    return f.decompile(index)
+    return f.decompile(index, nested=nested)
 
 
-def _check(version, opt, source, calls, tmp_path):
+def _check(version, opt, source, calls, tmp_path, nested=False):
     exe = _hermes(version)
-    code = _decompile(exe, source, opt, tmp_path)
+    code = _decompile(exe, source, opt, tmp_path, nested)
     assert "unstructured region" not in code, code
     expected = _run_js(exe, source, calls, tmp_path / "original.js")
     assert len(expected) == len(calls)
@@ -123,7 +176,14 @@ def test_same_behaviour(version, sample, opt, tmp_path):
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
-@pytest.mark.parametrize("version", VERSIONS[:3])
+@pytest.mark.parametrize("sample", NESTED_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_same_behaviour_nested(version, sample, opt, tmp_path):
+    _check(version, opt, *NESTED_SAMPLES[sample], tmp_path, nested=True)
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
 def test_dense_switch(version, opt, tmp_path):
     _check(version, opt, *DENSE_SWITCH, tmp_path)
 
@@ -138,3 +198,31 @@ def test_yield_keeps_the_sent_value(tmp_path):
     f = _libhbc.HBCFile.open(str(hbc))
     code = next(c for c in (f.decompile(i) for i in range(len(f.functions()))) if "function*" in c)
     assert len(re.findall(r"^\s*\S+ = yield \S+;$", code, re.M)) == 2, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_string_switch(version, opt, tmp_path):
+    _check(version, opt, *STRING_SWITCH, tmp_path)
+
+
+@pytest.mark.skipif(_hermes(98) is None, reason="no hermes for HBC 98")
+def test_undefined_in_a_v98_literal_does_not_shift_the_rest(tmp_path):
+    """Tag 6 of a literal buffer is `undefined` from v98 on, not a string."""
+    code = _decompile(_hermes(98), "function f() { return {a: 1, b: undefined, c: 'end'}; }", "-O", tmp_path)
+    assert '{"a": 1, "b": undefined, "c": "end"}' in code
+
+
+@pytest.mark.skipif(_hermes(98) is None, reason="no hermes for HBC 98")
+@pytest.mark.parametrize("sample,opcode", [(DENSE_SWITCH, "UIntSwitchImm"), (STRING_SWITCH, "StringSwitchImm")])
+def test_patcher_refuses_a_v98_jump_table(sample, opcode, tmp_path):
+    """Module can't relocate a jump table, whatever the opcode is called."""
+    exe, (source, _) = _hermes(98), sample
+    _decompile(exe, source, "-O", tmp_path)
+    f = _libhbc.HBCFile.open(str(tmp_path / "sample.hbc"))
+    index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
+    assert any(i.mnemonic == opcode for i in f.disasm(index))
+    from cli.project import _ir_from_disasm
+    by_mn = {d.mnemonic: d for d in _libhbc.opcode_table(98)}
+    with pytest.raises(ValueError, match="SwitchImm"):
+        _ir_from_disasm(f.disasm(index), by_mn)

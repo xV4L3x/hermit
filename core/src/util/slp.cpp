@@ -5,7 +5,7 @@
 namespace hbc {
 
 std::optional<std::vector<SLPElement>> decodeSLP(
-    const std::string& buf, uint32_t start, uint32_t count)
+    const std::string& buf, uint32_t start, uint32_t count, bool tag6IsUndefined)
 {
     std::vector<SLPElement> out;
     // A corrupt count must not cause a huge allocation: each run header is at
@@ -21,7 +21,8 @@ std::optional<std::vector<SLPElement>> decodeSLP(
     while (out.size() < count) {
         if (pos >= n) return std::nullopt;
         const uint8_t tagByte = data[pos];
-        const auto tag = static_cast<SLPTag>((tagByte >> 4) & 0x7);
+        auto tag = static_cast<SLPTag>((tagByte >> 4) & 0x7);
+        if (tag6IsUndefined && tag == SLPTag::ByteString) tag = SLPTag::Undefined;
         uint32_t runLen;
         if (tagByte >> 7) {
             if (pos + 1 >= n) return std::nullopt;
@@ -34,7 +35,8 @@ std::optional<std::vector<SLPElement>> decodeSLP(
 
         uint32_t width = 0;
         switch (tag) {
-            case SLPTag::Null: case SLPTag::True: case SLPTag::False: width = 0; break;
+            case SLPTag::Null: case SLPTag::True: case SLPTag::False:
+            case SLPTag::Undefined:                                   width = 0; break;
             case SLPTag::Number:                                      width = 8; break;
             case SLPTag::LongString: case SLPTag::Integer:            width = 4; break;
             case SLPTag::ShortString:                                 width = 2; break;

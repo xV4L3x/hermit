@@ -32,10 +32,10 @@ static uint32_t jumpTarget(const Instruction& instr) {
     return relativeTarget(instr, instr.operands[0].i32);
 }
 
-// SwitchImm default target: operand 2 (Addr32). Case targets are in
-// instr.switchTargets, already resolved by the disassembler.
+// Default target of a table switch: operand 2, or 3 for StringSwitchImm. Case
+// targets are in instr.switchTargets, already resolved by the disassembler.
 static uint32_t switchDefaultTarget(const Instruction& instr) {
-    return relativeTarget(instr, instr.operands[2].i32);
+    return relativeTarget(instr, instr.operands[instr.mnemonic == "StringSwitchImm" ? 3 : 2].i32);
 }
 
 static bool isFullSwitch(const Instruction& instr) {

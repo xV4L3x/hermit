@@ -423,6 +423,7 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                         std::optional<V> v;
                         switch (e.tag) {
                             case SLPTag::Null:    v = make(VKind::Null); break;
+                            case SLPTag::Undefined: v = make(VKind::Undefined); break;
                             case SLPTag::True:    { V b = make(VKind::Boolean); b.number = 1; v = b; break; }
                             case SLPTag::False:   v = make(VKind::Boolean); break;
                             case SLPTag::Number:  v = makeNum(e.number); break;

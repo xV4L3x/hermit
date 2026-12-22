@@ -71,18 +71,26 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   `break` to the follow block — or no follow block when every case returns.
   Dense integer switches (Hermes' `LowerSwitchIntoJumpTables`, ≥10 contiguous
   cases) are the only `SwitchImm` shape; sparse switches are `JStrictEqual`
-  chains handled by the `if/else` path. Remaining: v98/v99
-  `UIntSwitchImm`/`StringSwitchImm` (no `JumpKind::Switch` yet, so they stay
-  unstructured); and the discriminant as a full expression rather than a register
-  name (`B40`).
+  chains handled by the `if/else` path. v98/v99 `UIntSwitchImm` and
+  `StringSwitchImm` are handled the same way. Remaining: the labels of
+  `StringSwitchImm` are not in the string xrefs yet; and the discriminant as a full expression rather than
+  a register name (`B40`).
 - **[wip]** `B23` generators and the iteration protocol. Done: generator bodies
   reconstruct `function*` and `yield` from the `SaveGenerator`/`ResumeGenerator`
   skeleton and the synthetic `GeneratorResume` edges, dropping the
   `.return()/.throw()` completion scaffolding, and keep the value sent to
-  `.next()` (`r = yield v`). Remaining: `for-in`/`for-of` (consumer side —
-  `IteratorBegin`/`IteratorNext`/`IteratorClose`, `GetPNameList`/`GetNextPName`),
+  `.next()` (`r = yield v`); `for (k in o)` from `GetPNameList`/`GetNextPName`
+  (a loop whose header also merges registers falls back to an explicit key list).
+  On v98/v99 generators are state machines over a plain step function: they are
+  written as such, with the iterator object around them, and the ones with jumps
+  into a loop stay unstructured. Remaining: `for-of` (consumer side —
+  `IteratorBegin`/`IteratorNext`/`IteratorClose`), `function*` for v98/v99,
   `yield*` delegation, and `async`/`await` sugar (async functions currently render
   as `function*`/`yield`, their underlying mechanism).
+- **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>
+  --nested` write inner functions in place and declare registers and captured
+  variables, so the result can be executed. Calls carry the right `this`
+  (`o.m(a)`, `f.call(o, a)`), `CreateThis`/`Construct`/`SelectObject` become `new`.
 - **[planned]** `B24` reconstruct computed-key getter/setter pairs
   (`PutOwnGetterSetterByVal`).
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`

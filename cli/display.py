@@ -588,7 +588,7 @@ def js_to_ansi_rows(code: str) -> list[str]:
     return rows
 
 
-def decompiled_function_rows(hbc, func) -> list[str]:
+def decompiled_function_rows(hbc, func, nested: bool = False) -> list[str]:
     """`decompile` view of one function: the preserved source under an alert
     when the function carries it ("show source"), otherwise the decompiled body
     without decompile()'s `//` banner. A decompiler failure becomes a red row."""
@@ -596,7 +596,7 @@ def decompiled_function_rows(hbc, func) -> list[str]:
         return (["\x1b[1;33mORIGINAL SOURCE - NOT decompiled\x1b[0m"]
                 + js_to_ansi_rows(func.preservedSource))
     try:
-        code = hbc.decompile(func.index)
+        code = hbc.decompile(func.index, nested=True) if nested else hbc.decompile(func.index)
     except Exception as exc:
         return [f"\x1b[31mdecompile failed:\x1b[0m {exc}"]
     lines = code.split("\n")
@@ -827,7 +827,7 @@ def disasm_to_ansi_rows(
 ) -> list[str]:
     """ANSI rows of the main disasm view: a header, then one row per
     instruction (`; L<line>:<col>` where the source line changes) with the jump
-    table under each SwitchImm. `notes`: offset -> annotation
+    table under each table switch. `notes`: offset -> annotation
     (disasm_annotations())."""
     js_params = func.paramCount - 1
     flags = _function_flags(func, call_flags=False)
@@ -843,11 +843,12 @@ def disasm_to_ansi_rows(
     for instr, src_comment in _source_annotations(instrs, src_locs):
         rows.append(_fmt_instr_ansi(instr, src_comment, previewer,
                                     notes.get(instr.offset) if notes else None))
-        if instr.mnemonic == "SwitchImm" and instr.switch_targets:
+        if instr.switch_targets:
+            labels = [repr(s) for s in instr.switch_strings]
             min_val = instr.operands[3].u32
-            default_target = instr.offset + instr.operands[2].i32
+            default_target = instr.offset + instr.operands[3 if labels else 2].i32
             for i, target in enumerate(instr.switch_targets):
-                rows.append(f"  \x1b[2mcase {min_val + i:<4}\x1b[0m\x1b[36m-> {target:#06x}\x1b[0m")
+                rows.append(f"  \x1b[2mcase {labels[i] if labels else min_val + i:<4}\x1b[0m\x1b[36m-> {target:#06x}\x1b[0m")
             rows.append(f"  \x1b[2mdefault   \x1b[0m\x1b[36m-> {default_target:#06x}\x1b[0m")
 
     if func.hasExceptionHandler and func.exceptionHandlers:

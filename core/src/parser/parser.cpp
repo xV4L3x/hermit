@@ -282,6 +282,19 @@ std::optional<EnvKey> HBCFile::captured_environment(uint32_t functionIndex) cons
     return envModel(*this, impl_->envModel).captured[functionIndex];
 }
 
+std::optional<EnvKey> HBCFile::environment_holder(const EnvKey& env) const {
+    const auto& kept = envModel(*this, impl_->envModel).keptIn;
+    auto it = kept.find(env);
+    return it == kept.end() ? std::nullopt : std::optional<EnvKey>(it->second);
+}
+
+std::optional<EnvKey> HBCFile::closure_environment(uint32_t functionIndex, uint32_t offset) const {
+    checkFunctionIndex(*this, functionIndex, "closure_environment");
+    const auto& envs = envModel(*this, impl_->envModel).closureEnv;
+    auto it = envs.find({functionIndex, offset});
+    return it == envs.end() ? std::nullopt : std::optional<EnvKey>(it->second);
+}
+
 std::vector<EnvSlotUse> HBCFile::env_slot_uses(const EnvKey& env, uint32_t slot) const {
     const auto& uses = envModel(*this, impl_->envModel).slotUses;
     auto it = uses.find({env, slot});

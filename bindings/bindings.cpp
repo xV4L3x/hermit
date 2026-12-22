@@ -135,6 +135,7 @@ PYBIND11_MODULE(_libhbc, m) {
         .def_readonly("mnemonic",       &hbc::Instruction::mnemonic)
         .def_readonly("operands",       &hbc::Instruction::operands)
         .def_readonly("switch_targets", &hbc::Instruction::switchTargets)
+        .def_readonly("switch_strings", &hbc::Instruction::switchStrings)
     ;
 
     // Opcode table for the bytecode editor
@@ -407,7 +408,10 @@ PYBIND11_MODULE(_libhbc, m) {
         .def("identifier_hashes",  &hbc::HBCFile::identifier_hashes)
         .def("source_files", [](const hbc::HBCFile& self) { return decodeUtf8List(self.source_files()); })
         .def("source_locations", &hbc::HBCFile::source_locations)
-        .def("decompile",        &hbc::HBCFile::decompile)
+        .def("decompile",        &hbc::HBCFile::decompile,
+             py::arg("function_index"), py::arg("nested") = false,
+             "Pseudo-JS of one function. nested=True writes its closures in place "
+             "and declares every variable, for a self-contained result.")
         .def("debug_info_header",   &hbc::HBCFile::debug_info_header)
         .def("scope_variables",     &hbc::HBCFile::scope_variables)
         .def("textified_callees",   &hbc::HBCFile::textified_callees)

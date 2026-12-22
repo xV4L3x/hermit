@@ -32,6 +32,7 @@ inline bool isRegisterOperand(const Operand& op) {
 // Instructions whose first register operand is read, not written.
 inline bool firstRegisterIsRead(const std::string& mn) {
     return mn.rfind("Put", 0) == 0 || mn.rfind("TryPut", 0) == 0 ||
+           mn.rfind("DefineOwn", 0) == 0 || mn == "UIntSwitchImm" || mn == "StringSwitchImm" ||
            mn.rfind("Store", 0) == 0 || mn.rfind("J", 0) == 0 ||
            mn == "Ret" || mn == "Throw" || mn == "SwitchImm" || mn == "IteratorClose";
 }

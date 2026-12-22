@@ -17,12 +17,43 @@
 
 #include "format_v98_class.h"
 
+#include <iterator>
+
 namespace hbc {
 
 namespace {
+
+// CallBuiltin numbering, from include/hermes/FrontEndDefs/Builtins.def on static_h (c8dab081f).
+static const char* const kBuiltinsV99[] = {
+    "Symbol", "eval", "Array.from", "Array.isArray", "Date.UTC", "Date.parse", "JSON.parse",
+    "JSON.stringify", "Math.abs", "Math.acos", "Math.acosh", "Math.asin", "Math.asinh",
+    "Math.atan", "Math.atanh", "Math.atan2", "Math.cbrt", "Math.ceil", "Math.cos", "Math.cosh",
+    "Math.exp", "Math.expm1", "Math.floor", "Math.hypot", "Math.imul", "Math.log", "Math.log10",
+    "Math.log1p", "Math.log2", "Math.max", "Math.min", "Math.pow", "Math.round", "Math.sin",
+    "Math.sinh", "Math.sqrt", "Math.tan", "Math.tanh", "Math.trunc", "Object.create",
+    "Object.defineProperties", "Object.defineProperty", "Object.entries", "Object.freeze",
+    "Object.getOwnPropertyDescriptor", "Object.getOwnPropertyNames",
+    "Object.getOwnPropertySymbols", "Object.getPrototypeOf", "Object.is", "Object.isExtensible",
+    "Object.isFrozen", "Object.keys", "Object.seal", "Object.setPrototypeOf", "Object.values",
+    "String.fromCharCode", "HermesBuiltin.silentSetPrototypeOf", "HermesBuiltin.requireFast",
+    "HermesBuiltin.getTemplateObject", "HermesBuiltin.ensureObject", "HermesBuiltin.getMethod",
+    "HermesBuiltin.throwTypeError", "HermesBuiltin.throwReferenceError",
+    "HermesBuiltin.copyDataProperties", "HermesBuiltin.copyRestArgs",
+    "HermesBuiltin.copyRestArgsFast", "HermesBuiltin.arraySpread", "HermesBuiltin.apply",
+    "HermesBuiltin.applyArguments", "HermesBuiltin.applyWithNewTarget", "HermesBuiltin.exportAll",
+    "HermesBuiltin.exponentiationOperator", "HermesBuiltin.initRegexNamedGroups",
+    "HermesBuiltin.checkedTypeCast", "HermesBuiltin.setFunctionName", "Function.prototype.apply",
+    "Function.prototype.call", "HermesBuiltin.fastArrayPop", "HermesBuiltin.fastArraySlice",
+    "HermesBuiltin.spawnAsync", "HermesBuiltin.makeAsyncIterator",
+    "HermesBuiltin.awaitAsyncGenerator",
+};
+
 class FormatV99 final : public FormatV98 {
 public:
     uint32_t largeHeaderSize() const override { return kV99LargeFuncHeaderSize; }  // 36
+    const char* builtinName(uint32_t id) const override {
+        return id < std::size(kBuiltinsV99) ? kBuiltinsV99[id] : nullptr;
+    }
 };
 const FormatV99 kV99;
 }
