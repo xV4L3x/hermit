@@ -40,12 +40,13 @@ TIMEOUT = 20    # seconds per VM run
 # Shared by both forms. `tick` bounds every loop. Hermes words the error for a
 # value that isn't iterable in two ways, so J makes them equal before cutting.
 # The one for calling something that isn't a function depends on how the call is
-# written: `new f(...a)`, Reflect.apply, Reflect.construct.
+# written: `new f(...a)`, Reflect.apply, Reflect.construct, f.call(o).
 PRELUDE = r"""
 var steps = 0;
 function tick() { if (++steps > 25) throw new Error('fuel'); }
 function same(s) {
-  return s.replace(/iterator method is not callable|target is not (callable|constructible)|(\\*"[^"\\]*\\*"|[^\s"\\,]+|This function) (is not a (function|constructor)|cannot be used as a constructor\.?)/g, 'NOT-CALLABLE');
+  s = s.replace(/ \(native stack depth\)/g, '').replace(/Cannot convert (null|undefined) value to object|target is not an object/g, 'NOT-AN-OBJECT');
+  return s.replace(/iterator method is not callable|Cannot read property 'call' of (undefined|null)|target is not (callable|constructible)|('[^']*'|\\*"[^"\\]*\\*"|[^\s"\\,]+|This function) (is not a (function|constructor)|cannot be used as a constructor\.?)/g, 'NOT-CALLABLE');
 }
 function J(v) {
   try {
@@ -66,6 +67,12 @@ P.prototype.sum = function (c) { return J(this.a) + J(this.b) + J(c); };
 var fn = function () {
   return J(Array.prototype.slice.call(arguments)) + (this === undefined || this === globalThis ? 'g' : J(this));
 };
+function Base(a, b) { this.x = a; this.n = arguments.length; this.t = new.target === undefined ? 'u' : new.target.name; }
+Base.prototype = {
+  constructor: Base, m: function (w) { return [J(this.x), J(w)]; },
+  get g() { return 'Bg' + J(this.x); }, set s(v) { this.sv = J(v); }
+};
+Base.m = function (w) { return 'Bm' + J(w); };
 // Logs what the engine calls. mode: 1 = return() throws, 2 = the third next()
 // throws, 3 = no return().
 function It(log, values, mode) {
@@ -160,9 +167,11 @@ function results(f) {
 class Generator:
     """One random function `t<index>(a, b)`, maybe a generator."""
 
-    def __init__(self, seed, index):
+    def __init__(self, seed, index, classes=False):
+        self.classes = classes  # native classes: v98+
         self.rnd = random.Random(f"{seed}/{index}")
         self.index = index
+        self.no_arguments = False  # in a class field or static block, where it is a syntax error
         self.count = 0  # suffix of the names declared so far
         self.in_generator = "yield" if self.rnd.random() < .25 else ""
 
@@ -221,6 +230,8 @@ class Generator:
             return f"typeof {sub()}"
         if k < .97:
             return f"({sub()} ? {sub()} : {sub()})"
+        if self.no_arguments:
+            return "o.v"
         return f"(arguments.length + J(arguments[{rnd.randint(0, 3)}]))"
 
     def block(self, names, depth):
@@ -238,6 +249,8 @@ class Generator:
             if depth < 3 and rnd.random() < .35:
                 return self.guarded_yield(names, depth, i)
             return f"{self.target(names)} = {self.suspend(names)};"
+        if self.classes and depth < 3 and rnd.random() < .12:
+            return self.class_(names, depth, i)
         k = rnd.random()
         if depth > 3 or k < .2:
             return f"{self.target(names)} = {self.expr(names)};"
@@ -317,6 +330,109 @@ class Generator:
             return f"var {{ m{i}: f{i} }} = {{ m{i}{rest} }}; {call}"
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
 
+    def class_(self, names, depth, i):
+        """A class, maybe derived, and some uses of it. `this` is never read
+        before super(): the decompiled code doesn't check that."""
+        rnd = self.rnd
+        outer, self.in_generator = self.in_generator, ""
+        c, v = f"C{i}", f"n{i}"
+        base = rnd.choice(["", "", "P", "P", "Base", "Base", "Base", "Array", "Error", "null", rnd.choice(names),
+                           "(log.push('h'), Base)"])
+        private = [f"#{p}" for p in "pq" if rnd.random() < .45]
+        method = rnd.random() < .3
+        used = names + ["this.x"]
+
+        def value(inside=True):
+            k = rnd.random()
+            if inside and private and k < .3:
+                return f"this.{rnd.choice(private)}"
+            if inside and method and k < .4:
+                return f"this.#m({self.expr(names)})"
+            if inside and base and k < .6:
+                return rnd.choice([f"super.m({self.expr(names)})", "super.x", "super.g", f"super[{self.expr(names)}]",
+                                   "(() => super.g)()"])
+            return self.expr(used if inside else names)
+
+        def body(static=False):
+            out = []
+            for _ in range(rnd.randint(1, 2)):
+                k = rnd.random()
+                if private and k < .3:
+                    p = rnd.choice(private)
+                    out.append(rnd.choice([f"this.{p} = {value()};", f"this.{p} += {value()};",
+                                           f"log.push({p} in o, {p} in this);", f"log.push(J(o.{p}));",
+                                           f"o.{p} = {value()};"]))
+                elif base and k < .4 and not static:
+                    # In a static member `this` can have a setter of that name: the VM
+                    # then ignores the store, and the language throws.
+                    out.append(rnd.choice([f"super.x = {value()};", f"super.s = {value()};",
+                                           f"super[{self.expr(names)}] = {value()};"]))
+                elif k < .75:
+                    out.append(rnd.choice([f"this.x = {value()};", f"log.push(J({value()}));",
+                                           f"this[{self.expr(names)}] = {value()};"]))
+                else:
+                    out.append(self.statement(used[:-1], depth + 2))
+            return " ".join(out)
+
+        def outside(make):
+            """Code that isn't in a function of the class."""
+            before, self.no_arguments = self.no_arguments, True
+            text = make()
+            self.no_arguments = before
+            return text
+
+        members = [f"{p}{rnd.choice(['', ' = ' + outside(value)])};" for p in private]
+        if method:
+            members.append(rnd.choice([f"#m(w) {{ log.push('#m'); return {value()}; }}",
+                                       f"#m = (w) => {outside(value)};"]))
+        # A static field with the name of a static method is not made enumerable by
+        # the VM of v98, so static keys are not repeated.
+        free = ["x", "s", "m", "g", "'a-b'", "3"]
+        for _ in range(rnd.randint(0, 4)):
+            key = rnd.choice(["x", "s", "m", "m", "g", "'a-b'", "3", f"[{self.expr(names)}]"])
+            static = rnd.choice(["", "", "static "])
+            if static:
+                key = free.pop(rnd.randrange(len(free)))
+            members.append(static + rnd.choice([
+                f"{key} = {outside(value)};", f"{key};",
+                f"{key}(w) {{ tick(); {body(static)} return {value()}; }}",
+                f"{key}(w) {{ tick(); {body(static)} return {value()}; }}",
+                f"*{key}(w) {{ tick(); {body(static)} yield {value()}; }}",
+                f"get {key}() {{ log.push('get'); return {value()}; }}",
+                f"set {key}(w) {{ log.push('set'); {body(static)} }}"]))
+        if rnd.random() < .2:
+            members.append(f"static {{ (() => {{ {outside(lambda: body(True))} }})(); log.push(J(this.s)); }}")  # no `return` in the block itself
+        k = rnd.random()
+        if k < .6 and not base:
+            leave = rnd.choice(["", "", f"return {self.expr(names)};", f"if ({self.expr(names)}) return o2;"])
+            members.append(f"constructor(w, z = {self.expr(names)}) {{ tick(); {body()} {leave} }}")
+        elif k > .4 and base:
+            args = rnd.choice(["", "w", f"w, {self.expr(names)}", "...z", f"1, ...z, {self.expr(names)}", "...arguments"])
+            sup = f"super({args});"
+            how = rnd.choice([sup] * 5 + [f"if ({self.expr(names)}) {sup} else super(2);",
+                                          f"var f = () => {{ {sup} }}; f();", f"(() => super({args}))();",
+                                          f"try {{ {sup} }} finally {{ log.push('fin'); }}",
+                                          f"{sup} try {{ super(1); }} catch (e) {{ log.push(e.name); }}",
+                                          f"if ({self.expr(names)}) return o2; {sup}"])
+            before = rnd.choice(["", "", f"log.push(J({self.expr(names)}), new.target === {c});"])
+            leave = rnd.choice(["", "", "", f"return {self.expr(names)};", f"if ({self.expr(names)}) return {{x: 5}};"])
+            members.append(f"constructor(w, ...z) {{ tick(); {before} {how} {body()} {leave} }}")
+        rnd.shuffle(members)
+        heritage = f" extends {base}" if base else ""
+        text = f"class {c}{heritage} {{ {' '.join(members)} }}"
+        new = f"new {c}({', '.join(self.expr(names) for _ in range(rnd.randint(0, 3)))})"
+        uses = [f"log.push(shape({c}), shape({c}.prototype), {c}.length, constructs({c}));", f"var {v} = {new};"]
+        uses += rnd.sample([f"log.push(shape({v}), J({v}), {v} instanceof {c});",
+                            f"log.push(J({v}.m({self.expr(names)})));", f"log.push(J({c}.m({self.expr(names)})));",
+                            f"{v}.x = {self.expr(names)};", f"{c}.s = {self.expr(names)};",
+                            f"log.push(J({v}.g), J({v}[3]), J({v}['a-b']));", f"{c}();",
+                            f"log.push(J({c}.prototype.m.call({{x: 4}}, 1)));",
+                            f"class D{i} extends {c} {{ m() {{ return [super.m(1), this.x]; }} }} "
+                            f"var e{i} = new D{i}(1, 2); log.push(shape(e{i}), J(e{i}.m()));"], rnd.randint(1, 4))
+        self.in_generator = outer
+        return " ".join([f"try {{ {rnd.choice([text, f'var {c} = {text};'])} {uses[0]} {uses[1]}"] + uses[2:]
+                        + ["} catch (e) { log.push(same(String(e))); }"])
+
     def suspend(self, names):
         """A yield or an await."""
         value = self.expr(names)
@@ -369,7 +485,7 @@ class Generator:
         rnd = self.rnd
         items = [self.expr(names) for _ in range(rnd.randint(0, 2))]
         for _ in range(rnd.choice([1, 1, 1, 2])):
-            source = rnd.choice([self.iterable(names)] * 4 + [rnd.choice(names), "arguments"])
+            source = rnd.choice([self.iterable(names)] * 4 + [rnd.choice(names), rnd.choice(names) if self.no_arguments else "arguments"])
             items.insert(rnd.randint(0, len(items)), f"...{source}")
         if holes and rnd.random() < .3:
             items.insert(rnd.randint(0, len(items)), "")
@@ -513,7 +629,8 @@ def run(exe, opt, sources, path):
         path.write_text(PRELUDE + "\n".join(sources[i] for i in batch) + "\n"
                         + "\n".join(f"check({i}, t{i});" for i in batch), encoding="utf-8")
         try:
-            r = subprocess.run([exe, f"-{opt}", "-w", str(path)], capture_output=True,
+            # Not lazily: compiled that way, `arguments` in an arrow is wrong in v98+.
+            r = subprocess.run([exe, f"-{opt}", "-w", "-eager", str(path)], capture_output=True,
                                encoding="utf-8", errors="replace", timeout=TIMEOUT)
             error = None if r.returncode == 0 else f"VM ERROR {r.stderr[:300]}"
         except subprocess.TimeoutExpired:
@@ -532,7 +649,7 @@ def run(exe, opt, sources, path):
 
 def fuzz(version, opt, seed, indices):
     exe = find_hermes(version)
-    sources = {i: Generator(seed, i).function() for i in indices}
+    sources = {i: Generator(seed, i, version >= 98).function() for i in indices}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         js, hbc = tmp / "in.js", tmp / "in.hbc"
