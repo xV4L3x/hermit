@@ -129,9 +129,21 @@ function tag(s) {
   return [s.join('|'), s.raw.join('|'), again].concat([].slice.call(arguments, 1)).join();
 }
 function constructs(f) { try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
+// What an async function does goes on after the program ends: its log is compared
+// once more when nothing is left to run.
+var pending;
+function later(log, p) {
+  if (pending.indexOf(log) < 0) pending.push(log);
+  p.then(function (v) { log.push('done ' + J(v)); }, function (e) { log.push('failed ' + J(e && e.message || e)); });
+}
 function check(name, f) {
-  tag.seen = {};  // programs must not affect each other
-  print(name + ' ' + [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
+  var out;
+  // One task per program: they must not affect each other.
+  setTimeout(function () { tag.seen = {}; pending = []; out = results(f); }, 0);
+  setTimeout(function () { print(name + ' ' + (out + pending.map(function (log) { return same(log.join()); }).join('&')).replace(/[\r\n]/g, ' ')); }, 0);
+}
+function results(f) {
+  return [[0, 0], [1, 2], ['s', null], [[3, 4], {q: 1}]].map(function (a) {
     steps = 0;
     try {
       var r = f(a[0], a[1], 9);
@@ -140,7 +152,7 @@ function check(name, f) {
       for (var mode = 1; mode < 7; mode++) { steps = 0; out.push(drive(f(a[0], a[1], 9), mode) + J(lastLog)); }
       return out.join('|') + J(Object.keys(r)) + J(f(1, 2).next());
     } catch (e) { return 'THROW ' + same(String(e.message)); }
-  }).join(' ; ').replace(/[\r\n]/g, ' '));
+  }).join(' ; ');
 }
 """
 
@@ -152,7 +164,7 @@ class Generator:
         self.rnd = random.Random(f"{seed}/{index}")
         self.index = index
         self.count = 0  # suffix of the names declared so far
-        self.in_generator = self.rnd.random() < .25
+        self.in_generator = "yield" if self.rnd.random() < .25 else ""
 
     def function(self):
         star = "*" if self.in_generator else ""
@@ -225,7 +237,7 @@ class Generator:
         if self.in_generator and rnd.random() < .3:
             if depth < 3 and rnd.random() < .35:
                 return self.guarded_yield(names, depth, i)
-            return f"{self.target(names)} = yield {self.expr(names)};"
+            return f"{self.target(names)} = {self.suspend(names)};"
         k = rnd.random()
         if depth > 3 or k < .2:
             return f"{self.target(names)} = {self.expr(names)};"
@@ -268,19 +280,24 @@ class Generator:
 
     def closure(self, names, depth, i):
         rnd = self.rnd
-        outer, self.in_generator = self.in_generator, False
+        outer, self.in_generator = self.in_generator, ""
         params = [f"p{i}", f"q{i}"]
         declared = rnd.choice(["p{0}, q{0}"] * 3 + ["p{0}, ...q{0}", "...p{0}", "p{0}, q{0} = 7", "p{0} = tick(), q{0}",
                                                     "p{0} = 3, ...q{0}"]).format(i)
         if f"q{i}" not in declared:
             params.pop()
-        generator = rnd.random() < .25
+        generator = rnd.choice(["yield", "await", "", "", "", ""])
         self.in_generator = generator
         body = " ".join(self.statement(names + params, depth + 2) for _ in range(rnd.randint(1, 2)))
         if generator:
-            body += f" {self.target(names)} = yield {self.expr(names + params)}; " + self.statement(names + params, 4)
+            body += f" {self.target(names)} = {self.suspend(names + params)}; " + self.statement(names + params, 4)
         rest = f"({declared}) {{ tick(); {body} return {self.expr(names + params)}; }}"
         self.in_generator = outer
+        if generator == "await":
+            call = " ".join(f"later(log, f{i}({self.expr(names)}));" for _ in range(rnd.randint(1, 2)))
+            if rnd.random() < .3:
+                return f"var {{ m{i}: f{i} }} = {{ async m{i}{rest} }}; {call}"
+            return (f"async function f{i}{rest} " if depth == 0 else f"var f{i} = async function{rest}; ") + call
         if generator:
             call = rnd.choice([
                 f"log.push(drive(f{i}({self.expr(names)}, {self.expr(names)}), {rnd.randint(0, 6)}));",
@@ -300,12 +317,20 @@ class Generator:
             return f"var {{ m{i}: f{i} }} = {{ m{i}{rest} }}; {call}"
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
 
+    def suspend(self, names):
+        """A yield or an await."""
+        value = self.expr(names)
+        if self.in_generator == "await":
+            value = self.rnd.choice(["{}"] * 5 + ["Promise.reject({})", "Promise.resolve({})",
+                                                  "{{then: function (r) {{ log.push('then'); r({}); }}}}"]).format(value)
+        return f"{self.in_generator} {value}"
+
     def guarded_yield(self, names, depth, i):
         """A yield left through a `finally` or a `catch`."""
         rnd = self.rnd
-        body = (f"{self.statement(names, depth + 2)} {self.target(names)} = yield {self.expr(names)}; "
+        body = (f"{self.statement(names, depth + 2)} {self.target(names)} = {self.suspend(names)}; "
                 f"{self.statement(names, depth + 2)}")
-        last = rnd.choice(["", "", "", f"yield {self.expr(names)};", f"if ({self.expr(names)}) return 'fin';",
+        last = rnd.choice(["", "", "", f"{self.suspend(names)};", f"if ({self.expr(names)}) return 'fin';",
                            "throw new Error('fin');"])
         final = f"finally {{ log.push('f{i}'); {self.statement(names, depth + 2)} {last} }}"
         return f"try {{ {body} }} " + rnd.choice([
@@ -316,7 +341,7 @@ class Generator:
         with plain properties of the same names."""
         rnd = self.rnd
         o = f"g{self.count}x"
-        outer, self.in_generator = self.in_generator, False
+        outer, self.in_generator = self.in_generator, ""
         members = []
         for _ in range(rnd.randint(1, 4)):
             key = rnd.choice(["x", "x", "y", "'a-b'", "3", f"[{self.expr(names)}]", "['x']", "[Symbol.iterator]"])
