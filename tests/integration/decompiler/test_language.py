@@ -294,8 +294,6 @@ SAMPLES = {
 
 # name -> HBC versions
 UNSUPPORTED = {
-    'yield*': (94, 95, 96, 98, 99),
-    'yield* return/throw': (94, 95, 96, 98, 99),
     'class': (98, 99),
     'class extends': (98, 99),
     'class fields/private': (98, 99),

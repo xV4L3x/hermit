@@ -90,8 +90,8 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   `async function` and `await`, with the functions Hermes makes of one put back
   together. On v98/v99 the state machine that generators and async functions are
   compiled to is undone first (`core/src/decompiler/step_generator.cpp`).
-  Remaining: `[a, b] = o` sugar, `for-of` inside v98/v99 generators, and `yield*`
-  delegation.
+  `yield*`, a loop in the bytecode, is recognised on every version.
+  Remaining: `[a, b] = o` sugar and `for-of` inside v98/v99 generators.
 - **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>
   --nested` write inner functions in place and declare registers and captured
   variables, so the result can be executed. Calls carry the right `this`

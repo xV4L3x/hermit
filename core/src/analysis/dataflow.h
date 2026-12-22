@@ -48,7 +48,7 @@ inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
     add(0);
     if (mn == "GetPNameList") { add(2); add(3); }
     else if (mn == "GetNextPName") { add(3); }
-    else if (mn == "ResumeGenerator" || mn == "IteratorBegin" || mn == "IteratorNext") { add(1); }
+    else if (mn == "ResumeGenerator" || mn == "YieldStar" || mn == "IteratorBegin" || mn == "IteratorNext") { add(1); }
     return out;
 }
 

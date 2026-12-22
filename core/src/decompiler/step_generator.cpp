@@ -150,23 +150,486 @@ std::optional<Creation> creationOf(const HBCFile& self, uint32_t step) {
     return std::nullopt;
 }
 
-class Rebuilder {
+// A function body as a graph that can be rewritten, and what is done to it whatever
+// it comes from.
+class Body {
+protected:
+    Body(const HBCFile& self, uint32_t function)
+        : self_(self), fi_(self.functions()[function]), format_(formatForVersion(self.version())),
+          thisReg_(static_cast<int64_t>(fi_.frameSize) - format_->callerExtraRegisters() - 1),
+          sent_(fi_.frameSize), returning_(fi_.frameSize + 1), nextOffset_(fi_.bytecodeSizeInBytes + 1) {}
+
+    Instruction make(const std::string& mnemonic, std::vector<Operand> operands) {
+        Instruction i{};
+        i.offset = nextOffset_++;
+        i.mnemonic = mnemonic;
+        i.operands = std::move(operands);
+        return i;
+    }
+    Instruction move(uint32_t to, uint32_t from) { return make("Mov", {regOp(to), regOp(from)}); }
+
+    static bool endsInJump(const BasicBlock& bb) {
+        return !bb.instructions.empty() && (bb.instructions.back().mnemonic[0] == 'J' ||
+                                            isTableSwitch(bb.instructions.back().mnemonic));
+    }
+
+    // Can run before the body, or more than once, without anyone noticing, and
+    // never throws.
+    static bool harmless(const Instruction& i) {
+        const std::string& m = i.mnemonic;
+        return isMove(m) || m.rfind("LoadConst", 0) == 0 || m.rfind("LoadParam", 0) == 0 || isEnvLoad(m) ||
+               isEnvStore(m) || m == "StrictEq" || m == "StrictNeq" || m == "GetGlobalObject" ||
+               m == "GetBuiltinClosure" ||
+               m == "GetParentEnvironment" || m == "GetEnvironment" || m == "GetClosureEnvironment" ||
+               m == "Catch" || m == "ProfilePoint" || m == "Unreachable" || m == "NewObjectWithBuffer" ||
+               m == "NewObjectWithBufferLong" || m.rfind("PutOwnBySlotIdx", 0) == 0;
+    }
+
+    static bool harmlessJump(const Instruction& i) {
+        return i.mnemonic.rfind("Jmp", 0) == 0 || i.mnemonic.rfind("JStrict", 0) == 0 || isTableSwitch(i.mnemonic);
+    }
+
+    struct Out {
+        std::vector<Instruction> code;
+        std::vector<uint32_t> succ;   // indices in out_
+        uint32_t handler = 0;         // the innermost `try` it is in, 0 for none
+        bool pure = true;             // nothing in it throws: it fits in any `try`
+        bool dead = false;
+        std::vector<uint32_t> tries;  // the catches around it, inner first: indices in out_
+    };
+
+    std::vector<std::vector<uint32_t>> predecessors() const {
+        std::vector<std::vector<uint32_t>> preds(out_.size());
+        for (uint32_t b = 0; b < out_.size(); b++)
+            if (!out_[b].dead)
+                for (uint32_t s : out_[b].succ) preds[s].push_back(b);
+        return preds;
+    }
+
+    static bool yields(const Out& o) { return !o.succ.empty() && !o.code.empty() && o.code.back().mnemonic == "Ret"; }
+
+    std::vector<uint32_t> reads(const Instruction& i) const {
+        std::vector<uint32_t> out;
+        if (i.mnemonic == "ResumeGenerator") return out;
+        if (i.mnemonic == "YieldStar") return {i.operands.at(2).u32};
+        const std::string& mn = i.mnemonic;
+        if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") return out;
+        // Environments aren't kept in registers here: see run().
+        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) || isClosureOrGenerator(mn) ? 1 : SIZE_MAX;
+        const bool writes = !writtenRegisters(i).empty();
+        for (size_t k = writes ? 1 : 0; k < i.operands.size(); k++)
+            if (k != env && isRegisterOperand(i.operands[k])) out.push_back(i.operands[k].u32);
+        const FrameArgs args = frameArgs(i);
+        for (uint32_t k = args.hasThis ? 0 : 1; args.used && k < args.count && k <= thisReg_; k++)
+            out.push_back(static_cast<uint32_t>(thisReg_ - k));
+        return out;
+    }
+
+    bool isRemovable(const Instruction& i) const {
+        return constantAt_.count(i.offset) || isMove(i.mnemonic) || i.mnemonic.rfind("LoadConst", 0) == 0 || i.mnemonic == "GetGlobalObject" ||
+               i.mnemonic == "GetBuiltinClosure" || i.mnemonic.rfind("LoadParam", 0) == 0 || i.mnemonic == "StrictEq" || i.mnemonic == "StrictNeq";
+    }
+
+    // Drops the constants reloaded after a yield, then what nobody reads.
+    void cleanUp() {
+        dropReloads();
+        while (dropUnread()) {}
+    }
+
+    static bool isConstantLoad(const Instruction& i) {
+        return i.mnemonic.rfind("LoadConst", 0) == 0 || i.mnemonic == "GetGlobalObject" ||
+               i.mnemonic == "GetBuiltinClosure";
+    }
+
+    // Whether it gives the same value each time step() runs it.
+    bool isReload(const Instruction& i) const { return isConstantLoad(i) || constantAt_.count(i.offset); }
+
+    // Drops what can't be reached any more.
+    void prune() {
+        std::vector<bool> seen(out_.size(), false);
+        std::vector<uint32_t> work{0};
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            if (seen[b]) continue;
+            seen[b] = true;
+            work.insert(work.end(), out_[b].succ.begin(), out_[b].succ.end());
+            work.insert(work.end(), out_[b].tries.begin(), out_[b].tries.end());
+        }
+        for (uint32_t b = 0; b < out_.size(); b++)
+            if (!seen[b]) { out_[b] = Out{}; out_[b].dead = true; }
+    }
+
+    // ---- yield* -------------------------------------------------------------
+    // Hermes writes `yield* source` out (genYieldStarExpr in lib/IRGen/ESTreeIRGen-expr.cpp
+    // of its source):
+    //     start:   it = source[Symbol.iterator](); check it; next = it.next; received = undefined
+    //     loop:    result = next.call(it, received); check it; if (result.done) goto exit
+    //              yield the result as it is; goto resume
+    //     resume:  received = what was sent; if (!returning) goto loop
+    //              it.return, if any, is called: done, or yield again and goto resume
+    //     catch around the yields: the same with it.throw
+    //     exit:    the value is result.value
+    // It becomes one instruction, `YieldStar value, returning, source`, and a branch
+    // on `returning` to the code that runs then.
+
+    bool calls(const Instruction& i, const char* builtin) const {
+        return calledBuiltin(i, format_) == builtin;
+    }
+    bool readsProperty(const Instruction& i, const std::string& name) const {
+        const auto& strings = self_.strings();
+        return isGetById(i.mnemonic) && i.operands.size() >= 4 && i.operands[3].u32 < strings.size() &&
+               strings[i.operands[3].u32] == name;
+    }
+    bool isDelegated(const Out& o) const {
+        return yields(o) && std::any_of(o.code.begin(), o.code.end(), [&](const Instruction& i) {
+            return calls(i, "HermesBuiltin.generatorSetDelegated") || i.mnemonic == "SetDelegated"; });
+    }
+    static size_t lastWrite(const std::vector<Instruction>& code, size_t before, uint32_t r) {
+        for (size_t k = before; k-- > 0;) {
+            const auto w = writtenRegisters(code[k]);
+            if (std::find(w.begin(), w.end(), r) != w.end()) return k;
+        }
+        throw GiveUp{};
+    }
+    // Past the blocks that only move values around.
+    uint32_t skipMoves(uint32_t b) const {
+        for (size_t steps = 0; steps < out_.size(); steps++) {
+            const Out& o = out_[b];
+            if (o.succ.size() != 1 || yields(o) || !std::all_of(o.code.begin(), o.code.end(), [](const Instruction& i) {
+                    return harmless(i) || i.mnemonic[0] == 'J'; })) return b;
+            b = o.succ[0];
+        }
+        return b;
+    }
+    // The register an instruction tests, before the copies made in its block.
+    static uint32_t testedBy(const Out& o) {
+        uint32_t r = o.code.back().operands.at(1).u32;
+        for (size_t k = o.code.size() - 1; k-- > 0;)
+            if (isMove(o.code[k].mnemonic) && o.code[k].operands[0].u32 == r) r = o.code[k].operands[1].u32;
+        return r;
+    }
+    // Where a block goes when the register it tests is true, or false.
+    static uint32_t branchOf(const Out& o, bool value) {
+        if (o.succ.size() != 2 || o.code.empty()) throw GiveUp{};
+        const std::string mn = shortName(o.code.back().mnemonic);
+        if (mn != "JmpTrue" && mn != "JmpFalse") throw GiveUp{};
+        return o.succ[(mn == "JmpTrue") == value ? 0 : 1];
+    }
+    // Replaces `result.value`, the first thing `b` computes, by the value of YieldStar.
+    void takeValue(uint32_t b) {
+        for (auto& i : out_[b].code) {
+            if (readsProperty(i, "value")) { i = move(i.operands[0].u32, sent_); return; }
+            if (!harmless(i)) break;
+        }
+        throw GiveUp{};
+    }
+
+    void foldYieldStars() {
+        std::set<uint32_t> resumes;  // the yields of one `yield*` share it
+        for (const Out& o : out_)
+            if (!o.dead && isDelegated(o)) resumes.insert(o.succ.at(0));
+        for (uint32_t r : resumes) foldYieldStar(r);
+        prune();
+        for (const Out& o : out_)
+            if (!o.dead && isDelegated(o)) throw GiveUp{};
+    }
+
+    void foldYieldStar(uint32_t resume) {
+        const Out& r = out_[resume];
+        const auto resumption = std::find_if(r.code.begin(), r.code.end(), [](const Instruction& i) {
+            return i.mnemonic == "ResumeGenerator"; });
+        if (resumption == r.code.end() || r.succ.size() != 2 || testedBy(r) != resumption->operands[1].u32) throw GiveUp{};
+
+        const uint32_t loop = skipMoves(branchOf(r, false));
+        const uint32_t exit = branchOf(out_[loop], true);
+        auto goesOn = [&](uint32_t b) {
+            b = skipMoves(b);
+            return isDelegated(out_[b]) && out_[b].succ[0] == resume;
+        };
+        auto checks = [&](uint32_t b) {
+            return std::any_of(out_[b].code.begin(), out_[b].code.end(), [&](const Instruction& i) {
+                return calls(i, "HermesBuiltin.ensureObject"); });
+        };
+        if (!checks(loop) || !goesOn(branchOf(out_[loop], false))) throw GiveUp{};
+
+        // .return(): is there a method, and is the iterator done after it?
+        const uint32_t returned = skipMoves(branchOf(r, true));
+        const Out& method = out_[returned];
+        const std::string test = method.succ.size() == 2 ? shortName(method.code.back().mnemonic) : "";
+        if ((test != "JStrictEqual" && test != "JmpTrue") ||
+            std::none_of(method.code.begin(), method.code.end(), [&](const Instruction& i) {
+                return calls(i, "HermesBuiltin.getMethod"); })) throw GiveUp{};
+        const uint32_t called = method.succ[1];
+        if (!checks(called) || !goesOn(branchOf(out_[called], false))) throw GiveUp{};
+        const uint32_t finished = branchOf(out_[called], true);
+
+        std::optional<uint32_t> start;
+        const auto preds = predecessors();
+        for (uint32_t p : preds[loop]) {
+            if (p == resume || (preds[p].size() == 1 && preds[p][0] == resume)) continue;
+            if (start) throw GiveUp{};
+            start = p;
+        }
+        if (!start || out_[*start].succ.size() != 1) throw GiveUp{};
+        auto& code = out_[*start].code;
+        size_t check = code.size();
+        while (check-- > 0 && !calls(code[check], "HermesBuiltin.ensureObject")) {}
+        if (check >= code.size()) throw GiveUp{};
+        size_t call = check;
+        while (call-- > 0 && (code[call].mnemonic.rfind("Call", 0) != 0 || code[call].mnemonic.rfind("CallBuiltin", 0) == 0)) {}
+        if (call >= code.size()) throw GiveUp{};
+        const bool inFrame = code[call].mnemonic != "Call1";
+        if (inFrame && code[call].mnemonic != "Call") throw GiveUp{};
+        const uint32_t source = inFrame ? static_cast<uint32_t>(thisReg_) : code[call].operands.at(2).u32;
+        const size_t function = lastWrite(code, call, code[call].operands.at(1).u32);
+        if (code[function].mnemonic != "GetByVal") throw GiveUp{};
+        const size_t key = lastWrite(code, function, code[function].operands.at(2).u32);
+        if (!readsProperty(code[key], "iterator")) throw GiveUp{};
+        size_t next = check;
+        while (next < code.size() && !readsProperty(code[next], "next")) next++;
+        if (next == code.size()) throw GiveUp{};
+        std::set<size_t> gone{function, key, check, next};
+        // `Symbol` may come from a register loaded earlier.
+        for (size_t k = key; k-- > 0;) {
+            const auto w = writtenRegisters(code[k]);
+            if (std::find(w.begin(), w.end(), code[key].operands.at(1).u32) == w.end()) continue;
+            if (readsProperty(code[k], "Symbol")) gone.insert(k);
+            break;
+        }
+        code[call] = make("YieldStar", {regOp(sent_), regOp(returning_), regOp(source)});
+        if (!code.empty() && code.back().mnemonic[0] == 'J') code.pop_back();
+        for (auto it = gone.rbegin(); it != gone.rend(); ++it) code.erase(code.begin() + static_cast<long>(*it));
+        Operand address{};
+        address.type = Operand::Type::Addr32;
+        code.push_back(make("JmpTrue", {address, regOp(returning_)}));
+        takeValue(exit);
+        if (finished != exit) takeValue(finished);
+        out_[*start].succ = {finished, exit};
+        out_[*start].pure = false;
+    }
+    void dropReloads() {
+        using Held = std::map<uint32_t, uint32_t>;  // register -> offset of the load it holds
+        std::vector<std::optional<Held>> in(out_.size());
+        std::set<uint32_t> work;
+        auto reachHeld = [&](uint32_t b, const Held& h) {
+            if (!in[b]) { in[b] = h; work.insert(b); }
+            else if (intersectEqual(*in[b], h)) work.insert(b);
+        };
+        auto step = [&](Held& h, const Instruction& i) {
+            for (uint32_t r : writtenRegisters(i)) h.erase(r);
+            if (isReload(i)) h[i.operands.at(0).u32] = i.offset;
+        };
+        reachHeld(0, {});
+        while (!work.empty()) {
+            const uint32_t b = *work.begin();
+            work.erase(work.begin());
+            Held h = *in[b];
+            const auto& handlers = out_[b].tries;
+            auto toHandler = [&] { if (!handlers.empty()) reachHeld(handlers[0], h); };
+            toHandler();
+            for (const auto& i : out_[b].code) { step(h, i); toHandler(); }
+            for (uint32_t s : out_[b].succ) reachHeld(s, h);
+        }
+        for (uint32_t b = 0; b < out_.size(); b++) {
+            if (!in[b]) continue;
+            Held h = *in[b];
+            std::vector<Instruction> kept;
+            for (const auto& i : out_[b].code) {
+                auto it = isReload(i) ? h.find(i.operands.at(0).u32) : h.end();
+                if (it != h.end() && it->second == i.offset) continue;
+                step(h, i);
+                kept.push_back(i);
+            }
+            out_[b].code = std::move(kept);
+        }
+    }
+
+    // The registers read before being written from the start of each block on.
+    std::vector<std::set<uint32_t>> liveness() const {
+        std::vector<std::set<uint32_t>> live(out_.size());
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (uint32_t b = static_cast<uint32_t>(out_.size()); b-- > 0;) {
+                if (out_[b].dead) continue;
+                std::set<uint32_t> now = liveOut(b, live);
+                const auto& handlers = out_[b].tries;
+                for (size_t k = out_[b].code.size(); k-- > 0;) back(now, out_[b].code[k], handlers, live);
+                if (now.size() != live[b].size()) { live[b] = std::move(now); changed = true; }
+            }
+        }
+        return live;
+    }
+
+    std::set<uint32_t> liveOut(uint32_t b, const std::vector<std::set<uint32_t>>& live) const {
+        std::set<uint32_t> now;
+        for (uint32_t s : out_[b].succ) now.insert(live[s].begin(), live[s].end());
+        return now;
+    }
+
+    void back(std::set<uint32_t>& now, const Instruction& i, const std::vector<uint32_t>& handlers,
+              const std::vector<std::set<uint32_t>>& live) const {
+        for (uint32_t r : writtenRegisters(i)) now.erase(r);
+        if (!handlers.empty()) {
+            const auto& h = live[handlers[0]];
+            now.insert(h.begin(), h.end());
+        }
+        for (uint32_t r : reads(i)) now.insert(r);
+    }
+
+    bool dropUnread() {
+        const auto live = liveness();
+        bool dropped = false;
+        for (uint32_t b = 0; b < out_.size(); b++) {
+            if (out_[b].dead) continue;
+            std::set<uint32_t> now = liveOut(b, live);
+            const auto& handlers = out_[b].tries;
+            auto& code = out_[b].code;
+            for (size_t k = code.size(); k-- > 0;) {
+                if (isRemovable(code[k]) && !now.count(code[k].operands.at(0).u32)) {
+                    code.erase(code.begin() + static_cast<long>(k));
+                    dropped = true;
+                } else {
+                    back(now, code[k], handlers, live);
+                }
+            }
+        }
+        return dropped;
+    }
+
+    // `sent = yield x; r = sent;` with no other use of `sent` is `r = yield x;`.
+    void nameSentValues() {
+        dropReloads();
+        while (dropUnread()) {}
+        const auto live = liveness();
+        for (uint32_t b = 0; b < out_.size(); b++) {
+            auto& code = out_[b].code;
+            if (code.empty() || code[0].mnemonic != "ResumeGenerator" || code[0].operands[0].u32 != sent_) continue;
+            const auto& handlers = out_[b].tries;
+            if (!handlers.empty() && live[handlers[0]].count(sent_)) continue;
+            size_t copy = 0;
+            for (size_t k = 1; k < code.size() && !copy; k++)
+                if (isMove(code[k].mnemonic) && code[k].operands[1].u32 == sent_) copy = k;
+            if (!copy) continue;
+            const uint32_t to = code[copy].operands[0].u32;
+            bool alone = !liveOut(b, live).count(sent_);
+            for (size_t k = 1; k < code.size(); k++) {
+                if (k == copy) continue;
+                const auto r = reads(code[k]), w = writtenRegisters(code[k]);
+                alone &= std::find(r.begin(), r.end(), sent_) == r.end();
+                if (k < copy)
+                    alone &= std::find(r.begin(), r.end(), to) == r.end() &&
+                             std::find(w.begin(), w.end(), to) == w.end();
+            }
+            if (!alone || (!handlers.empty() && live[handlers[0]].count(to))) continue;
+            code[0].operands[0] = regOp(to);
+            code.erase(code.begin() + static_cast<long>(copy));
+        }
+    }
+
+    // ---- Result -------------------------------------------------------------
+
+    StepGenerator layOut() {
+        // Reverse postorder, so that the blocks read in the order they run.
+        std::vector<uint32_t> order;
+        std::vector<uint8_t> seen(out_.size(), 0);
+        std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
+        auto next = [&](uint32_t b) {
+            std::vector<uint32_t> all;
+            const auto& handlers = out_[b].tries;
+            if (!handlers.empty()) all.push_back(handlers[0]);
+            all.insert(all.end(), out_[b].succ.begin(), out_[b].succ.end());
+            return all;
+        };
+        seen[0] = 1;
+        while (!stack.empty()) {
+            auto& [b, k] = stack.back();
+            const auto all = next(b);
+            if (k == all.size()) { order.push_back(b); stack.pop_back(); continue; }
+            const uint32_t s = all[k++];
+            if (!seen[s]) { seen[s] = 1; stack.push_back({s, 0}); }
+        }
+        std::reverse(order.begin(), order.end());
+
+        StepGenerator g;
+        std::map<uint32_t, uint32_t> idOf;
+        for (uint32_t b : order) {
+            BasicBlock bb;
+            bb.id = idOf[b] = static_cast<uint32_t>(g.cfg.blocks.size());
+            bb.startOffset = nextOffset_;
+            bb.endOffset = nextOffset_ += 2;
+            bb.instructions = out_[b].code;
+            if (!bb.instructions.empty() && bb.instructions.back().mnemonic[0] == 'J' && out_[b].succ.size() < 2)
+                bb.instructions.pop_back();
+            g.instrs.insert(g.instrs.end(), bb.instructions.begin(), bb.instructions.end());
+            g.cfg.blocks.push_back(std::move(bb));
+        }
+        auto addEdge = [&](uint32_t from, uint32_t to, EdgeKind kind) {
+            g.cfg.blocks[from].successors.push_back({to, kind});
+            g.cfg.blocks[to].predecessors.push_back(from);
+        };
+        // One per `try`, by its catch. The more there are around it, the further in it is.
+        std::map<uint32_t, size_t> depth;
+        for (uint32_t b : order)
+            for (size_t k = 0; k < out_[b].tries.size(); k++) {
+                size_t& d = depth[out_[b].tries[k]];
+                d = std::max(d, out_[b].tries.size() - k);
+            }
+        std::vector<std::pair<size_t, uint32_t>> tries;
+        for (const auto& [c, d] : depth) tries.push_back({d, c});
+        std::stable_sort(tries.begin(), tries.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (uint32_t b : order) {
+            const uint32_t id = idOf[b];
+            const auto& succ = out_[b].succ;
+            const bool jumps = succ.size() == 2 && !isTableSwitch(out_[b].code.back().mnemonic);
+            for (size_t k = 0; k < succ.size(); k++)
+                addEdge(id, idOf.at(succ[k]),
+                        yields(out_[b]) ? EdgeKind::GeneratorResume
+                        : jumps ? (k ? EdgeKind::CondFallThru : EdgeKind::CondTaken)
+                        : succ.size() == 1 ? EdgeKind::Jump
+                                           : (k ? EdgeKind::SwitchCase : EdgeKind::SwitchDefault));
+        }
+        for (const auto& [d, h] : tries) {
+            (void)d;
+            const uint32_t target = idOf.at(h);
+            for (uint32_t b : order) {
+                const auto& handlers = out_[b].tries;
+                if (std::find(handlers.begin(), handlers.end(), h) == handlers.end()) continue;
+                const BasicBlock& bb = g.cfg.blocks[idOf[b]];
+                g.handlers.push_back({bb.startOffset, bb.endOffset, g.cfg.blocks[target].startOffset});
+                addEdge(idOf[b], target, EdgeKind::ExceptionHandler);
+            }
+        }
+        g.cfg.entryId = 0;
+        markLoops(g.cfg);
+        return g;
+    }
+
+    const HBCFile& self_;
+    const FunctionInfo& fi_;
+    const FormatVersion* format_;
+    const int64_t thisReg_;
+    const uint32_t sent_, returning_;        // registers for the two results of a yield
+    uint32_t nextOffset_;
+    std::vector<Out> out_;                   // the first is the entry
+    std::set<uint32_t> constantAt_;          // offsets of instructions known to compute a constant
+};
+
+class Rebuilder : private Body {
 public:
     Rebuilder(const HBCFile& self, uint32_t step, Creation creation)
-        : self_(self), step_(step), made_(std::move(creation)), fi_(self.functions()[step]),
-          format_(formatForVersion(self.version())), instrs_(self.disasm(step)),
-          cfg_(buildCFG(instrs_, fi_.bytecodeSizeInBytes, self.version(), fi_.exceptionHandlers)) {
-        thisReg_ = static_cast<int64_t>(fi_.frameSize) - format_->callerExtraRegisters() - 1;
-        sent_ = fi_.frameSize;
-        returning_ = fi_.frameSize + 1;
-        nextOffset_ = fi_.bytecodeSizeInBytes + 1;
-    }
+        : Body(self, step), step_(step), made_(std::move(creation)), instrs_(self.disasm(step)),
+          cfg_(buildCFG(instrs_, fi_.bytecodeSizeInBytes, self.version(), fi_.exceptionHandlers)) {}
 
     StepGenerator run() {
         prepare();
         propagate();
         emitAll();
         mergeBlocks();
+        for (Out& o : out_)
+            for (uint32_t h : chain(o.handler)) o.tries.push_back(handlerOut_.at(h));
+        prune();
+        foldYieldStars();
         nameSentValues();
         cleanUp();
         return layOut();
@@ -226,15 +689,6 @@ private:
         known = it != m.end() && it->second.kind != Known::Unset;
         return known ? it->second : Known{};
     }
-
-    Instruction make(const std::string& mnemonic, std::vector<Operand> operands) {
-        Instruction i{};
-        i.offset = nextOffset_++;
-        i.mnemonic = mnemonic;
-        i.operands = std::move(operands);
-        return i;
-    }
-    Instruction move(uint32_t to, uint32_t from) { return make("Mov", {regOp(to), regOp(from)}); }
 
     // `a === b`, where it is about the action or a hidden variable.
     struct Verdict {
@@ -363,11 +817,6 @@ private:
         return out;
     }
 
-    static bool endsInJump(const BasicBlock& bb) {
-        return !bb.instructions.empty() && (bb.instructions.back().mnemonic[0] == 'J' ||
-                                            isTableSwitch(bb.instructions.back().mnemonic));
-    }
-
     struct Decision {
         std::optional<size_t> taken;  // index in successors(), if known
         bool onReturn = false;        // successor 0 is taken when returning
@@ -464,18 +913,11 @@ private:
         return it != st.slots.end() && it->second.n == EXECUTING;
     }
 
-    // Can run before the body, or more than once, without anyone noticing, and
-    // never throws.
-    static bool harmless(const Instruction& i) {
-        const std::string& m = i.mnemonic;
-        return isMove(m) || m.rfind("LoadConst", 0) == 0 || m.rfind("LoadParam", 0) == 0 || isEnvLoad(m) ||
-               isEnvStore(m) || m == "StrictEq" || m == "StrictNeq" || m == "GetGlobalObject" ||
-               m == "GetParentEnvironment" || m == "GetEnvironment" || m == "GetClosureEnvironment" ||
-               m == "Catch" || m == "ProfilePoint" || m == "Unreachable" || m == "NewObjectWithBuffer" ||
-               m == "NewObjectWithBufferLong" || m.rfind("PutOwnBySlotIdx", 0) == 0;
-    }
-
-    struct Exit { enum Kind : uint8_t { None, Yield, Return } kind = None; uint32_t next = 0; };
+    struct Exit {
+        enum Kind : uint8_t { None, Yield, Return } kind = None;
+        uint32_t next = 0;
+        bool delegated = false;  // `yield*`: the object is what the inner iterator returned
+    };
 
     // Which kind of `return { value, done }` a block ends in.
     Exit exitOf(const BasicBlock& bb, const State& st) const {
@@ -488,12 +930,13 @@ private:
         }
         auto result = object ? results_.find(object->offset) : results_.end();
         auto s = st.slots.find(state_);
-        if (result == results_.end() || s == st.slots.end() || s->second.kind != Known::Hidden) throw GiveUp{};
-        const SLPTag done = result->second[1].tag;
+        const bool delegated = result == results_.end();
+        if (s == st.slots.end() || s->second.kind != Known::Hidden) throw GiveUp{};
+        const SLPTag done = delegated ? SLPTag::False : result->second[1].tag;
         if (s->second.n == COMPLETED && done == SLPTag::True) return {Exit::Return};
         auto next = next_ ? st.slots.find(*next_) : st.slots.end();
         if (s->second.n != SUSPENDED || done != SLPTag::False || next == st.slots.end()) throw GiveUp{};
-        return {Exit::Yield, static_cast<uint32_t>(next->second.n)};
+        return {Exit::Yield, static_cast<uint32_t>(next->second.n), delegated};
     }
 
     // Not known where code from inside and outside a `try` meets, up to the next
@@ -574,19 +1017,7 @@ private:
         }
     }
 
-    static bool harmlessJump(const Instruction& i) {
-        return i.mnemonic.rfind("Jmp", 0) == 0 || i.mnemonic.rfind("JStrict", 0) == 0 || isTableSwitch(i.mnemonic);
-    }
-
     // ---- Output blocks ------------------------------------------------------
-
-    struct Out {
-        std::vector<Instruction> code;
-        std::vector<uint32_t> succ;   // indices in out_
-        uint32_t handler = 0;         // the innermost `try` it is in, 0 for none
-        bool pure = true;             // nothing in it throws: it fits in any `try`
-        bool dead = false;
-    };
 
     uint32_t outOf(NodeId id) {
         auto it = outAt_.find(id);
@@ -740,6 +1171,15 @@ private:
     void emitExit(uint32_t n, const Instruction& ret, Exit exit) {
         auto& code = out_[n].code;
         const uint32_t object = ret.operands.at(0).u32;
+        if (exit.delegated) {
+            code.push_back(make("SetDelegated", {}));
+            code.push_back(make("SaveGenerator", {}));
+            code.push_back(ret);
+            out_[n].pure = false;
+            const uint32_t next = outOf({Resume, exit.next});
+            out_[n].succ = {next};
+            return;
+        }
         size_t at = code.size();
         while (at-- > 0) {
             const auto w = writtenRegisters(code[at]);
@@ -804,14 +1244,6 @@ private:
 
     // ---- Clean-up -----------------------------------------------------------
 
-    std::vector<std::vector<uint32_t>> predecessors() const {
-        std::vector<std::vector<uint32_t>> preds(out_.size());
-        for (uint32_t b = 0; b < out_.size(); b++)
-            if (!out_[b].dead)
-                for (uint32_t s : out_[b].succ) preds[s].push_back(b);
-        return preds;
-    }
-
     void mergeBlocks() {
         auto preds = predecessors();
         for (const auto& [h, c] : handlerOut_) { (void)h; preds[c].push_back(NO_TARGET); }
@@ -840,39 +1272,6 @@ private:
     bool handlerStart(uint32_t b) const {
         return std::any_of(handlerOut_.begin(), handlerOut_.end(), [&](const auto& kv) { return kv.second == b; });
     }
-    static bool yields(const Out& o) { return !o.succ.empty() && !o.code.empty() && o.code.back().mnemonic == "Ret"; }
-
-    std::vector<uint32_t> reads(const Instruction& i) const {
-        std::vector<uint32_t> out;
-        if (i.mnemonic == "ResumeGenerator") return out;
-        const std::string& mn = i.mnemonic;
-        if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") return out;
-        // Environments aren't kept in registers here: see run().
-        const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) || isClosureOrGenerator(mn) ? 1 : SIZE_MAX;
-        const bool writes = !writtenRegisters(i).empty();
-        for (size_t k = writes ? 1 : 0; k < i.operands.size(); k++)
-            if (k != env && isRegisterOperand(i.operands[k])) out.push_back(i.operands[k].u32);
-        const FrameArgs args = frameArgs(i);
-        for (uint32_t k = args.hasThis ? 0 : 1; args.used && k < args.count && k <= thisReg_; k++)
-            out.push_back(static_cast<uint32_t>(thisReg_ - k));
-        return out;
-    }
-
-    bool isRemovable(const Instruction& i) const {
-        return constantAt_.count(i.offset) || isMove(i.mnemonic) || i.mnemonic.rfind("LoadConst", 0) == 0 || i.mnemonic == "GetGlobalObject" ||
-               i.mnemonic.rfind("LoadParam", 0) == 0 || i.mnemonic == "StrictEq" || i.mnemonic == "StrictNeq";
-    }
-
-    // Drops the constants reloaded after a yield, then what nobody reads.
-    void cleanUp() {
-        dropReloads();
-        while (dropUnread()) {}
-    }
-
-    static bool isConstantLoad(const Instruction& i) {
-        return i.mnemonic.rfind("LoadConst", 0) == 0 || i.mnemonic == "GetGlobalObject";
-    }
-
     // An operator on such constants: the optimizer moves those there too.
     bool computesConstant(const Instruction& i, const std::set<uint32_t>& constants) const {
         static const std::set<std::string> OPERATORS = {
@@ -885,210 +1284,10 @@ private:
                std::all_of(r.begin(), r.end(), [&](uint32_t x) { return constants.count(x) != 0; });
     }
 
-    // Whether it gives the same value each time step() runs it.
-    bool isReload(const Instruction& i) const { return isConstantLoad(i) || constantAt_.count(i.offset); }
-
-    void dropReloads() {
-        using Held = std::map<uint32_t, uint32_t>;  // register -> offset of the load it holds
-        std::vector<std::optional<Held>> in(out_.size());
-        std::set<uint32_t> work;
-        auto reachHeld = [&](uint32_t b, const Held& h) {
-            if (!in[b]) { in[b] = h; work.insert(b); }
-            else if (intersectEqual(*in[b], h)) work.insert(b);
-        };
-        auto step = [&](Held& h, const Instruction& i) {
-            for (uint32_t r : writtenRegisters(i)) h.erase(r);
-            if (isReload(i)) h[i.operands.at(0).u32] = i.offset;
-        };
-        reachHeld(0, {});
-        while (!work.empty()) {
-            const uint32_t b = *work.begin();
-            work.erase(work.begin());
-            Held h = *in[b];
-            const auto handlers = chain(out_[b].handler);
-            auto toHandler = [&] { if (!handlers.empty()) reachHeld(handlerOut_.at(handlers[0]), h); };
-            toHandler();
-            for (const auto& i : out_[b].code) { step(h, i); toHandler(); }
-            for (uint32_t s : out_[b].succ) reachHeld(s, h);
-        }
-        for (uint32_t b = 0; b < out_.size(); b++) {
-            if (!in[b]) continue;
-            Held h = *in[b];
-            std::vector<Instruction> kept;
-            for (const auto& i : out_[b].code) {
-                auto it = isReload(i) ? h.find(i.operands.at(0).u32) : h.end();
-                if (it != h.end() && it->second == i.offset) continue;
-                step(h, i);
-                kept.push_back(i);
-            }
-            out_[b].code = std::move(kept);
-        }
-    }
-
-    // The registers read before being written from the start of each block on.
-    std::vector<std::set<uint32_t>> liveness() const {
-        std::vector<std::set<uint32_t>> live(out_.size());
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (uint32_t b = static_cast<uint32_t>(out_.size()); b-- > 0;) {
-                if (out_[b].dead) continue;
-                std::set<uint32_t> now = liveOut(b, live);
-                const auto handlers = chain(out_[b].handler);
-                for (size_t k = out_[b].code.size(); k-- > 0;) back(now, out_[b].code[k], handlers, live);
-                if (now.size() != live[b].size()) { live[b] = std::move(now); changed = true; }
-            }
-        }
-        return live;
-    }
-
-    std::set<uint32_t> liveOut(uint32_t b, const std::vector<std::set<uint32_t>>& live) const {
-        std::set<uint32_t> now;
-        for (uint32_t s : out_[b].succ) now.insert(live[s].begin(), live[s].end());
-        return now;
-    }
-
-    void back(std::set<uint32_t>& now, const Instruction& i, const std::vector<uint32_t>& handlers,
-              const std::vector<std::set<uint32_t>>& live) const {
-        for (uint32_t r : writtenRegisters(i)) now.erase(r);
-        if (!handlers.empty()) {
-            const auto& h = live[handlerOut_.at(handlers[0])];
-            now.insert(h.begin(), h.end());
-        }
-        for (uint32_t r : reads(i)) now.insert(r);
-    }
-
-    bool dropUnread() {
-        const auto live = liveness();
-        bool dropped = false;
-        for (uint32_t b = 0; b < out_.size(); b++) {
-            if (out_[b].dead) continue;
-            std::set<uint32_t> now = liveOut(b, live);
-            const auto handlers = chain(out_[b].handler);
-            auto& code = out_[b].code;
-            for (size_t k = code.size(); k-- > 0;) {
-                if (isRemovable(code[k]) && !now.count(code[k].operands.at(0).u32)) {
-                    code.erase(code.begin() + static_cast<long>(k));
-                    dropped = true;
-                } else {
-                    back(now, code[k], handlers, live);
-                }
-            }
-        }
-        return dropped;
-    }
-
-    // `sent = yield x; r = sent;` with no other use of `sent` is `r = yield x;`.
-    void nameSentValues() {
-        dropReloads();
-        while (dropUnread()) {}
-        const auto live = liveness();
-        for (uint32_t b = 0; b < out_.size(); b++) {
-            auto& code = out_[b].code;
-            if (code.empty() || code[0].mnemonic != "ResumeGenerator" || code[0].operands[0].u32 != sent_) continue;
-            const auto handlers = chain(out_[b].handler);
-            if (!handlers.empty() && live[handlerOut_.at(handlers[0])].count(sent_)) continue;
-            size_t copy = 0;
-            for (size_t k = 1; k < code.size() && !copy; k++)
-                if (isMove(code[k].mnemonic) && code[k].operands[1].u32 == sent_) copy = k;
-            if (!copy) continue;
-            const uint32_t to = code[copy].operands[0].u32;
-            bool alone = !liveOut(b, live).count(sent_);
-            for (size_t k = 1; k < code.size(); k++) {
-                if (k == copy) continue;
-                const auto r = reads(code[k]), w = writtenRegisters(code[k]);
-                alone &= std::find(r.begin(), r.end(), sent_) == r.end();
-                if (k < copy)
-                    alone &= std::find(r.begin(), r.end(), to) == r.end() &&
-                             std::find(w.begin(), w.end(), to) == w.end();
-            }
-            if (!alone || (!handlers.empty() && live[handlerOut_.at(handlers[0])].count(to))) continue;
-            code[0].operands[0] = regOp(to);
-            code.erase(code.begin() + static_cast<long>(copy));
-        }
-    }
-
-    // ---- Result -------------------------------------------------------------
-
-    StepGenerator layOut() {
-        // Reverse postorder, so that the blocks read in the order they run.
-        std::vector<uint32_t> order;
-        std::vector<uint8_t> seen(out_.size(), 0);
-        std::vector<std::pair<uint32_t, size_t>> stack{{0, 0}};
-        auto next = [&](uint32_t b) {
-            std::vector<uint32_t> all;
-            const auto handlers = chain(out_[b].handler);
-            if (!handlers.empty()) all.push_back(handlerOut_.at(handlers[0]));
-            all.insert(all.end(), out_[b].succ.begin(), out_[b].succ.end());
-            return all;
-        };
-        seen[0] = 1;
-        while (!stack.empty()) {
-            auto& [b, k] = stack.back();
-            const auto all = next(b);
-            if (k == all.size()) { order.push_back(b); stack.pop_back(); continue; }
-            const uint32_t s = all[k++];
-            if (!seen[s]) { seen[s] = 1; stack.push_back({s, 0}); }
-        }
-        std::reverse(order.begin(), order.end());
-
-        StepGenerator g;
-        std::map<uint32_t, uint32_t> idOf;
-        for (uint32_t b : order) {
-            BasicBlock bb;
-            bb.id = idOf[b] = static_cast<uint32_t>(g.cfg.blocks.size());
-            bb.startOffset = nextOffset_;
-            bb.endOffset = nextOffset_ += 2;
-            bb.instructions = out_[b].code;
-            if (!bb.instructions.empty() && bb.instructions.back().mnemonic[0] == 'J' && out_[b].succ.size() < 2)
-                bb.instructions.pop_back();
-            g.instrs.insert(g.instrs.end(), bb.instructions.begin(), bb.instructions.end());
-            g.cfg.blocks.push_back(std::move(bb));
-        }
-        auto addEdge = [&](uint32_t from, uint32_t to, EdgeKind kind) {
-            g.cfg.blocks[from].successors.push_back({to, kind});
-            g.cfg.blocks[to].predecessors.push_back(from);
-        };
-        std::vector<std::pair<size_t, uint32_t>> tries;  // depth, handler
-        for (const auto& [h, c] : handlerOut_)
-            if (idOf.count(c)) tries.push_back({chain(h).size(), h});
-        std::stable_sort(tries.begin(), tries.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (uint32_t b : order) {
-            const uint32_t id = idOf[b];
-            const auto& succ = out_[b].succ;
-            const bool jumps = succ.size() == 2 && !isTableSwitch(out_[b].code.back().mnemonic);
-            for (size_t k = 0; k < succ.size(); k++)
-                addEdge(id, idOf.at(succ[k]),
-                        yields(out_[b]) ? EdgeKind::GeneratorResume
-                        : jumps ? (k ? EdgeKind::CondFallThru : EdgeKind::CondTaken)
-                        : succ.size() == 1 ? EdgeKind::Jump
-                                           : (k ? EdgeKind::SwitchCase : EdgeKind::SwitchDefault));
-        }
-        for (const auto& [depth, h] : tries) {
-            (void)depth;
-            const uint32_t target = idOf.at(handlerOut_.at(h));
-            for (uint32_t b : order) {
-                const auto handlers = chain(out_[b].handler);
-                if (std::find(handlers.begin(), handlers.end(), h) == handlers.end()) continue;
-                const BasicBlock& bb = g.cfg.blocks[idOf[b]];
-                g.handlers.push_back({bb.startOffset, bb.endOffset, g.cfg.blocks[target].startOffset});
-                addEdge(idOf[b], target, EdgeKind::ExceptionHandler);
-            }
-        }
-        g.cfg.entryId = 0;
-        markLoops(g.cfg);
-        return g;
-    }
-
-    const HBCFile& self_;
     const uint32_t step_;
     const Creation made_;
-    const FunctionInfo& fi_;
-    const FormatVersion* format_;
     const std::vector<Instruction> instrs_;
     const CFGData cfg_;
-    int64_t thisReg_ = -1;
-    uint32_t sent_ = 0, returning_ = 0;  // registers for the two results of a yield
-    uint32_t nextOffset_ = 0;
 
     State initial_;
     std::map<uint32_t, uint32_t> slotAt_;    // offset -> variable of the generator object
@@ -1099,16 +1298,64 @@ private:
     std::optional<uint32_t> next_, handlerSlot_;
     Known action_;
     uint8_t id_ = 0;                         // kind of the node being entered
-    std::set<uint32_t> constantAt_;          // offsets of the constants loaded on the way to a user block
     std::vector<Instruction> prologue_;      // constants step() loads at every call
 
     std::map<NodeId, State> in_;
     std::set<NodeId> work_;
-    std::vector<Out> out_;
     std::map<NodeId, uint32_t> outAt_;
     std::vector<NodeId> pending_;
     std::map<uint32_t, bool> caught_;
     std::map<uint32_t, uint32_t> catchTarget_, handlerOut_, parent_;
+};
+
+// The body of a v94-v96 generator, as it is but for `yield*`.
+class YieldStarFolder : private Body {
+public:
+    YieldStarFolder(const HBCFile& self, uint32_t function) : Body(self, function) {
+        const CFGData cfg = buildCFG(self.disasm(function), fi_.bytecodeSizeInBytes, self.version(), fi_.exceptionHandlers);
+        std::set<uint32_t> cuts;
+        for (const auto& h : fi_.exceptionHandlers) { cuts.insert(h.start); cuts.insert(h.end); }
+        std::vector<uint32_t> first(cfg.blocks.size()), last(cfg.blocks.size());
+        if (cfg.entryId != 0) throw GiveUp{};
+        for (const auto& bb : cfg.blocks) {
+            first.at(bb.id) = static_cast<uint32_t>(out_.size());
+            start_.push_back(bb.startOffset);
+            out_.emplace_back();
+            for (const auto& i : bb.instructions) {
+                if (cuts.count(i.offset) && !out_.back().code.empty()) {
+                    out_.back().succ = {static_cast<uint32_t>(out_.size())};
+                    start_.push_back(i.offset);
+                    out_.emplace_back();
+                }
+                out_.back().code.push_back(i);
+            }
+            last[bb.id] = static_cast<uint32_t>(out_.size()) - 1;
+        }
+        for (const auto& bb : cfg.blocks) {
+            Out& o = out_[last[bb.id]];
+            for (const auto& e : bb.successors)
+                if (e.kind != EdgeKind::ExceptionHandler) o.succ.push_back(first[e.targetId]);
+        }
+        for (const auto& h : fi_.exceptionHandlers) {
+            const auto target = std::find(start_.begin(), start_.end(), h.target);
+            if (target == start_.end()) throw GiveUp{};
+            const uint32_t c = static_cast<uint32_t>(target - start_.begin());
+            for (uint32_t b = 0; b < out_.size(); b++)
+                if (start_[b] >= h.start && start_[b] < h.end &&
+                    std::find(out_[b].tries.begin(), out_[b].tries.end(), c) == out_[b].tries.end())
+                    out_[b].tries.push_back(c);
+        }
+    }
+
+    StepGenerator run() {
+        prune();
+        foldYieldStars();
+        cleanUp();
+        return layOut();
+    }
+
+private:
+    std::vector<uint32_t> start_;  // offset of each block
 };
 
 } // namespace
@@ -1124,6 +1371,23 @@ std::optional<StepGenerator> rebuildStepGenerator(const HBCFile& self, uint32_t 
     if (!creation || creation->hidden.empty()) return std::nullopt;
     try {
         return Rebuilder(self, step, std::move(*creation)).run();
+    } catch (const GiveUp&) {
+        return std::nullopt;
+    } catch (const std::out_of_range&) {  // a malformed file
+        return std::nullopt;
+    }
+}
+
+std::optional<StepGenerator> foldYieldStars(const HBCFile& self, uint32_t function) {
+    if (function >= self.functions().size()) return std::nullopt;
+    const FormatVersion* format = formatForVersion(self.version());
+    const auto code = self.disasm(function);
+    if (code.empty() || code.front().mnemonic != "StartGenerator" ||
+        std::none_of(code.begin(), code.end(), [&](const Instruction& i) {
+            return calledBuiltin(i, format) == "HermesBuiltin.generatorSetDelegated"; }))
+        return std::nullopt;
+    try {
+        return YieldStarFolder(self, function).run();
     } catch (const GiveUp&) {
         return std::nullopt;
     } catch (const std::out_of_range&) {  // a malformed file

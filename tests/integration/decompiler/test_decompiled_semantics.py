@@ -246,6 +246,17 @@ GENERATOR_SAMPLES = {
     "yield_in_destructuring": (
         "function f(a) { return drive(function (log) { return (function* () {"
         " var [x = yield 'd', y] = It(log, [undefined, 2, 3], a); log.push(x, y); })(); }); }", ["0", "1"]),
+    "yield_star": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " log.push(yield* It(log, [1, 2, 3], a)); return yield* [4]; })(); }); }", ["0", "1", "2", "3"]),
+    "yield_star_generator": (
+        "function f(a) { return drive(function (log) { function* g() {"
+        " try { log.push(yield a); yield 2; } catch (e) { log.push('c', e); yield 3; } finally { log.push('f'); yield 4; }"
+        " return 5; } return (function* () { return [yield 0, yield* g()]; })(); }); }", ["1"]),
+    "yield_star_in_finally_and_loop": (
+        "function f(a) { return drive(function (log) { return (function* () {"
+        " for (var x of It(log, [[1, 2], [3]], a)) { try { log.push(yield* x); }"
+        " catch (e) { log.push('c', e.message || e); } finally { log.push('f'); } } })(); }); }", ["0", "1", "3"]),
 }
 
 # Array destructuring has no loop: the iterator calls are spelled out.
@@ -533,7 +544,7 @@ def test_for_of(version, sample, opt, tmp_path):
 def test_generator(version, sample, opt, tmp_path):
     code = _check(version, opt, *GENERATOR_SAMPLES[sample], tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
     # Not as the state machine v98+ compiles it to.
-    assert "function*" in code and "yield " in code and "(step)" not in code, code
+    assert "function*" in code and "yield" in code and "(step)" not in code, code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

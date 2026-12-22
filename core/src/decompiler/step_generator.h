@@ -20,7 +20,7 @@
 namespace hbc {
 
 struct StepGenerator {
-    CFGData                           cfg;       // with the four instructions of v94-v96
+    CFGData                           cfg;       // with the four instructions of v94-v96, and YieldStar
     std::vector<Instruction>          instrs;    // the ones in `cfg`, in block order
     std::vector<ExceptionHandlerInfo> handlers;  // one target per `try`, inner first
 };
@@ -35,5 +35,10 @@ std::optional<EnvKey> stepGeneratorState(const HBCFile& self, uint32_t step);
 // end of the function; an instruction kept from the original keeps its own.
 // nullopt if `step` is not such a function, or does anything not understood.
 std::optional<StepGenerator> rebuildStepGenerator(const HBCFile& self, uint32_t step);
+
+// The body of a v94-v96 generator with each `yield*`, a loop in the bytecode, as one
+// instruction `YieldStar value, returning, source`; rebuildStepGenerator() does the
+// same. nullopt if there is none, or one isn't in the form Hermes gives it.
+std::optional<StepGenerator> foldYieldStars(const HBCFile& self, uint32_t function);
 
 } // namespace hbc

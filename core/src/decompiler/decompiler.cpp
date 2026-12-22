@@ -391,6 +391,21 @@ static const char* const DRIVE_WITH_FLAG =
     "throw: {value: (v) => run(thrown, v)}, "
     "return: {value: (v) => paused ? run(next, [v, true]) : run(ret, v)}}); })";
 
+// `yield*` in such a generator: gives [value, returning] too. Otherwise what the
+// VM does for it.
+static const char* const DELEGATE_WITH_FLAG =
+    "(function*(source) { const it = source[Symbol.iterator](); "
+    "const check = (r, m) => { if (Object(r) !== r) throw new TypeError(m + \" an object\"); return r; }; "
+    "check(it, \"iterator is not\"); const next = it.next; let v, returning = false, r = next.call(it, v); "
+    "check(r, \"iterator.next() did not return\"); for (;;) { if (r.done) return [r.value, returning]; "
+    "try { [v, returning] = yield r.value; } catch (e) { const thrown = it.throw; if (thrown == null) { "
+    "const ret = it.return; if (ret != null) check(ret.call(it), \"iterator.return() did not return\"); "
+    "throw new TypeError(\"yield* delegate must have a .throw() method\"); } "
+    "returning = false; r = check(thrown.call(it, e), \"iterator.throw() did not return\"); continue; } "
+    "if (returning) { const ret = it.return; if (ret == null) return [v, true]; "
+    "r = check(ret.call(it, v), \"iterator.return() did not return\"); } "
+    "else r = check(next.call(it, v), \"iterator.next() did not return\"); } })";
+
 // HermesBuiltin.spawnAsync, where the async function could not be rebuilt.
 static const char* const SPAWN_ASYNC =
     "(async function(make, self, args) { const g = make.apply(self, args); let r = g.next(); while (!r.done) { "
@@ -1145,17 +1160,18 @@ private:
     void dropCompletionGuards() {
         std::vector<uint32_t> work;
         for (auto& n : nodes_)
-            if (n.term == Term::Cond && has(n, "ResumeGenerator")) {
+            if (n.term == Term::Cond && (has(n, "ResumeGenerator") || has(n, "YieldStar"))) {
                 const bool ifFalse = n.ins.back()->mnemonic.rfind("JmpFalse", 0) == 0;
                 if (!ifFalse && n.ins.back()->mnemonic.rfind("JmpTrue", 0) != 0) continue;
                 const uint32_t flag = testedRegister(n);
-                if (std::none_of(n.ins.begin(), n.ins.end(), [&](const Instruction* i) {
-                        return i->mnemonic == "ResumeGenerator" && i->operands.size() >= 2 &&
-                               i->operands[1].u32 == flag;
-                    })) continue;
+                const auto resume = std::find_if(n.ins.begin(), n.ins.end(), [&](const Instruction* i) {
+                    return (i->mnemonic == "ResumeGenerator" || i->mnemonic == "YieldStar") &&
+                           i->operands.size() >= 2 && i->operands[1].u32 == flag;
+                });
+                if (resume == n.ins.end()) continue;
                 const size_t done = ifFalse ? 1 : 0;
                 // Before the body starts, .return() never gets here.
-                if (!has(n, "StartGenerator")) {
+                if (!has(n, "StartGenerator") || (*resume)->mnemonic == "YieldStar") {
                     if (resumedWithFlag_) continue;
                     // Nobody calls .return() on the generator behind an async function.
                     if (kind_.async) {
@@ -1163,8 +1179,6 @@ private:
                         n.term = Term::Jump;
                         continue;
                     }
-                    const auto resume = std::find_if(n.ins.begin(), n.ins.end(), [](const Instruction* i) {
-                        return i->mnemonic == "ResumeGenerator"; });
                     std::vector<uint32_t> closes;
                     if (!onlyReturns(n.succ[done], (*resume)->operands[0].u32, closes)) flagMissing_ = true;
                     for (uint32_t it : closes)
@@ -2274,6 +2288,12 @@ private:
         return !n.ins.empty() && isBranchMnemonic(n.ins.back()->mnemonic);
     }
 
+    std::string yieldStar(const Instruction& i) const {
+        const std::string value = regName(ctx_, i.operands.at(0).u32), source = regName(ctx_, i.operands.at(2).u32);
+        if (!resumedWithFlag_) return value + " = yield* " + source + ";";
+        return "[" + value + ", " + regName(ctx_, i.operands[1].u32) + "] = yield* " + DELEGATE_WITH_FLAG + "(" + source + ");";
+    }
+
     // The statements of a node minus its last `skip` instructions, with a
     // "// line N" marker when the source line changes.
     std::string statements(const Node& n, int indent, size_t skip) const {
@@ -2282,7 +2302,8 @@ private:
         const SourceLocation* prev = nullptr;
         for (size_t i = 0; i + skip < n.ins.size(); i++) {
             if (dropped_.count(n.ins[i]) || (!plainForIn_ && forInLists_.count(n.ins[i]))) continue;
-            std::string line = emitExpression(*n.ins[i], ctx_);
+            std::string line = n.ins[i]->mnemonic == "YieldStar" ? yieldStar(*n.ins[i])
+                                                                 : emitExpression(*n.ins[i], ctx_);
             if (line.empty()) continue;
             const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
             if (loc && loc->line && (!prev || loc->line != prev->line)) {
@@ -2798,7 +2819,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     const auto original = self.disasm(functionIndex);
     // The body of a generator on v98+: from here on as on v94-96.
-    const auto step = rebuildStepGenerator(self, functionIndex);
+    auto step = rebuildStepGenerator(self, functionIndex);
+    if (!step) step = foldYieldStars(self, functionIndex);
     const auto& instrs = step ? step->instrs : original;
     // Generator resume edges (SaveGenerator block -> its resume point) let the
     // structurer reconstruct `function*`/`yield` (B23); a non-generator has no

@@ -227,7 +227,8 @@ void markLoops(CFGData& cfg) {
         color[bid] = Color::Gray;
         for (auto& edge : cfg.blocks[bid].successors) {
             if (color[edge.targetId] == Color::Gray) {
-                edge.kind = EdgeKind::BackEdge;
+                // An exception edge stays one: it isn't a jump of the block.
+                if (edge.kind != EdgeKind::ExceptionHandler) edge.kind = EdgeKind::BackEdge;
                 cfg.blocks[edge.targetId].isLoopHeader = true;
                 cfg.hasLoops = true;
             } else if (color[edge.targetId] == Color::White) {
