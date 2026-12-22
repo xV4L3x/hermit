@@ -36,14 +36,19 @@ static std::string strAt(const DecompileContext& ctx, uint32_t idx) {
     return "<str" + std::to_string(idx) + ">";
 }
 
+// Not std::isalpha: it follows the locale, which Python sets (on macOS it accepts
+// bytes of a UTF-8 sequence).
+static bool isAsciiLetter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
 // IdentifierName: valid after a dot (`x.in` is legal), not necessarily as a
 // variable name.
 static bool isIdentifierName(const std::string& s) {
     if (s.empty()) return false;
-    if (!(std::isalpha(static_cast<unsigned char>(s[0])) || s[0] == '_' || s[0] == '$')) return false;
+    if (!(isAsciiLetter(s[0]) || s[0] == '_' || s[0] == '$')) return false;
     for (size_t i = 1; i < s.size(); i++) {
         char c = s[i];
-        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$')) return false;
+        if (!(isAsciiLetter(c) || isAsciiDigit(c) || c == '_' || c == '$')) return false;
     }
     return true;
 }
@@ -80,16 +85,59 @@ static std::string functionRefName(const std::vector<FunctionInfo>& functions, u
     return name;
 }
 
+// The code unit of the unpaired surrogate at s[i] (3 bytes, WTF-8), or 0.
+static uint32_t surrogateAt(const std::string& s, size_t i) {
+    auto byte = [&](size_t k) { return static_cast<uint32_t>(static_cast<unsigned char>(s[k])); };
+    if (byte(i) != 0xED || i + 2 >= s.size() || byte(i + 1) < 0xA0) return 0;
+    return 0xD000 | ((byte(i + 1) & 0x3F) << 6) | (byte(i + 2) & 0x3F);
+}
+
+static std::string hexEscape(const char* prefix, uint32_t value, int digits) {
+    std::string out = prefix;
+    for (int shift = 4 * (digits - 1); shift >= 0; shift -= 4) out += "0123456789abcdef"[(value >> shift) & 15];
+    return out;
+}
+
+// `s` with its unpaired surrogates as \uXXXX, for a regexp literal.
+static std::string escapeSurrogates(const std::string& s) {
+    if (s.find('\xED') == std::string::npos) return s;
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        const uint32_t unit = surrogateAt(s, i);
+        if (unit) { out += hexEscape("\\u", unit, 4); i += 2; }
+        else out += s[i];
+    }
+    return out;
+}
+
+// A name shown in a `//` comment must stay on that line.
+static std::string commentText(std::string s) {
+    for (char& c : s)
+        if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+    for (const char* separator : {"\xE2\x80\xA8", "\xE2\x80\xA9"})
+        for (size_t i; (i = s.find(separator)) != std::string::npos;) s.replace(i, 3, " ");
+    return s;
+}
+
+// Stands for a line break inside a template literal, where indenting the next
+// line would change the text. HBCFile::decompile puts the line breaks back.
+static constexpr char KEPT_NEWLINE = '\x01';
+
 static std::string jsStringLiteral(const std::string& s) {
     std::string out = "\"";
-    for (char c : s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        const char c = s[i];
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
-            default:   out += c;
+            default:
+                if (const uint32_t unit = surrogateAt(s, i)) { out += hexEscape("\\u", unit, 4); i += 2; }
+                else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
+                    out += hexEscape("\\x", static_cast<unsigned char>(c), 2);
+                else out += c;
         }
     }
     out += "\"";
@@ -136,7 +184,8 @@ static std::string propAccess(const std::string& objExpr, const std::string& pro
 static std::string formatDouble(double d) {
     if (std::isnan(d)) return "NaN";
     if (std::isinf(d)) return d > 0 ? "Infinity" : "-Infinity";
-    if (d == static_cast<double>(static_cast<int64_t>(d)) && std::abs(d) < 1e15) {
+    if (d == 0 && std::signbit(d)) return "-0";
+    if (std::abs(d) < 1e15 && d == static_cast<double>(static_cast<int64_t>(d))) {
         return std::to_string(static_cast<int64_t>(d));
     }
     std::ostringstream oss;
@@ -297,6 +346,22 @@ static std::string spreadBuiltinText(const Instruction& instr, const std::string
         const std::string test = annot && annot->lastIsNull ? ""
             : "if (" + args[2] + " === null || Object(" + args[2] + ") === " + args[2] + ") ";
         return test + set + dest + " = undefined;";
+    }
+
+    if (builtin == "HermesBuiltin.exponentiationOperator" && args.size() >= 3)
+        return dest + " = " + args[1] + " ** " + args[2] + ";";
+
+    // A regexp literal sets up the names of its groups by itself.
+    if (builtin == "HermesBuiltin.initRegexNamedGroups") return dest + " = undefined;";
+
+    // The strings of a tagged template, one object per place in the source: only
+    // a tagged template makes one.
+    if (builtin == "HermesBuiltin.getTemplateObject" && annot && !annot->templateRaw.empty()) {
+        std::string text;
+        for (uint32_t id : annot->templateRaw) text += (text.empty() ? "`" : "${0}") + strAt(ctx, id);
+        const bool plain = text.find(KEPT_NEWLINE) == std::string::npos && escapeSurrogates(text) == text;
+        std::replace(text.begin(), text.end(), '\n', KEPT_NEWLINE);
+        if (plain) return dest + " = ((strings) => strings)" + text + "`;";
     }
 
     // Destructuring of null or undefined.
@@ -482,6 +547,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
             enumerable = op.size() < 4 || op[3].u32;
         } else if (annot->slotKey) {
             key = jsStringLiteral(strAt(ctx, *annot->slotKey));
+        } else if (annot->slotIndex) {
+            key = std::to_string(*annot->slotIndex);
         } else if (mn.find("ByIndex") != std::string::npos) {
             key = std::to_string(op[2].u32);
         } else {
@@ -556,6 +623,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         return reg(0) + "[" + reg(2) + "] = " + reg(1) + ";";
     if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && annot && annot->slotKey)
         return propAccess(reg(0), strAt(ctx, *annot->slotKey)) + " = " + reg(1) + ";";
+    if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && annot && annot->slotIndex)
+        return reg(0) + "[" + std::to_string(*annot->slotIndex) + "] = " + reg(1) + ";";
     if (mn == "DelByVal" && op.size() >= 3)
         return reg(0) + " = delete " + reg(1) + "[" + reg(2) + "];";
 
@@ -706,7 +775,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "DirectEval" && op.size() >= 2)
         return reg(0) + " = eval(" + reg(1) + ");";
     if (mn == "CreateRegExp" && op.size() >= 3)
-        return reg(0) + " = /" + strAt(ctx, op[1].u32) + "/" + strAt(ctx, op[2].u32) + ";";
+        return reg(0) + " = /" + escapeSurrogates(strAt(ctx, op[1].u32)) + "/" + strAt(ctx, op[2].u32) + ";";
 
     // ---- "Leaf" control flow (Ret/Throw - Jmp* is handled by structureCFG) ----
     if (mn == "Ret" && op.size() >= 1)   return "return " + reg(0) + ";";
@@ -2495,22 +2564,69 @@ bool createsScopeInLoop(const CFGData& cfg) {
     });
 }
 
-// `lengthMatters`: false for a function whose `length` no code can see.
+// Whether an arrow function would find another `this`, `arguments` or `new.target`.
+bool usesOwnThis(const std::vector<Instruction>& instrs) {
+    return std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
+        const std::string& mn = i.mnemonic;
+        return loadedParam(i) == std::optional<uint32_t>(0) || mn.rfind("LoadThis", 0) == 0 ||
+               mn.find("Arguments") != std::string::npos || mn == "GetNewTarget" ||
+               (isClosureOrGenerator(mn) && !isClosureCreation(mn));  // passes both on
+    });
+}
+
+bool mentions(const std::string& code, const std::string& name) {
+    auto inName = [&](size_t i) {
+        return i < code.size() && (isAsciiLetter(code[i]) || isAsciiDigit(code[i]) || code[i] == '_' || code[i] == '$');
+    };
+    for (size_t i = code.find(name); i != std::string::npos; i = code.find(name, i + 1))
+        if (!(i > 0 && inName(i - 1)) && !inName(i + name.size())) return true;
+    return false;
+}
+
+// A closure with the `name` of the original, and which `new` refuses if it did
+// there (arrows and methods). `rest`: from the parameters on.
+std::string functionExpression(const FunctionInfo& fi, const std::string& params, const std::string& rest,
+                               const std::string& body, bool ownThis) {
+    const bool constructs = !fi.prohibitConstruct;
+    const std::string arrow = "(" + params + ") => " + rest.substr(params.size() + 3);
+    if (fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0) {
+        // Not a plain `r1 = function...`, which would be named "r1".
+        if (constructs) return "(0, function" + rest + ")";
+        if (!ownThis) return "(0, " + arrow + ")";
+        return "({\"\"" + rest + "})[\"\"]";
+    }
+    // The name of a function expression is a variable of its body: only if that
+    // hides nothing.
+    if (constructs && isValidIdentifier(fi.name) && fi.name != "eval" && fi.name != "arguments" &&
+        !mentions(body, fi.name)) return "function " + fi.name + rest;
+    std::string key = isIdentifierName(fi.name) ? fi.name : jsStringLiteral(fi.name);
+    if ((constructs || !ownThis) && fi.name == "__proto__") key = "[\"__proto__\"]";
+    const std::string value = constructs ? ": function" + rest : ownThis ? rest : ": " + arrow;
+    return "({" + key + value + "})" + propAccess("", fi.name);
+}
+
+// `creationVisible`: false for a function that no code can see, only its calls.
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool lengthMatters = true);
+                              bool creationVisible = true);
 
 } // namespace
 
 std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
-    if (!nested) return decompileFunction(*this, functionIndex, nullptr);
-    NestedScopes scopes(*this, functionIndex);
-    return decompileFunction(*this, functionIndex, &scopes);
+    std::string code;
+    if (nested) {
+        NestedScopes scopes(*this, functionIndex);
+        code = decompileFunction(*this, functionIndex, &scopes);
+    } else {
+        code = decompileFunction(*this, functionIndex, nullptr);
+    }
+    std::replace(code.begin(), code.end(), KEPT_NEWLINE, '\n');
+    return code;
 }
 
 namespace {
 
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool lengthMatters) {
+                              bool creationVisible) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -2524,7 +2640,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     // function's original source, which beats any decompilation.
     if (fi.hasPreservedSource && !fi.sourceIsHidden && !isInner) {
         std::ostringstream out;
-        out << "// func[" << functionIndex << "] " << fi.name
+        out << "// func[" << functionIndex << "] " << commentText(fi.name)
             << " \xe2\x80\x94 ORIGINAL SOURCE, NOT decompiled\n";
         out << "// Recovered verbatim from Hermes' Function Source Table "
                "(\"show source\" directive) \xe2\x80\x94 comments and formatting are the author's.\n";
@@ -2595,6 +2711,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         using K = AbstractValue::Kind;
         // Name of a value that is an entity worth naming; "" for constants,
         // object literals and anything unknown (the register stays rN).
+        // It may have been an unpaired surrogate (see HBCFile::strings_wtf8).
+        auto inexact = [](const std::string& name) { return name.find("\xEF\xBF\xBD") != std::string::npos; };
         std::function<std::string(const AbstractValue&)> render = [&](const AbstractValue& v) -> std::string {
             switch (v.kind) {
                 case K::FactoryParam:  return v.index < 8 ? kFactoryParamNames[v.index] : "";
@@ -2611,7 +2729,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                     if (v.base->kind == K::ImportDefault && v.name == "default" && !isES(v.base->index))
                         return "module_" + std::to_string(v.base->index);
                     const std::string b = render(*v.base);
-                    return b.empty() ? "" : propAccess(b, v.name);
+                    return b.empty() || inexact(v.name) ? "" : propAccess(b, v.name);
                 }
                 default: return "";
             }
@@ -2662,7 +2780,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                     an.operandNames[k] = render(*iv.operands[k]);
             const std::string& mn = instr.mnemonic;
             if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
-                iv.operands[1] && iv.operands[1]->kind == K::String)
+                iv.operands[1] && iv.operands[1]->kind == K::String &&
+                !inexact(iv.operands[1]->name))
                 an.operandNames[1] = jsStringLiteral(iv.operands[1]->name);
             if ((mn == "Call1" || mn == "Call2" || mn == "Call3" || mn == "Call4") &&
                 iv.operands.size() >= 3) {
@@ -2680,6 +2799,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                 an.loadValue = render(*iv.result);
         }
         annotateObjectLiterals(self, cfgData, annots);
+        annotateTemplates(cfgData, thisReg, format, annots);
         annotateAccessors(cfgData, values, self.strings(), thisReg, format, annots);
         annotateSpreads(self, cfgData, thisReg, fi.exceptionHandlers, annots);
         annotateCalls(cfgData, thisReg, fi.exceptionHandlers, annots);
@@ -2687,7 +2807,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         for (const auto& rc : self.resolved_calls(functionIndex))
             if (rc.via == ResolvedCall::Via::Export) {
                 auto& an = annots[rc.offset];
-                const std::string target = "-> func[" + std::to_string(rc.callee) + "] " + funcs[rc.callee].name;
+                const std::string target = "-> func[" + std::to_string(rc.callee) + "] " + commentText(funcs[rc.callee].name);
                 an.comment = an.comment.empty() ? target : an.comment + ", " + target;
             }
     }
@@ -2704,7 +2824,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         if (const auto index = loadedParam(instr)) jsParams = std::max(jsParams, std::min(*index, 255u));
     for (uint32_t i = 0; i < jsParams; i++) paramNames.push_back(paramName(i));
 
-    DecompileContext ctx{regNames, funcs, self.strings(), envSlotNames, ownEnvReg,
+    DecompileContext ctx{regNames, funcs, self.strings_wtf8(), envSlotNames, ownEnvReg,
                          self.array_buffer(), self.obj_key_buffer(), self.obj_value_buffer(), self.bigints(), &annots,
                          &paramNames, thisReg, format, {}};
     if (nest) ctx.resumedWithFlag = [&](uint32_t f) { return nest->resumedWithFlag.count(f) != 0; };
@@ -2756,7 +2876,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         if (rest && i == *rest) {
             params += "..." + paramName(i);
             simpleParams = false;
-        } else if (i >= headerParams && lengthMatters && (nest || rest)) {
+        } else if (i >= headerParams && creationVisible && (nest || rest)) {
             // A parameter from the first default value on: not counted in `length`.
             // The body computes the actual default.
             params += paramName(i) + " = undefined";
@@ -2785,9 +2905,14 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         body += "  // each yield gives [value, returning]: returning is true on .return(value)\n";
     body += code;
 
-    if (isInner)
-        return strictOpen + "function" + (isGenerator ? "*" : "") + "(" + params + ") {  // func[" +
-               std::to_string(functionIndex) + "] " + fi.name + "\n" + body + "}" + strictClose;
+    if (isInner) {
+        const std::string rest = "(" + params + ") {  // func[" + std::to_string(functionIndex) + "] " +
+                                 commentText(fi.name) + "\n" + body + "}";
+        if (isGenerator || !creationVisible)
+            return strictOpen + "function" + (isGenerator ? "*" : "") + rest + strictClose;
+        return strictOpen + functionExpression(fi, params, rest, body, usesOwnThis(instrs) || copiesArguments) +
+               strictClose;
+    }
 
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
     bool calledDirectly = false;
@@ -2801,7 +2926,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const std::string name = headerName(fi, functionIndex);
 
     std::ostringstream out;
-    out << "// func[" << functionIndex << "] " << fi.name << " \xe2\x80\x94 decompiled by hermit\n";
+    out << "// func[" << functionIndex << "] " << commentText(fi.name) << " \xe2\x80\x94 decompiled by hermit\n";
     out << "// paramCount = " << fi.paramCount << " (this + " << jsParams
         << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
     if (moduleId >= 0) out << "// module #" << moduleId << "\n";

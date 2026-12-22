@@ -80,8 +80,8 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   skeleton and the synthetic `GeneratorResume` edges, dropping the
   `.return()/.throw()` completion scaffolding, and keep the value sent to
   `.next()` (`r = yield v`); a generator that runs code on `.return()` (`finally`)
-  gets it as a flag, `[r, returning] = yield v`, instead of a `finally` block; `for (k in o)` from `GetPNameList`/`GetNextPName`
-  (a loop whose header also merges registers falls back to an explicit key list).
+  gets it as a flag, `[r, returning] = yield v`, instead of a `finally` block;
+  `for (k in o)` from `GetPNameList`/`GetNextPName` (a loop whose header also merges registers falls back to an explicit key list).
   On v98/v99 generators are state machines over a plain step function: they are
   written as such, with the iterator object around them, and the ones with jumps
   into a loop stay unstructured. `for (x of o)` from
@@ -94,6 +94,9 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
   --nested` write inner functions in place and declare registers and captured
   variables, so the result can be executed. Calls carry the right `this`
   (`o.m(a)`, `f.call(o, a)`), `CreateThis`/`Construct`/`SelectObject` become `new`.
+  Closures keep their `name`, and arrows and methods refuse `new` as they did.
+  `tests/integration/decompiler/test_language.py` runs one program per language
+  construct; its `UNSUPPORTED` list is what is left to do.
 - **[done]** `B24` object literal accessors, computed keys included
   (`PutOwnGetterSetterByVal`, `DefineOwnGetterSetterByVal`, `ToPropertyKey`), as
   `Object.defineProperty` calls that set only the accessor being defined. Own

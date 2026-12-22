@@ -63,6 +63,10 @@ void annotateSpreads(const HBCFile& self, const CFGData& cfg, int64_t thisReg,
                      const std::vector<ExceptionHandlerInfo>& handlers,
                      std::unordered_map<uint32_t, InstrAnnot>& annots);
 
+// Finds the raw strings behind each HermesBuiltin.getTemplateObject.
+void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
+                       std::unordered_map<uint32_t, InstrAnnot>& annots);
+
 // Sets InstrAnnot::lastArg and its variants on the builtin calls, own property
 // stores and additions of constants. `thisReg` is the register of the outgoing `this`.
 void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,

@@ -56,10 +56,10 @@ namespace {
 
 bool isIdentifier(const std::string& s) {
     if (s.empty()) return false;
-    auto ok0 = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$'; };
+    auto ok0 = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'; };
     if (!ok0(s[0])) return false;
     for (char c : s)
-        if (!(ok0(c) || std::isdigit(static_cast<unsigned char>(c)))) return false;
+        if (!(ok0(c) || (c >= '0' && c <= '9'))) return false;
     return true;
 }
 

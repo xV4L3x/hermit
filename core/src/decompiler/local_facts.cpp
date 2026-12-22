@@ -6,6 +6,7 @@
 #include "util/slp.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <string>
@@ -68,7 +69,7 @@ bool mayBeRead(const CFGData& cfg, const std::map<uint32_t, const BasicBlock*>& 
 
 // What a register holds, tracked within one basic block.
 struct Value {
-    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed } kind = Other;
+    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed, Global } kind = Other;
     uint32_t base = 0;                   // Prop: the object's value; Constructed: its `this`
     const Instruction* source = nullptr;
     size_t at = 0;                       // position of `source` in the block
@@ -128,6 +129,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
             return it->second;
         };
         size_t sideEffect = 0;  // 1 + position of the last instruction that may replace a method
+        size_t read = 0;        // 1 + position of the last property read, which may run a getter
 
         for (size_t i = 0; i < bb.instructions.size(); ++i) {
             const Instruction& instr = bb.instructions[i];
@@ -167,6 +169,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                     // thing if nothing could have replaced it in the meantime.
                     const Value callee = values[valueOf(ops[1].u32)];
                     if (callee.kind == Value::Prop && callee.base == self && callee.at >= sideEffect &&
+                        callee.at + 1 >= read &&
                         onlyReadBy(bb, callee, i)) {
                         // Reading it once matters: it may be a getter.
                         annots[callee.source->offset].drop = true;
@@ -191,10 +194,14 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
             } else if (isGetById(mn) && ops.size() >= 4) {
                 result.kind = Value::Prop;
                 result.base = valueOf(ops[1].u32);
+            } else if (mn == "GetGlobalObject") {
+                result.kind = Value::Global;
             } else if (mn == "CreateThis" || mn == "CreateThisForNew") {
                 result.kind = Value::NewThis;
             }
 
+            if (startsWith(mn, "GetBy") && ops.size() >= 2 && values[valueOf(ops[1].u32)].kind != Value::Global)
+                read = i + 1;
             const bool store = startsWith(mn, "Put") || startsWith(mn, "TryPut") || startsWith(mn, "DefineOwn");
             if (store ? values[valueOf(ops[0].u32)].kind != Value::Fresh
                       : startsWith(mn, "Call") || startsWith(mn, "Construct") || startsWith(mn, "DelBy") ||
@@ -234,7 +241,7 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
         }
     if (!shapes) return;
 
-    std::map<uint32_t, std::vector<uint32_t>> keysOf;  // literal offset -> string ids, slot order
+    std::map<uint32_t, std::vector<SLPElement>> keysOf;  // literal offset -> keys, slot order
     for (const auto& bb : cfg.blocks)
         for (const auto& i : bb.instructions) {
             if (!isLiteral(i.mnemonic) || i.operands.size() < 3) continue;
@@ -244,12 +251,8 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
             LiteralRef ref;
             if (!format->objectLiteral(ops, shapes, shapeBytes, ref.keys, ref.count, ref.values)) continue;
             annots[i.offset].literal = ref;
-            const auto keys = decodeSLP(self.obj_key_buffer(), ref.keys, ref.count, format->literalTag6IsUndefined());
-            if (!keys) continue;
-            std::vector<uint32_t> ids;
-            for (const auto& k : *keys)
-                if (isSLPStringTag(k.tag)) ids.push_back(k.stringIndex);
-            if (ids.size() == keys->size()) keysOf[i.offset] = std::move(ids);
+            auto keys = decodeSLP(self.obj_key_buffer(), ref.keys, ref.count, format->literalTag6IsUndefined());
+            if (keys) keysOf[i.offset] = std::move(*keys);
         }
 
     using State = std::map<uint32_t, uint32_t>;  // register -> literal it holds
@@ -276,8 +279,15 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
             if (isSlotPut(i.mnemonic) && i.operands.size() >= 3) {
                 auto lit = st.find(i.operands[0].u32);
                 auto keys = lit == st.end() ? keysOf.end() : keysOf.find(lit->second);
-                if (keys != keysOf.end() && i.operands[2].u32 < keys->second.size())
-                    annots[i.offset].slotKey = keys->second[i.operands[2].u32];
+                if (keys != keysOf.end() && i.operands[2].u32 < keys->second.size()) {
+                    const SLPElement& key = keys->second[i.operands[2].u32];
+                    if (isSLPStringTag(key.tag)) annots[i.offset].slotKey = key.stringIndex;
+                    else if (key.tag == SLPTag::Integer && key.integer >= 0)
+                        annots[i.offset].slotIndex = static_cast<uint32_t>(key.integer);
+                    else if (key.tag == SLPTag::Number && key.number >= 0 && key.number < 4294967295.0 &&
+                             key.number == std::floor(key.number))
+                        annots[i.offset].slotIndex = static_cast<uint32_t>(key.number);
+                }
             }
             apply(i, st);
         }
@@ -365,6 +375,8 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
         if (startsWith(mn, "PutOwnBySlotIdx")) {
             auto it = annots.find(instr.offset);
             if (it != annots.end() && it->second.slotKey) return named(*it->second.slotKey);
+            if (it != annots.end() && it->second.slotIndex)
+                return {true, std::to_string(*it->second.slotIndex)};
         }
         return {};
     };
@@ -454,6 +466,58 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
                           (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key)));
                 }
                 if (hit) annots[i.offset].defineOwn = true;
+            }
+            apply(i, st);
+        }
+    }
+}
+
+void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
+                       std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    auto wanted = [&](const Instruction& i) {
+        return calledBuiltin(i, format) == "HermesBuiltin.getTemplateObject";
+    };
+    if (std::none_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const BasicBlock& bb) {
+            return std::any_of(bb.instructions.begin(), bb.instructions.end(), wanted); })) return;
+
+    static constexpr int64_t TRUE_VALUE = -1, FALSE_VALUE = -2;
+    using State = std::map<uint32_t, int64_t>;  // register -> string id or boolean it holds
+    auto apply = [](const Instruction& instr, State& st) {
+        std::optional<int64_t> v;
+        const std::string& mn = instr.mnemonic;
+        if (mn == "LoadConstTrue") v = TRUE_VALUE;
+        else if (mn == "LoadConstFalse") v = FALSE_VALUE;
+        else if (startsWith(mn, "LoadConstString") && instr.operands.size() >= 2) v = instr.operands[1].u32;
+        else if ((mn == "Mov" || mn == "MovLong") && instr.operands.size() >= 2) {
+            auto it = st.find(instr.operands[1].u32);
+            if (it != st.end()) v = it->second;
+        }
+        const auto written = writtenRegisters(instr);
+        for (uint32_t r : written) st.erase(r);
+        if (v && !written.empty()) st[written.front()] = *v;
+    };
+    const auto in = forwardDataflow(
+        cfg, State{},
+        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
+        [](State& into, const State& from) { return intersectEqual(into, from); });
+    for (const auto& bb : cfg.blocks) {
+        if (bb.id >= in.size() || !in[bb.id]) continue;
+        State st = *in[bb.id];
+        for (const auto& i : bb.instructions) {
+            // (this, id, cooked are the same, raw..., cooked...)
+            const int64_t count = frameArgs(i).count;
+            if (wanted(i) && count >= 4 && count <= thisReg + 1) {
+                auto arg = [&](int64_t k) -> std::optional<int64_t> {
+                    auto it = st.find(static_cast<uint32_t>(thisReg - k));
+                    return it == st.end() ? std::nullopt : std::optional<int64_t>(it->second);
+                };
+                std::vector<uint32_t> raw;
+                const auto same = arg(2);
+                const int64_t parts = same == TRUE_VALUE ? count - 3 : same == FALSE_VALUE ? (count - 3) / 2 : 0;
+                for (int64_t k = 0; k < parts; k++)
+                    if (const auto id = arg(3 + k); id && *id >= 0) raw.push_back(static_cast<uint32_t>(*id));
+                if (parts > 0 && static_cast<int64_t>(raw.size()) == parts)
+                    annots[i.offset].templateRaw = std::move(raw);
             }
             apply(i, st);
         }

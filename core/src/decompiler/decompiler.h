@@ -69,6 +69,8 @@ struct InstrAnnot {
     bool isRestParam = false; // copyRestArgs: the function's rest parameter
     std::optional<LiteralRef> literal;   // NewObjectWithBuffer*, v98+
     std::optional<uint32_t>   slotKey;   // PutOwnBySlotIdx: string id of the property
+    std::optional<uint32_t>   slotIndex; // PutOwnBySlotIdx: the property, if named by an integer
+    std::vector<uint32_t>     templateRaw;  // getTemplateObject: string ids of the raw parts
     std::string comment;      // appended as `// comment`
 };
 
@@ -79,8 +81,8 @@ struct DecompileContext {
     const std::vector<std::string>&  regNames;
     // The function table, to name the target of CreateClosure*/CallDirect*.
     const std::vector<FunctionInfo>& functions;
-    // Raw strings. Never use Operand::resolvedString: it carries the
-    // " [identifier]" / " [string]" suffix.
+    // Raw strings (HBCFile::strings_wtf8()). Never use Operand::resolvedString:
+    // it carries the " [identifier]" / " [string]" suffix.
     const std::vector<std::string>&  strings;
     // Variables of this function's OWN scope (scope_variables()), indexed by
     // environment slot (slot N is position N).
