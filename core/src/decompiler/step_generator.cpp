@@ -559,7 +559,8 @@ protected:
             bool alone = !liveOut(b, live).count(sent_);
             for (size_t k = 1; k < code.size(); k++) {
                 if (k == copy) continue;
-                const auto r = reads(code[k]), w = writtenRegisters(code[k]);
+                const auto r = reads(code[k]);
+                const auto w = writtenRegisters(code[k]);
                 alone &= std::find(r.begin(), r.end(), sent_) == r.end();
                 if (k < copy)
                     alone &= std::find(r.begin(), r.end(), to) == r.end() &&

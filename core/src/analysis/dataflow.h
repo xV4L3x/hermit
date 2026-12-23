@@ -37,8 +37,25 @@ inline bool firstRegisterIsRead(const std::string& mn) {
            mn == "Ret" || mn == "Throw" || mn == "AddOwnPrivateBySym" || mn == "ThrowIfThisInitialized" || mn == "SwitchImm" || mn == "IteratorClose";
 }
 
-inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
-    std::vector<uint32_t> out;
+// At most three registers, kept in place: this runs for every instruction of
+// every analysis.
+class WrittenRegisters {
+public:
+    void push_back(uint32_t r) { regs_[size_++] = r; }
+    bool empty() const { return size_ == 0; }
+    size_t size() const { return size_; }
+    uint32_t front() const { return regs_[0]; }
+    uint32_t operator[](size_t i) const { return regs_[i]; }
+    const uint32_t* begin() const { return regs_; }
+    const uint32_t* end() const { return regs_ + size_; }
+
+private:
+    uint32_t regs_[3];
+    size_t   size_ = 0;
+};
+
+inline WrittenRegisters writtenRegisters(const Instruction& instr) {
+    WrittenRegisters out;
     const auto& ops = instr.operands;
     const std::string& mn = instr.mnemonic;
     auto add = [&](size_t i) {
