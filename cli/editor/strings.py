@@ -522,9 +522,6 @@ def run_string_editor(str_idx=0, strings=(), kinds=(), entries=(), xrefs=(),
         if state.mode == "exit_ask":
             if state.is_add:
                 prompt = f" new {_what()} - add it to the string table? "
-            elif state.is_identifier:
-                n = state.site_count
-                prompt = f" rename the identifier at all {n} site{'' if n == 1 else 's'}? "
             else:
                 prompt = " string modified - apply to the in-memory image? "
             return apply_discard_cancel_bar(prompt)
