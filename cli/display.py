@@ -213,13 +213,14 @@ def strings_stats(hbc: _libhbc.HBCFile) -> dict:
     }
 
 
+def _percent_of(total: int):
+    return lambda n: f"{n:,}  ({100.0 * n / total:.1f}%)"
+
+
 def make_info_strings_table(hbc: _libhbc.HBCFile) -> Table:
     st = strings_stats(hbc)
     m = st["matrix"]
-    total = st["total"] or 1
-
-    def pct(n: int) -> str:
-        return f"{n:,}  ({100.0 * n / total:.1f}%)"
+    pct = _percent_of(st["total"] or 1)
 
     table = Table(show_header=False, box=None, padding=(0, 2))
     table.add_column("Field", style="bold", min_width=24)
@@ -277,10 +278,7 @@ def functions_stats(hbc: _libhbc.HBCFile) -> dict:
 
 def make_info_functions_table(hbc: _libhbc.HBCFile) -> Table:
     st = functions_stats(hbc)
-    total = st["total"] or 1
-
-    def pct(n: int) -> str:
-        return f"{n:,}  ({100.0 * n / total:.1f}%)"
+    pct = _percent_of(st["total"] or 1)
 
     table = Table(show_header=False, box=None, padding=(0, 2))
     table.add_column("Field", style="bold", min_width=24)

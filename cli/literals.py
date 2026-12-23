@@ -236,6 +236,11 @@ def encode_slp_sequence(items: "list[tuple[SLPTag, bytes]]") -> bytes:
     return bytes(out)
 
 
+def encode_slp_values(elems) -> bytes:
+    """The whole sequence of decoded or edited elements (`tag`, `value`), re-encoded."""
+    return encode_slp_sequence([(e.tag, reencode_value_bytes(e.tag, e.value)) for e in elems])
+
+
 def rebuild_site_bytes(elements: "list[SLPValue]", edit_index: int,
                        new_tag: SLPTag, new_value_bytes: bytes) -> bytes:
     """COMPLETE payload of a site: `elements` re-encoded, with only

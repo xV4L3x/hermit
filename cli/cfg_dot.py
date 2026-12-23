@@ -340,6 +340,19 @@ def _find_graph_easy() -> tuple[str, dict] | None:
     return None
 
 
+def _draw(found: tuple[str, dict], dot: str, timeout: int, finish) -> str:
+    """`dot` drawn by graph-easy and passed to `finish`, or an error message and `dot`."""
+    ge, env = found
+    try:
+        result = subprocess.run([ge, "--from=graphviz", "--as=boxart"], input=dot,
+                                capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return f"\x1b[31m[graph-easy timed out]\x1b[0m\n\n{dot}"
+    if result.returncode != 0 or not result.stdout.strip():
+        return f"\x1b[31m[graph-easy error]\x1b[0m {result.stderr.strip()}\n\n{dot}"
+    return finish(result.stdout)
+
+
 def render_cfg(cfg, func, *, force_compact: bool | None = None) -> str:
     """graph-easy ASCII art of the CFG. `force_compact`: None = compact above
     _COMPACT_THRESHOLD instructions, True = always, False = never (can crash
@@ -368,23 +381,9 @@ def render_cfg(cfg, func, *, force_compact: bool | None = None) -> str:
             f" showing first {_COMPACT_HEAD}+last {_COMPACT_TAIL} per block]\x1b[0m\n"
         )
 
-    ge, env = found
     try:
-        result = subprocess.run(
-            [ge, "--from=graphviz", "--as=boxart"],
-            input=dot,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=env,
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            err = result.stderr.strip()
-            return f"{compact_note}\x1b[31m[graph-easy error]\x1b[0m {err}\n\n{dot}"
-        fixed = _flip_self_loop_arrows(result.stdout, cfg)
-        return compact_note + _colorize(fixed)
-    except subprocess.TimeoutExpired:
-        return f"{compact_note}\x1b[31m[graph-easy timed out]\x1b[0m\n\n{dot}"
+        return compact_note + _draw(
+            found, dot, 15, lambda art: _colorize(_flip_self_loop_arrows(art, cfg)))
     except Exception as exc:
         return f"{compact_note}\x1b[31m[graph-easy failed: {exc}]\x1b[0m\n\n{dot}"
 
@@ -503,17 +502,7 @@ def show_module_graph(mod, mods: list, funcs: list, entries: list, *,
     if not mod.dependencies_known:
         header += "\x1b[31m[dependencyMap is not an array literal: dependencies unknown]\x1b[0m\n"
 
-    ge, env = found
-    try:
-        result = subprocess.run([ge, "--from=graphviz", "--as=boxart"], input=dot,
-                                capture_output=True, text=True, timeout=30, env=env)
-        if result.returncode != 0 or not result.stdout.strip():
-            body = f"\x1b[31m[graph-easy error]\x1b[0m {result.stderr.strip()}\n\n{dot}"
-        else:
-            body = _colorize_modules(result.stdout)
-    except subprocess.TimeoutExpired:
-        body = f"\x1b[31m[graph-easy timed out]\x1b[0m\n\n{dot}"
-    _page(header + "\n" + body)
+    _page(header + "\n" + _draw(found, dot, 30, _colorize_modules))
 
 
 def _colorize_modules(text: str) -> str:

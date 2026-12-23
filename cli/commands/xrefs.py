@@ -50,47 +50,36 @@ class XrefsCommand:
             mod   = self._resolve_module_arg(module_arg)
             mods  = proj.hbc.recover_modules()
             funcs = proj.hbc.functions()
-            show_callees = "--callees" in args
-            show_callers = not show_callees
-            if show_callers:
-                rows  = modules_view.module_callers_rows(mod, mods, funcs)
-                title = (f"xrefs  module #{mod.module_id}  callers ({len(rows)})"
-                         "  modules that include it")
-                if rows:
-                    self._show_rows(rows, title)
-                else:
-                    self.console.print(f"  [dim]module #{mod.module_id}: no module includes it[/]")
-            if show_callees:
+            if "--callees" in args:
                 rows  = modules_view.module_callees_rows(mod, mods, funcs)
-                title = (f"xrefs  module #{mod.module_id}  callees ({len(mod.dependencies)})"
-                         "  modules it includes")
-                if rows:
-                    self._show_rows(rows, title)
-                else:
-                    self.console.print(f"  [dim]module #{mod.module_id}: includes no module[/]")
+                title = f"callees ({len(mod.dependencies)})  modules it includes"
+                none  = "includes no module"
+            else:
+                rows  = modules_view.module_callers_rows(mod, mods, funcs)
+                title = f"callers ({len(rows)})  modules that include it"
+                none  = "no module includes it"
+            if rows:
+                self._show_rows(rows, f"xrefs  module #{mod.module_id}  {title}")
+            else:
+                self.console.print(f"  [dim]module #{mod.module_id}: {none}[/]")
             return
 
         # --- func: branch ---
         func_arg = next((a for a in args if a.startswith("func:")), None)
         if func_arg is not None:
-            func         = self._resolve_func_arg(func_arg)
-            show_callees = "--callees" in args
-            show_callers = not show_callees
-
+            func  = self._resolve_func_arg(func_arg)
             cg    = proj.hbc.call_graph()
             funcs = proj.hbc.functions()
 
-            if show_callers:
-                self._ensure_caller_index(proj.hbc)
-                rows = display.function_callers_rows(proj.hbc, func, funcs, cg)
-                title = f"xrefs  func:{func.index} ({func.name})  callers"
-                self._show_rows(rows, title)
-
-            if show_callees:
+            if "--callees" in args:
                 with self.console.status("resolving calls..."):
                     rows = display.function_callees_rows(proj.hbc, func, funcs, cg)
-                title = f"xrefs  func:{func.index} ({func.name})  callees ({len(rows)})"
-                self._show_rows(rows, title)
+                title = f"callees ({len(rows)})"
+            else:
+                self._ensure_caller_index(proj.hbc)
+                rows = display.function_callers_rows(proj.hbc, func, funcs, cg)
+                title = "callers"
+            self._show_rows(rows, f"xrefs  func:{func.index} ({func.name})  {title}")
             return
 
         # --- string: branch ---

@@ -21,7 +21,9 @@ class EditCommand:
             if arg != "identifier:new":
                 self.console.print(usage)
                 return
-            self._edit_identifier_new(proj)
+            self._edit_string_new(proj, _libhbc.StringKind.Identifier)
+        elif arg == "string:new":
+            self._edit_string_new(proj, _libhbc.StringKind.String)
         elif arg.startswith("string:"):
             self._edit_string(proj, arg)
         elif arg.startswith("array:"):
@@ -42,13 +44,13 @@ class EditCommand:
             opcodes=_libhbc.opcode_table(proj.hbc.version()),
             version=proj.hbc.version(),
         )
-        if not getattr(state, "commit", False):
+        if not state.commit:
             return
 
         # Structural path: the buffer changed shape, or the function has shared
         # bytecode (which goes through Module for the editAll logic).
-        if state.structural_change or getattr(state, "shared", False):
-            if getattr(state, "shared", False) and not getattr(state, "edit_all", False):
+        if state.structural_change or state.shared:
+            if state.shared and not state.edit_all:
                 self.console.print(
                     "[yellow]Edit not applied:[/] the function has shared "
                     "bytecode and you did not choose «apply to all»."
@@ -63,7 +65,7 @@ class EditCommand:
                 return
             for w in warnings:
                 self.console.print(f"[yellow]note:[/] {w}")
-            n_old = getattr(state, "_orig_nav_count", len(asm))
+            n_old = state._orig_nav_count
             self.console.print(
                 f"[green]body of func {fidx} reassembled[/] "
                 f"({len(asm)} instructions, was {n_old}) - [bold]patch[/] to write the .hbc"
@@ -105,7 +107,7 @@ class EditCommand:
             opcodes=opcodes,
             version=proj.hbc.version(),
         )
-        if not getattr(state, "commit", False):
+        if not state.commit:
             return
         self._finish_add_function(proj, state)
 
@@ -132,19 +134,8 @@ class EditCommand:
         """edit string:<idx|value>. Empty and shared entries open: a shared one
         shows a banner and, if edited, detaches from its group. An Identifier
         opens with a rename banner (all its sites change) and always commits
-        through the relocation, which rewrites its hash. `string:new` opens the
-        editor in "new string" mode."""
+        through the relocation, which rewrites its hash."""
         from cli.editor import run_string_editor, encode_string_relocation_commit, _StrEditError
-
-        spec = arg[len("string:"):] if arg.startswith("string:") else arg
-        if spec == "new":
-            state = run_string_editor(
-                0, proj.hbc.strings(), proj.hbc.string_kinds(),
-                proj.hbc.string_entries(), (), (), add=True,
-            )
-            if getattr(state, "commit", False):
-                self._finish_add_string(proj, state)
-            return
 
         idx     = self._resolve_string_arg(arg)
         entries = proj.hbc.string_entries()
@@ -175,16 +166,16 @@ class EditCommand:
             context_bytes=ctx, context_base=lo,
             is_shared=bool(shared_with), shared_with=shared_with,
         )
-        if not getattr(state, "commit", False):
+        if not state.commit:
             return
 
         # `Ctrl+N` inside the session -> the user switched to "new string".
-        if getattr(state, "is_add", False):
+        if state.is_add:
             self._finish_add_string(proj, state)
             return
 
         # `O` in the rename prompt -> rename one site only.
-        if getattr(state, "local_site", None) is not None:
+        if state.local_site is not None:
             self._rename_identifier_site(proj, idx, state.value, state.local_site)
             return
 
@@ -271,21 +262,21 @@ class EditCommand:
             f"[green]func[{fi}] @ {off:#06x} now names {value!r}[/]{widened}; "
             f"the other sites keep {old!r} - [bold]patch[/] to write the .hbc")
 
-    def _edit_identifier_new(self, proj: HermitProject) -> None:
-        """edit identifier:new: the string editor in "new string" mode, kind Identifier."""
+    def _edit_string_new(self, proj: HermitProject, kind) -> None:
+        """edit string:new / identifier:new: the string editor in "new string" mode."""
         from cli.editor import run_string_editor
 
         state = run_string_editor(
             0, proj.hbc.strings(), proj.hbc.string_kinds(),
             proj.hbc.string_entries(), (), (), add=True,
-            add_kind=_libhbc.StringKind.Identifier,
+            add_kind=kind,
         )
-        if getattr(state, "commit", False):
+        if state.commit:
             self._finish_add_string(proj, state)
 
     def _finish_add_string(self, proj: HermitProject, state) -> None:
         """Commit of `edit string:new` / Ctrl+N / `edit identifier:new`."""
-        is_id = getattr(state, "adds_identifier", False)
+        is_id = state.adds_identifier
         what = "identifier" if is_id else "string"
         if not state.value:
             self.console.print(f"[dim]No {what} added.[/]")
@@ -311,7 +302,7 @@ class EditCommand:
         relocation. An empty site opens too: `a` adds the first element."""
         from cli.editor import run_array_editor
         from cli.literals import (
-            SLPError, decode_slp, encode_slp_sequence, reencode_value_bytes, tag6_is_undefined,
+            SLPError, decode_slp, encode_slp_values, tag6_is_undefined,
         )
 
         idx     = self._resolve_array_arg(arg)
@@ -362,16 +353,13 @@ class EditCommand:
                                  context_bytes=ctx, context_base=lo,
                                  is_shared=bool(shared_with), shared_with=shared_with,
                                  tag6_undefined=tag6_undefined)
-        if not getattr(state, "commit", False):
+        if not state.commit:
             return
 
         # add/remove sessions are never combined with element edits.
         if state.is_resize:
-            new_val_buf = encode_slp_sequence(
-                [(v.tag, reencode_value_bytes(v.tag, v.value)) for v in state.values])
-            new_key_buf = encode_slp_sequence(
-                [(k.tag, reencode_value_bytes(k.tag, k.value)) for k in state.keys]
-            ) if site.is_object else b""
+            new_val_buf = encode_slp_values(state.values)
+            new_key_buf = encode_slp_values(state.keys) if site.is_object else b""
             try:
                 proj.apply_array_resize(
                     site.function_index, site.instruction_offset, site.is_object,
@@ -399,11 +387,9 @@ class EditCommand:
                     proj.apply_array_patch(buffer_name, abs_off, enc, idx)
                 verb = "modified"
             else:
-                new_buffer_bytes = encode_slp_sequence(
-                    [(v.tag, reencode_value_bytes(v.tag, v.value)) for v in state.values])
                 proj.apply_array_relocation(
                     site.function_index, site.instruction_offset, site.is_object,
-                    new_buffer_bytes, idx, state.changed_indices)
+                    encode_slp_values(state.values), idx, state.changed_indices)
                 verb = ("detached from the shared group and rebuilt" if shared_with
                         else "rebuilt")
         except Exception as exc:

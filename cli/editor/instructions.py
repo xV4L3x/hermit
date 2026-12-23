@@ -422,6 +422,11 @@ class EditorState:
         return (len(self.nav_indices) != self._orig_nav_count
                 or any(self.lines[i].inserted for i in self.nav_indices))
 
+    def edit_counts(self) -> "tuple[int, int]":
+        """(inserted, deleted) lines."""
+        inserted = sum(1 for i in self.nav_indices if self.lines[i].inserted)
+        return inserted, self._orig_nav_count - (len(self.nav_indices) - inserted)
+
     def delete_line(self):
         """Delete the current instruction from the buffer. No check here -
         if the deletion breaks a jump or a handler, the error surfaces at commit."""
@@ -781,8 +786,7 @@ def run_editor(func, instrs, *, strings=None, opcodes=None, version=None,
     def _title():
         d = state.dirty_count
         inc = sum(1 for i in state.nav_indices if not state.lines[i].complete)
-        ins = sum(1 for i in state.nav_indices if state.lines[i].inserted)
-        deleted = state._orig_nav_count - (len(state.nav_indices) - ins)
+        ins, deleted = state.edit_counts()
         dtxt = f"   {d} modified" if d else ""
         itxt = f"   {inc} incomplete" if inc else ""
         ntxt = f"   +{ins} inserted" if ins else ""
@@ -858,8 +862,7 @@ def run_editor(func, instrs, *, strings=None, opcodes=None, version=None,
                     ("bold", " N/Esc "), (HINT_STYLE, "cancel (private clone not supported) ")]
         if state.mode == "exit_ask":
             d = state.dirty_count
-            ins = sum(1 for i in state.nav_indices if state.lines[i].inserted)
-            deleted = state._orig_nav_count - (len(state.nav_indices) - ins)
+            ins, deleted = state.edit_counts()
             parts = []
             if d:       parts.append(f"{d} modified")
             if ins:     parts.append(f"{ins} inserted")
