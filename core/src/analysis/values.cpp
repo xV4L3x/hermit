@@ -663,12 +663,9 @@ ValueGroup computeValueGroup(
 {
     ValueGroup out;
     const MetroModule* module = nullptr;
-    std::vector<MetroModule> mods;
-    if (groupId >= 0) {
-        mods = self.recover_modules();
-        for (const auto& m : mods)
+    if (groupId >= 0)
+        for (const auto& m : self.recover_modules())
             if (m.moduleId == static_cast<uint32_t>(groupId)) module = &m;
-    }
 
     std::vector<uint32_t> funcs;
     for (uint32_t f = 0; f < groupOf.size(); ++f)
