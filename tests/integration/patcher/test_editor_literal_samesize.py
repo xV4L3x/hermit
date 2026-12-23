@@ -266,9 +266,11 @@ def test_write_patched_after_array_commit(tmp_path):
     assert hashlib.sha1(data[:-20]).digest() == data[-20:]
     changed = [i for i in range(len(orig)) if orig[i] != data[i]]
     assert changed
-    for i in changed:
-        assert len(orig) - 20 <= i < len(orig) or True  # in the buffer or in the footer
     chk = _libhbc.HBCFile.open(str(out))
+    start = chk.array_buffer_offset()
+    end = start + chk.header().array_buffer_size
+    for i in changed:
+        assert start <= i < end or i >= len(orig) - 20   # in the buffer or in the footer
     _, vals, _ = site_values(HermitProject.from_hbc(str(out)), 0)
     assert [v.value for v in vals] == [10, 999, 30]
     assert chk.header().file_length == len(orig)
