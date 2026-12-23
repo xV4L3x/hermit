@@ -405,6 +405,227 @@ std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
 
 namespace {
 
+// What the steps below share about the function being written.
+struct FunctionCode {
+    const HBCFile&                           self;
+    uint32_t                                 index;
+    const FunctionInfo&                      fi;
+    const std::vector<Instruction>&          original;  // as disassembled
+    const CFGData&                           cfg;       // of the rebuilt body, if it is one
+    bool                                     rebuilt;
+    // What the analyses see of the handlers: they compare instructions of one block,
+    // and a rebuilt block is never cut by a `try`.
+    const std::vector<ExceptionHandlerInfo>& handlers;
+    int64_t                                  thisReg;
+    const FormatVersion*                     format;
+    const std::vector<std::string>&          envSlotNames;
+    NestedScopes*                            nest;
+    const std::string*                       heritage;
+};
+
+// It may have been an unpaired surrogate (see HBCFile::strings_wtf8).
+bool inexact(const std::string& name) { return name.find("\xEF\xBF\xBD") != std::string::npos; }
+
+// The names of values and environment slots, as seen from one function.
+class ValueNames {
+public:
+    explicit ValueNames(const FunctionCode& code) : code_(code) {}
+
+    // Name of a value that is an entity worth naming; "" for constants,
+    // object literals and anything unknown (the register stays rN).
+    std::string value(const AbstractValue& v) {
+        using K = AbstractValue::Kind;
+        switch (v.kind) {
+            case K::FactoryParam:  return v.index < 8 ? kFactoryParamNames[v.index] : "";
+            case K::GlobalObject:  return "globalThis";
+            case K::Global:        return isValidIdentifier(v.name) ? v.name : "";
+            case K::Closure:       return code_.nest ? "" : functionRefName(code_.self.functions(), v.index);
+            case K::Module:        return "module_" + std::to_string(v.index);
+            case K::ImportDefault: return isES(v.index) ? "module_" + std::to_string(v.index)
+                                                        : "importDefaultOf(module_" + std::to_string(v.index) + ")";
+            case K::DepIndex:      return "dependencyMap[" + std::to_string(v.index) + "]";
+            case K::Prop: {
+                if (!v.base) return "";
+                // _interopRequireDefault(m).default is m itself for a CommonJS module
+                if (v.base->kind == K::ImportDefault && v.name == "default" && !isES(v.base->index))
+                    return "module_" + std::to_string(v.base->index);
+                const std::string b = value(*v.base);
+                return b.empty() || inexact(v.name) ? "" : propAccess(b, v.name);
+            }
+            default: return "";
+        }
+    }
+
+    std::string slot(const EnvAccess& a) {
+        if (!a.resolved) return "";
+        if (code_.nest) return code_.nest->access(a.env, a.slot);
+        const auto& envs = code_.self.environments(a.env.function);
+        if (!envs.empty() && envs.front().env.offset != a.env.offset)  // not the main scope
+            return "f" + std::to_string(a.env.function) + "_env" + std::to_string(a.env.offset) +
+                   "_slot" + std::to_string(a.slot);
+        if (a.env.function == code_.index) {
+            if (a.slot < code_.envSlotNames.size() && isValidIdentifier(code_.envSlotNames[a.slot]))
+                return code_.envSlotNames[a.slot];
+            return "envSlot_" + std::to_string(a.slot);
+        }
+        auto it = debugNames_.find(a.env.function);
+        if (it == debugNames_.end()) {
+            std::vector<std::string> names;
+            if (a.env.function < code_.self.functions().size() && code_.self.functions()[a.env.function].hasDebugInfo)
+                for (const auto& sv : code_.self.scope_variables(a.env.function)) names.push_back(sv.name);
+            it = debugNames_.emplace(a.env.function, std::move(names)).first;
+        }
+        if (a.slot < it->second.size() && isValidIdentifier(it->second[a.slot]))
+            return it->second[a.slot];
+        return "f" + std::to_string(a.env.function) + "_slot" + std::to_string(a.slot);
+    }
+
+private:
+    bool isES(uint32_t m) {
+        auto it = esModule_.find(m);
+        if (it == esModule_.end()) it = esModule_.emplace(m, code_.self.module_exports(m).esModule).first;
+        return it->second;
+    }
+
+    const FunctionCode& code_;
+    std::map<uint32_t, bool> esModule_;
+    std::map<uint32_t, std::vector<std::string>> debugNames_;  // owner -> scope variables
+};
+
+using Annotations = std::unordered_map<uint32_t, InstrAnnot>;
+
+// What value_flow() knows about the operands and the result of each instruction.
+void annotateValues(const FunctionCode& code, ValueNames& names, Annotations& annots) {
+    using K = AbstractValue::Kind;
+    std::unordered_map<uint32_t, const Instruction*> instrAt;
+    for (const auto& i : code.original) instrAt[i.offset] = &i;
+    for (const auto& iv : code.self.value_flow(code.index)) {
+        auto ii = instrAt.find(iv.offset);
+        if (ii == instrAt.end()) continue;
+        const Instruction& instr = *ii->second;
+        InstrAnnot& an = annots[iv.offset];
+        const auto written = writtenRegisters(instr);
+        const bool writesOp0 = !written.empty() && !instr.operands.empty() &&
+                               isRegisterOperand(instr.operands[0]) &&
+                               written.front() == instr.operands[0].u32;
+        an.operandNames.resize(iv.operands.size());
+        for (size_t k = 0; k < iv.operands.size(); ++k)
+            if (iv.operands[k] && !(k == 0 && writesOp0))
+                an.operandNames[k] = names.value(*iv.operands[k]);
+        const std::string& mn = instr.mnemonic;
+        if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
+            iv.operands[1] && iv.operands[1]->kind == K::String &&
+            !inexact(iv.operands[1]->name))
+            an.operandNames[1] = jsStringLiteral(iv.operands[1]->name);
+        if ((mn == "Call1" || mn == "Call2" || mn == "Call3" || mn == "Call4") &&
+            iv.operands.size() >= 3) {
+            const auto& callee = iv.operands[1];
+            const auto& self = iv.operands[2];
+            if (self && self->kind == K::Undefined) an.dropThis = true;
+            else if (self && callee && callee->kind == K::Prop && callee->base &&
+                     *callee->base == *self && !an.operandNames[1].empty())
+                an.methodCall = true;
+            if (callee && callee->kind == K::FactoryParam && callee->index == 2 &&
+                iv.result && iv.result->kind == K::Module)
+                an.comment = names.value(*iv.result);
+        }
+        if (isEnvLoad(mn) && iv.result)
+            an.loadValue = names.value(*iv.result);
+    }
+}
+
+// The environments whose variables nobody reads: the body of a v98+ generator that
+// could be rebuilt takes its parameters from the call, not from the copies made for it.
+std::set<EnvKey> unreadEnvironments(const FunctionCode& code) {
+    const HBCFile& self = code.self;
+    std::set<EnvKey> unread;
+    if (code.rebuilt)
+        if (const auto env = stepGeneratorState(self, code.index)) unread.insert(*env);
+    for (const auto& i : code.original)
+        if (isClosureOrGenerator(i.mnemonic) && !isClosureCreation(i.mnemonic) && i.operands.size() >= 3 &&
+            rebuildStepGenerator(self, i.operands[2].u32))
+            if (const auto env = stepGeneratorState(self, i.operands[2].u32)) unread.insert(*env);
+    return unread;
+}
+
+// Everything the analyses know about each instruction, in render form.
+void annotateFunction(const FunctionCode& code, Annotations& annots) {
+    const HBCFile& self = code.self;
+    const CFGData& cfg = code.cfg;
+    ValueNames names(code);
+    annotateValues(code, names, annots);
+    annotateObjectLiterals(self, cfg, annots);
+    annotateTemplates(cfg, code.thisReg, code.format, annots);
+    // The fields of a class are defined on an object made elsewhere.
+    const std::string& own = code.fi.name;
+    const bool definesFields = code.heritage || own.rfind("<instance_members_initializer:", 0) == 0 ||
+        own.rfind("<static_elements_initializer:", 0) == 0 ||
+        std::any_of(code.original.begin(), code.original.end(), [](const Instruction& i) { return isClassCreation(i.mnemonic); });
+    annotateAccessors(cfg, self.value_flow(code.index), self.strings(), code.thisReg, code.format,
+                      definesFields, annots);
+    annotateSpreads(self, cfg, code.thisReg, code.handlers, annots);
+    annotateCalls(cfg, code.thisReg, code.handlers, annots);
+    if (code.heritage) {
+        if (code.heritage->empty()) annotateThis(cfg, self.strings(), annots);
+        annotateConstructor(cfg, code.thisReg, code.format, annots);
+    }
+
+    const std::set<EnvKey> unread = unreadEnvironments(code);
+    if (code.nest) code.nest->unread.insert(unread.begin(), unread.end());
+    for (const auto& a : self.env_accesses(code.index)) {
+        if (a.resolved && unread.count(a.env)) annots[a.offset].drop = true;
+        else annots[a.offset].slotName = names.slot(a);
+    }
+    for (const auto& rc : self.resolved_calls(code.index))
+        if (rc.via == ResolvedCall::Via::Export) {
+            auto& an = annots[rc.offset];
+            const std::string target = "-> func[" + std::to_string(rc.callee) + "] " +
+                                       commentText(self.functions()[rc.callee].name);
+            an.comment = an.comment.empty() ? target : an.comment + ", " + target;
+        }
+
+    // Calls the value analysis already names as base.m(...) keep that form.
+    for (auto& [off, an] : annots)
+        if (an.methodCall) an.methodId.reset();
+}
+
+// "show source" directive (see Function Source Table): Hermes kept the
+// function's original source, which beats any decompilation.
+std::string originalSource(const FunctionInfo& fi) {
+    return "// func[" + std::to_string(fi.index) + "] " + commentText(fi.name) +
+           " \xe2\x80\x94 ORIGINAL SOURCE, NOT decompiled\n"
+           "// Recovered verbatim from Hermes' Function Source Table "
+           "(\"show source\" directive) \xe2\x80\x94 comments and formatting are the author's.\n" +
+           fi.preservedSource + "\n";
+}
+
+struct ParameterList {
+    std::string text;
+    bool simple = true;  // no default values and no rest parameter
+};
+
+// `counted`: how many the header counts. `rest`: the index of the rest parameter.
+// `keepLength`: write the others so that `length` is the original one.
+ParameterList parameterList(const std::vector<std::string>& names, uint32_t counted,
+                            std::optional<uint32_t> rest, bool keepLength) {
+    ParameterList list;
+    for (uint32_t i = 0; i < names.size(); i++) {
+        if (i > 0) list.text += ", ";
+        if (rest && i == *rest) {
+            list.text += "..." + names[i];
+            list.simple = false;
+        } else if (i >= counted && keepLength) {
+            // A parameter from the first default value on: not counted in `length`.
+            // The body computes the actual default.
+            list.text += names[i] + " = undefined";
+            list.simple = false;
+        } else {
+            list.text += names[i];
+        }
+    }
+    return list;
+}
+
 std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
                               bool creationVisible, const LoweredParts* lowered, const std::string* heritage) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
@@ -428,17 +649,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const uint32_t shownIndex = lowered ? lowered->function : functionIndex;
     const FunctionInfo& shown = funcs[shownIndex];  // the one the code outside knows
 
-    // "show source" directive (see Function Source Table): Hermes kept the
-    // function's original source, which beats any decompilation.
-    if (fi.hasPreservedSource && !fi.sourceIsHidden && !isInner) {
-        std::ostringstream out;
-        out << "// func[" << functionIndex << "] " << commentText(fi.name)
-            << " \xe2\x80\x94 ORIGINAL SOURCE, NOT decompiled\n";
-        out << "// Recovered verbatim from Hermes' Function Source Table "
-               "(\"show source\" directive) \xe2\x80\x94 comments and formatting are the author's.\n";
-        out << fi.preservedSource << "\n";
-        return out.str();
-    }
+    if (fi.hasPreservedSource && !fi.sourceIsHidden && !isInner) return originalSource(fi);
 
     const auto& original = self.disasm(functionIndex);
     // The body of a generator on v98+: from here on as on v94-96.
@@ -452,8 +663,6 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                               : buildCFG(instrs, fi.bytecodeSizeInBytes, self.version(),
                                          fi.exceptionHandlers, /*generatorResume=*/true);
     const auto& handlers = step ? step->handlers : fi.exceptionHandlers;
-    // What the analyses below see of them: they compare instructions of one block,
-    // and a rebuilt block is never cut by a `try`.
     const auto& handlersAt = step ? std::vector<ExceptionHandlerInfo>{} : fi.exceptionHandlers;
 
     const FormatVersion* format = formatForVersion(self.version());
@@ -499,143 +708,9 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         }
     }
 
-    // ---- Analysis annotations (value_flow, env_accesses, resolved_calls) ----
-    {
-        std::map<uint32_t, bool> esModule;
-        auto isES = [&](uint32_t m) {
-            auto it = esModule.find(m);
-            if (it == esModule.end()) it = esModule.emplace(m, self.module_exports(m).esModule).first;
-            return it->second;
-        };
-        using K = AbstractValue::Kind;
-        // Name of a value that is an entity worth naming; "" for constants,
-        // object literals and anything unknown (the register stays rN).
-        // It may have been an unpaired surrogate (see HBCFile::strings_wtf8).
-        auto inexact = [](const std::string& name) { return name.find("\xEF\xBF\xBD") != std::string::npos; };
-        std::function<std::string(const AbstractValue&)> render = [&](const AbstractValue& v) -> std::string {
-            switch (v.kind) {
-                case K::FactoryParam:  return v.index < 8 ? kFactoryParamNames[v.index] : "";
-                case K::GlobalObject:  return "globalThis";
-                case K::Global:        return isValidIdentifier(v.name) ? v.name : "";
-                case K::Closure:       return nest ? "" : functionRefName(funcs, v.index);
-                case K::Module:        return "module_" + std::to_string(v.index);
-                case K::ImportDefault: return isES(v.index) ? "module_" + std::to_string(v.index)
-                                                            : "importDefaultOf(module_" + std::to_string(v.index) + ")";
-                case K::DepIndex:      return "dependencyMap[" + std::to_string(v.index) + "]";
-                case K::Prop: {
-                    if (!v.base) return "";
-                    // _interopRequireDefault(m).default is m itself for a CommonJS module
-                    if (v.base->kind == K::ImportDefault && v.name == "default" && !isES(v.base->index))
-                        return "module_" + std::to_string(v.base->index);
-                    const std::string b = render(*v.base);
-                    return b.empty() || inexact(v.name) ? "" : propAccess(b, v.name);
-                }
-                default: return "";
-            }
-        };
-
-        std::unordered_map<uint32_t, EnvAccess> envAt;
-        for (const auto& a : self.env_accesses(functionIndex)) envAt[a.offset] = a;
-        std::map<uint32_t, std::vector<std::string>> debugNames;  // owner -> scope variables
-        auto slotName = [&](const EnvAccess& a) -> std::string {
-            if (!a.resolved) return "";
-            if (nest) return nest->access(a.env, a.slot);
-            const auto& envs = self.environments(a.env.function);
-            if (!envs.empty() && envs.front().env.offset != a.env.offset)  // not the main scope
-                return "f" + std::to_string(a.env.function) + "_env" + std::to_string(a.env.offset) +
-                       "_slot" + std::to_string(a.slot);
-            if (a.env.function == functionIndex) {
-                if (a.slot < envSlotNames.size() && isValidIdentifier(envSlotNames[a.slot]))
-                    return envSlotNames[a.slot];
-                return "envSlot_" + std::to_string(a.slot);
-            }
-            auto it = debugNames.find(a.env.function);
-            if (it == debugNames.end()) {
-                std::vector<std::string> names;
-                if (a.env.function < funcs.size() && funcs[a.env.function].hasDebugInfo)
-                    for (const auto& sv : self.scope_variables(a.env.function)) names.push_back(sv.name);
-                it = debugNames.emplace(a.env.function, std::move(names)).first;
-            }
-            if (a.slot < it->second.size() && isValidIdentifier(it->second[a.slot]))
-                return it->second[a.slot];
-            return "f" + std::to_string(a.env.function) + "_slot" + std::to_string(a.slot);
-        };
-
-        std::unordered_map<uint32_t, const Instruction*> instrAt;
-        for (const auto& i : original) instrAt[i.offset] = &i;
-        const auto& values = self.value_flow(functionIndex);
-        for (const auto& iv : values) {
-            auto ii = instrAt.find(iv.offset);
-            if (ii == instrAt.end()) continue;
-            const Instruction& instr = *ii->second;
-            InstrAnnot& an = annots[iv.offset];
-            const auto written = writtenRegisters(instr);
-            const bool writesOp0 = !written.empty() && !instr.operands.empty() &&
-                                   isRegisterOperand(instr.operands[0]) &&
-                                   written.front() == instr.operands[0].u32;
-            an.operandNames.resize(iv.operands.size());
-            for (size_t k = 0; k < iv.operands.size(); ++k)
-                if (iv.operands[k] && !(k == 0 && writesOp0))
-                    an.operandNames[k] = render(*iv.operands[k]);
-            const std::string& mn = instr.mnemonic;
-            if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
-                iv.operands[1] && iv.operands[1]->kind == K::String &&
-                !inexact(iv.operands[1]->name))
-                an.operandNames[1] = jsStringLiteral(iv.operands[1]->name);
-            if ((mn == "Call1" || mn == "Call2" || mn == "Call3" || mn == "Call4") &&
-                iv.operands.size() >= 3) {
-                const auto& callee = iv.operands[1];
-                const auto& self = iv.operands[2];
-                if (self && self->kind == K::Undefined) an.dropThis = true;
-                else if (self && callee && callee->kind == K::Prop && callee->base &&
-                         *callee->base == *self && !an.operandNames[1].empty())
-                    an.methodCall = true;
-                if (callee && callee->kind == K::FactoryParam && callee->index == 2 &&
-                    iv.result && iv.result->kind == K::Module)
-                    an.comment = render(*iv.result);
-            }
-            if (isEnvLoad(mn) && iv.result)
-                an.loadValue = render(*iv.result);
-        }
-        annotateObjectLiterals(self, cfgData, annots);
-        annotateTemplates(cfgData, thisReg, format, annots);
-        // The fields of a class are defined on an object made elsewhere.
-        const std::string& own = fi.name;
-        const bool definesFields = heritage || own.rfind("<instance_members_initializer:", 0) == 0 ||
-            own.rfind("<static_elements_initializer:", 0) == 0 ||
-            std::any_of(original.begin(), original.end(), [](const Instruction& i) { return isClassCreation(i.mnemonic); });
-        annotateAccessors(cfgData, values, self.strings(), thisReg, format, definesFields, annots);
-        annotateSpreads(self, cfgData, thisReg, handlersAt, annots);
-        annotateCalls(cfgData, thisReg, handlersAt, annots);
-        if (heritage) {
-            if (heritage->empty()) annotateThis(cfgData, self.strings(), annots);
-            annotateConstructor(cfgData, thisReg, format, annots);
-        }
-        // The body of a v98+ generator that could be rebuilt takes its parameters
-        // from the call: nothing reads the ones copied for it.
-        std::set<EnvKey> unread;
-        if (step)
-            if (const auto env = stepGeneratorState(self, functionIndex)) unread.insert(*env);
-        for (const auto& i : original)
-            if (isClosureOrGenerator(i.mnemonic) && !isClosureCreation(i.mnemonic) && i.operands.size() >= 3 &&
-                rebuildStepGenerator(self, i.operands[2].u32))
-                if (const auto env = stepGeneratorState(self, i.operands[2].u32)) unread.insert(*env);
-        if (nest) nest->unread.insert(unread.begin(), unread.end());
-        for (const auto& [off, a] : envAt) {
-            if (a.resolved && unread.count(a.env)) annots[off].drop = true;
-            else annots[off].slotName = slotName(a);
-        }
-        for (const auto& rc : self.resolved_calls(functionIndex))
-            if (rc.via == ResolvedCall::Via::Export) {
-                auto& an = annots[rc.offset];
-                const std::string target = "-> func[" + std::to_string(rc.callee) + "] " + commentText(funcs[rc.callee].name);
-                an.comment = an.comment.empty() ? target : an.comment + ", " + target;
-            }
-    }
-
-    // Calls the value analysis already names as base.m(...) keep that form.
-    for (auto& [off, an] : annots)
-        if (an.methodCall) an.methodId.reset();
+    const FunctionCode shared{self, functionIndex, fi, original, cfgData, step.has_value(), handlersAt,
+                              thisReg, format, envSlotNames, nest, heritage};
+    annotateFunction(shared, annots);
 
     std::vector<std::string> paramNames;
     // A function can read more parameters than its header counts (the step
@@ -695,30 +770,13 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const std::string code =
         structureCFG(cfgData, handlers, srcLocs, ctx,
                      {isGenerator, lowered && lowered->async, lowered && lowered->setupYield}, &resumedWithFlag);
-    if (lowered && resumedWithFlag) {
-        if (nest) nest->active.pop_back();
-        return "";
-    }
     if (nest) nest->active.pop_back();
+    if (lowered && resumedWithFlag) return "";
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
     const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
-    std::string params;
-    bool simpleParams = true;
-    for (uint32_t i = 0; i < jsParams; i++) {
-        if (i > 0) params += ", ";
-        if (rest && i == *rest) {
-            params += "..." + paramName(i);
-            simpleParams = false;
-        } else if (i >= headerParams && creationVisible && (nest || rest)) {
-            // A parameter from the first default value on: not counted in `length`.
-            // The body computes the actual default.
-            params += paramName(i) + " = undefined";
-            simpleParams = false;
-        } else {
-            params += paramName(i);
-        }
-    }
+    const auto [params, simpleParams] =
+        parameterList(paramNames, headerParams, rest, creationVisible && (nest || rest));
 
     // "use strict" is a SyntaxError in a function with such parameters: it goes
     // in one around it.
@@ -755,8 +813,6 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const bool calledDirectly = self.called_directly(shownIndex);
 
     const auto module = self.factory_module(shownIndex);
-    const int32_t moduleId = module ? static_cast<int32_t>(*module) : -1;
-
     const std::string name = functionRefName(funcs, shownIndex);
 
     std::ostringstream out;
@@ -764,7 +820,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (lowered) out << (lowered->async ? "// async function" : "// generator") << ", body in func[" << functionIndex << "]\n";
     out << "// paramCount = " << shown.paramCount << " (this + " << jsParams
         << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
-    if (moduleId >= 0) out << "// module #" << moduleId << "\n";
+    if (module && static_cast<int32_t>(*module) >= 0) out << "// module #" << *module << "\n";
 
     if (calledDirectly && strictOpen.empty())
         out << keyword << " " << name << "(" << params << ") {\n";
