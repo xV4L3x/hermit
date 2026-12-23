@@ -76,7 +76,7 @@ bool mayBeRead(const Blocks& blocks, const BasicBlock& block, size_t from,
 
 // What a register holds, tracked within one basic block.
 struct Value {
-    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed, Global, Empty } kind = Other;
+    enum Kind : uint8_t { Other, Undefined, Fresh, Prop, NewThis, Constructed, Global } kind = Other;
     uint32_t base = 0;                   // Prop: the object's value; Constructed: its `this`
     const Instruction* source = nullptr;
     size_t at = 0;                       // position of `source` in the block
@@ -209,10 +209,6 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                 result.kind = Value::Global;
             } else if (mn == "CreateThis" || mn == "CreateThisForNew" || mn == "CreateThisForSuper") {
                 result.kind = Value::NewThis;
-            } else if (mn == "LoadConstEmpty") {
-                result.kind = Value::Empty;
-            } else if (mn == "ThrowIfThisInitialized" && !ops.empty()) {
-                if (values[valueOf(ops[0].u32)].kind == Value::Empty) annots[instr.offset].drop = true;
             }
 
             if (startsWith(mn, "GetBy") && ops.size() >= 2 && values[valueOf(ops[1].u32)].kind != Value::Global)
@@ -234,6 +230,48 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
             }
         }
     }
+}
+
+void annotateUninitialized(const CFGData& cfg, std::unordered_map<uint32_t, InstrAnnot>& annots) {
+    auto checked = [](const Instruction& i) -> std::optional<uint32_t> {  // the register
+        if ((i.mnemonic == "ThrowIfEmpty" || i.mnemonic == "ThrowIfUndefined") && i.operands.size() >= 2)
+            return i.operands[1].u32;
+        if (i.mnemonic == "ThrowIfThisInitialized" && !i.operands.empty()) return i.operands[0].u32;
+        return std::nullopt;
+    };
+    if (std::none_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const BasicBlock& bb) {
+            return std::any_of(bb.instructions.begin(), bb.instructions.end(),
+                               [&](const Instruction& i) { return checked(i).has_value(); });
+        })) return;
+
+    using Known = std::map<uint32_t, bool>;  // register -> is it empty; absent: it may be
+    auto apply = [&](const Instruction& i, Known& known) {
+        const std::string& mn = i.mnemonic;
+        if (mn == "Catch") known.clear();  // entered from anywhere in the `try`
+        std::optional<bool> value = false;
+        if (mn == "LoadConstEmpty") value = true;
+        else if (isEnvLoad(mn)) value.reset();
+        else if (isMove(mn) && i.operands.size() >= 2) {
+            auto it = known.find(i.operands[1].u32);
+            value = it == known.end() ? std::nullopt : std::optional<bool>(it->second);
+        }
+        // Past the check, it is known.
+        if (const auto r = checked(i); r && mn != "ThrowIfUndefined") known[*r] = mn == "ThrowIfThisInitialized";
+        for (uint32_t r : writtenRegisters(i)) {
+            if (value) known[r] = *value;
+            else known.erase(r);
+        }
+    };
+    replayBlocks(cfg, forwardDataflow(cfg, Known{}, eachInstruction(apply), intersectEqual<Known>),
+                 [&](const Instruction& i, Known& known) {
+        if (const auto r = checked(i); r && i.mnemonic != "ThrowIfUndefined") {
+            InstrAnnot& a = annots[i.offset];
+            if (auto it = known.find(*r); it != known.end()) a.isEmpty = it->second;
+            const bool passes = a.isEmpty == (i.mnemonic == "ThrowIfThisInitialized");
+            if (passes && (i.operands.size() < 2 || i.operands[0].u32 == *r)) a.drop = true;
+        }
+        apply(i, known);
+    });
 }
 
 void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,

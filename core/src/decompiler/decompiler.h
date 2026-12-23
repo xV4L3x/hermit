@@ -55,6 +55,7 @@ struct InstrAnnot {
     bool methodCall = false;  // Call1-4: `this` is the callee's base -> base.m(args)
     std::optional<uint32_t> methodId;    // string id: the callee is `this`.<methodId>
     bool isThis     = false;  // NewObjectWithParent: `this` of a base class constructor
+    std::optional<bool> isEmpty;  // ThrowIfEmpty, ThrowIfThisInitialized: what is tested, if known
     bool selectsNew = false;  // SelectObject after `new`: a plain copy of its result
     std::optional<uint32_t> newInto;     // Construct: register that gets the new object
     bool drop       = false;  // the instruction has no effect of its own in JS

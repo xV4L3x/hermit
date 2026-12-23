@@ -296,9 +296,7 @@ SAMPLES = {
 }
 
 # name -> HBC versions
-UNSUPPORTED = {
-    'this before super': (98, 99),
-}
+UNSUPPORTED = {}
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

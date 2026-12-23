@@ -29,6 +29,9 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                    const std::vector<ExceptionHandlerInfo>& handlers,
                    std::unordered_map<uint32_t, InstrAnnot>& annots);
 
+// What ThrowIfEmpty and ThrowIfThisInitialized are going to find, when it is known.
+void annotateUninitialized(const CFGData& cfg, std::unordered_map<uint32_t, InstrAnnot>& annots);
+
 // Resolves object literals described by a shape table (v98+) and the property
 // name behind each PutOwnBySlotIdx on them.
 void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,

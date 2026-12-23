@@ -619,6 +619,7 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
         std::any_of(code.original.begin(), code.original.end(), [](const Instruction& i) { return isClassCreation(i.mnemonic); });
     annotateAccessors(cfg, self.value_flow(code.index), self.strings(), code.thisReg, code.format,
                       definesFields, annots);
+    annotateUninitialized(cfg, annots);
     annotateSpreads(self, cfg, code.thisReg, code.handlers, annots);
     annotateCalls(cfg, code.thisReg, code.handlers, annots);
     if (code.heritage) {

@@ -493,9 +493,20 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "ToInt32" && op.size() >= 2) return reg(0) + " = " + reg(1) + " | 0;";
     if (mn == "CoerceThisNS" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
     if (mn == "AddEmptyString" && op.size() >= 2) return reg(0) + " = \"\" + " + reg(1) + ";";
+    // A variable whose declaration hasn't run yet, or `this` before super(), holds a
+    // value of the VM that no JS value is equal to.
+    static const std::string EMPTY = "Symbol.for(\"uninitialized\")";
     if (mn == "ThrowIfThisInitialized" && !op.empty())
-        return "if (" + reg(0) + " !== undefined) throw new ReferenceError(\"Cannot call super constructor twice\");";
-    if (mn == "ThrowIfEmpty" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
+        return (annot && annot->isEmpty ? "" : "if (" + reg(0) + " !== " + EMPTY + ") ") +
+               "throw new ReferenceError(\"Cannot call super constructor twice\");";
+    if ((mn == "ThrowIfEmpty" || mn == "ThrowIfUndefined") && op.size() >= 2) {
+        const std::string copy = op[0].u32 == op[1].u32 ? "" : reg(0) + " = " + reg(1) + ";";
+        if (annot && annot->isEmpty == false) return copy;
+        const std::string fail = "throw new ReferenceError(\"accessing an uninitialized variable\");";
+        if (annot && annot->isEmpty == true) return fail;
+        return "if (" + reg(1) + " === " + (mn == "ThrowIfEmpty" ? EMPTY : "undefined") + ") " + fail +
+               (copy.empty() ? "" : " " + copy);
+    }
 
     // ---- Mov ----
     if (isMove(mn) && op.size() >= 2)
@@ -515,7 +526,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         // An id outside the table or an unreadable entry: keep a visible placeholder.
         return reg(0) + " = 0n; /* BigInt table #" + std::to_string(id) + ", not resolved */";
     }
-    if (mn == "LoadConstEmpty")     return reg(0) + " = undefined; /* <empty> */";
+    if (mn == "LoadConstEmpty")     return reg(0) + " = " + EMPTY + ";";
     if (mn == "LoadConstUndefined") return reg(0) + " = undefined;";
     if (mn == "LoadConstNull")      return reg(0) + " = null;";
     if (mn == "LoadConstTrue")      return reg(0) + " = true;";

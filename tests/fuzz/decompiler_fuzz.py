@@ -343,8 +343,7 @@ class Generator:
         return (f"function f{i}{rest} " if depth == 0 else f"var f{i} = function{rest}; ") + call
 
     def class_(self, names, depth, i):
-        """A class, maybe derived, and some uses of it. `this` is never read
-        before super(): the decompiled code doesn't check that."""
+        """A class, maybe derived, and some uses of it."""
         rnd = self.rnd
         outer, self.in_generator = self.in_generator, ""
         c, v = f"C{i}", f"n{i}"
@@ -423,7 +422,10 @@ class Generator:
                                           f"var f = () => {{ {sup} }}; f();", f"(() => super({args}))();",
                                           f"try {{ {sup} }} finally {{ log.push('fin'); }}",
                                           f"{sup} try {{ super(1); }} catch (e) {{ log.push(e.name); }}",
-                                          f"if ({self.expr(names)}) return o2; {sup}"])
+                                          f"if ({self.expr(names)}) return o2; {sup}",
+                                          f"if ({self.expr(names)}) {sup}",
+                                          f"try {{ log.push(J(this.x)); }} catch (e) {{ log.push(e.name); }} {sup}",
+                                          f"var h = () => this.x; if ({self.expr(names)}) log.push(J(h())); {sup} log.push(J(h()));"])
             before = rnd.choice(["", "", f"log.push(J({self.expr(names)}), new.target === {c});"])
             leave = rnd.choice(["", "", "", f"return {self.expr(names)};", f"if ({self.expr(names)}) return {{x: 5}};"])
             members.append(f"constructor(w, ...z) {{ tick(); {before} {how} {body()} {leave} }}")

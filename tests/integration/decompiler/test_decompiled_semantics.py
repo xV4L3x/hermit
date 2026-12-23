@@ -747,6 +747,58 @@ def test_for_of_in_a_generator(version, sample, opt, tmp_path):
     assert "Symbol.iterator" not in code, code
 
 
+# Constructors that may read `this` before super(), or not call it, or twice.
+UNINITIALIZED_THIS = {
+    "only_sometimes": "if (a) super(1); this.y = 2;",
+    "never_read": "if (a) super(1);",
+    "through_an_arrow": "var h = () => this; if (a) log.push(h().x); super(1); log.push(h().x);",
+    "caught": "try { this.x = 1; } catch (e) { log.push(e.name); } super(2); log.push(this.x);",
+    "twice": "super(1); try { if (a) super(2); } catch (e) { log.push(e.name); } log.push(this.x);",
+    "undefined_is_a_value": "var v; if (a) v = 1; super(v); log.push(this.x === undefined);",
+}
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", UNINITIALIZED_THIS)
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_this_before_super(version, sample, opt, tmp_path):
+    source = f"""function f(a) {{
+      var log = [];
+      class A {{ constructor(x) {{ log.push('A'); this.x = x; }} }}
+      class B extends A {{ constructor() {{ {UNINITIALIZED_THIS[sample]} }} }}
+      try {{ log.push(new B()); }} catch (e) {{ log.push(e.name + ': ' + e.message); }}
+      return log;
+    }}"""
+    code = _check(version, opt, source, ["0", "1"], tmp_path, nested=True)
+    assert "/* " not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_let_before_its_declaration(version, opt, tmp_path):
+    """Hermes checks it only when asked to, and refuses to compile the obvious cases."""
+    source = """function f(a) {
+      var log = [], h = () => y, set = () => { z = 7; };
+      try { if (a) log.push(h()); } catch (e) { log.push(e.message); }
+      try { if (a === 1) set(); } catch (e) { log.push(e.message); }
+      let y = 5, z;
+      log.push(h(), z); set(); log.push(z);
+      return log;
+    }"""
+    exe, flags = _hermes(version), ["-Xes6-block-scoping", "-Xenable-tdz"]
+    js, hbc = tmp_path / "a.js", tmp_path / "a.hbc"
+    js.write_text(source + "\nglobalThis.f = f;\n")
+    subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
+    f = _libhbc.HBCFile.open(str(hbc))
+    code = f.decompile(next(i for i, fn in enumerate(f.functions()) if fn.name == "f"), nested=True)
+    calls = "\nglobalThis.f = f; print(JSON.stringify([f(0), f(1), f(9)]));"
+    out = []
+    for text in (source, code):
+        js.write_text(text + calls)
+        out.append(subprocess.run([exe, "-O0", *flags, str(js)], capture_output=True, text=True, timeout=5).stdout)
+    assert "uninitialized" in out[0] and out[0] == out[1], code
+
+
 @pytest.mark.parametrize("version", VERSIONS[3:])
 def test_call_that_never_returns(version, tmp_path):
     """The compiler puts a catch right after the call: the call doesn't run into it."""

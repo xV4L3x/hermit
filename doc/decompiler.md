@@ -114,6 +114,9 @@ the functions that Babel makes of a class, and that is what hermit shows.
   is incomplete and must not be run. Read its disassembly instead.
 - In a generator, `[r1, r2] = yield v` also takes whether the caller used
   `.return()`. It appears where the source had a `finally`, whose code runs then.
+- `Symbol.for("uninitialized")` stands for what the VM keeps in a variable before
+  its declaration runs, or in `this` before `super()`. The checks on it are the ones
+  in the bytecode; those that can't fail are left out.
 - A private name `#p` becomes a small class that adds, reads and tests the field:
   `r3.get(o)` is `o.#p`, `r3.has(o)` is `#p in o`, `new r3(o, v)` adds it.
 - A class contains its constructor. Its methods and fields are defined on it by
@@ -169,10 +172,11 @@ written. The type of the error doesn't.
   `catch` this is recognised. Elsewhere the function can stay unstructured.
 - **A `for-of` whose first turn the compiler moved out of the loop** is spelled out
   with the iterator calls. The behaviour is the same.
-- **`this` read before `super()`** should throw a `ReferenceError`; the output
-  doesn't check it.
 - **A tagged template in a `finally`** gets one strings object per copy of the
   `finally`, where the source has a single one.
+- **Closures made in a loop** share the variables of the loop body when the bundle was
+  compiled with `-Xes6-block-scoping`, where each turn should have its own. A note in
+  the output says where.
 - **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
   has a `call` property of its own.
 - Destructuring and object rest are spelled out rather than written as

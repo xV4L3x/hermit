@@ -106,8 +106,7 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   static blocks and private names. The constructor is written in the class; methods and
   fields are defined on it afterwards, as the bytecode does. `super.x` outside a class
   body becomes `Reflect.get` / `Reflect.set`, and a private name a small class that
-  adds, reads and tests it. Remaining: members in the class body, and the
-  `ReferenceError` for `this` read before `super()`, which is not checked.
+  adds, reads and tests it. Remaining: members in the class body.
 - **[done]** `B24` object literal accessors, computed keys included
   (`PutOwnGetterSetterByVal`, `DefineOwnGetterSetterByVal`, `ToPropertyKey`), as
   `Object.defineProperty` calls that set only the accessor being defined. Own
