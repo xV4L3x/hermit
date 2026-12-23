@@ -164,7 +164,11 @@ written. The type of the error doesn't.
 
 ## Known limits
 
-- **`for-of` inside a generator of v98/v99** can stay unstructured.
+- **A call that never returns** (it always throws, or calls itself for ever) is
+  not marked in the bytecode, and the code after it can belong to anything. Before a
+  `catch` this is recognised. Elsewhere the function can stay unstructured.
+- **A `for-of` whose first turn the compiler moved out of the loop** is spelled out
+  with the iterator calls. The behaviour is the same.
 - **`this` read before `super()`** should throw a `ReferenceError`; the output
   doesn't check it.
 - **A tagged template in a `finally`** gets one strings object per copy of the

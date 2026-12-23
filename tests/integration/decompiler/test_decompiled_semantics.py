@@ -716,6 +716,52 @@ def test_for_of(version, sample, opt, tmp_path):
     assert re.search(r"for \(\w+ of \w+\)", code) and "Symbol.iterator" not in code, code
 
 
+# Bodies of a generator over an iterator that logs: it must be closed as often.
+GENERATOR_FOR_OF_SAMPLES = {
+    "yield_each": "for (var x of It(log, [1, 2, 3], a)) { yield x; }",
+    "break": "for (var x of It(log, [1, 2, 3], a)) { if (x > 1) break; log.push(yield x); } yield 9;",
+    "stores_what_is_sent": "var y; for (var x of It(log, [1, 2, 3], a)) { y = yield x; if (y !== 1) break; } yield y;",
+    "copies_in_the_header": (
+        "var d = 'q'; for (let x of It(log, [9, 2, 'z'], a)) { log.push(x); if (log.length > 6) break;"
+        " d = String(yield [d, x]); } yield d;"),
+    "value_kept_across_turns": (
+        "var p, q = 'q'; for (var x of It(log, [1, 2, 'z'], a)) { if (a) continue; p = String(x); if (x === 2) q = p; }"
+        " q = yield [q, p]; return q;"),
+    "nested": (
+        "outer: for (var x of It(log, [1, 2], a)) { for (var y of It(log, ['p', 'q'], a)) {"
+        " if (x === 2) continue outer; yield [x, y]; } }"),
+    "inside_try": (
+        "try { for (var x of It(log, [1, 2, 3], a)) { yield x; if (x === 2) throw new Error('b'); } }"
+        " catch (e) { log.push(e.message); yield 'c'; }"),
+}
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", GENERATOR_FOR_OF_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_for_of_in_a_generator(version, sample, opt, tmp_path):
+    body = GENERATOR_FOR_OF_SAMPLES[sample]
+    source = f"function f(a) {{ return drive(function (log) {{ return (function* () {{ {body} }})(); }}); }}"
+    code = _check(version, opt, source, _MODES, tmp_path, nested=True, prelude=ITERABLE + _DRIVE)
+    assert len(re.findall(r"for \(\w+ of \w+\)", code)) == body.count(" of "), code
+    assert "Symbol.iterator" not in code, code
+
+
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_call_that_never_returns(version, tmp_path):
+    """The compiler puts a catch right after the call: the call doesn't run into it."""
+    source = """function f(a) {
+      var log = [];
+      class A { constructor(x) { this.x = x; } }
+      class C extends A {
+        #m(n) { log.push(n); return this.#m(n + 1); }
+        constructor(w) { try { super(w); } finally { log.push('fin'); } this.#m(a); }
+      }
+      try { new C(3); } catch (e) { return [log[0], log[1], log.length > 9, e instanceof RangeError]; }
+    }"""
+    _check(version, "-O", source, ["1"], tmp_path, nested=True)
+
+
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
 @pytest.mark.parametrize("sample", GENERATOR_SAMPLES)
 @pytest.mark.parametrize("version", VERSIONS)

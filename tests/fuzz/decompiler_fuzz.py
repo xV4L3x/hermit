@@ -622,8 +622,8 @@ def incomplete(code):
     """What the decompiler itself says it left out, None if nothing."""
     if "unstructured region" in code:
         return "unstructured"
-    if "unreachable code" in code:  # its jumps are comments, and never run
-        code = re.sub(r"/\* Jmp\w* ", "", code)
+    # Never run: up to where the function that contains it ends.
+    code = re.sub(r"(?m)^( *)// unreachable code.*\n(?:\1.*\n)*", "", code)
     m = re.search(r"not resolved|envSlot_|/\* [A-Z]\w*", code)
     return m.group(0).lstrip("/* ") if m else None
 

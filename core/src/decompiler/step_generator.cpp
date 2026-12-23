@@ -229,8 +229,124 @@ protected:
                i.mnemonic == "GetBuiltinClosure" || i.mnemonic.rfind("LoadParam", 0) == 0 || i.mnemonic == "SelectObject" || i.mnemonic == "StrictEq" || i.mnemonic == "StrictNeq";
     }
 
+    // A for-of whose iterator is a variable of the generator object copies it to a
+    // register and back around IteratorNext:
+    //     b = I; s = S; v = IteratorNext b, s; I = b    becomes    v = IteratorNext I, S; b = I
+    // which is what a for-of outside a generator looks like.
+    static void iterateInPlace(std::vector<Instruction>& code) {
+        std::map<uint32_t, uint32_t> copyOf;
+        for (size_t k = 0; k < code.size(); k++) {
+            auto root = [&](uint32_t r) { auto it = copyOf.find(r); return it == copyOf.end() ? r : it->second; };
+            if (code[k].mnemonic == "IteratorNext" && code[k].operands.size() >= 3) {
+                const uint32_t iter = code[k].operands[1].u32, variable = root(iter);
+                const auto back = variable == iter ? std::nullopt : copiedBack(code, k, iter, variable);
+                if (back) {
+                    Instruction copy = code[*back];
+                    copy.operands[0] = regOp(iter);
+                    copy.operands[1] = regOp(variable);
+                    code[k].operands[2] = regOp(root(code[k].operands[2].u32));
+                    code[k].operands[1] = regOp(variable);
+                    code.erase(code.begin() + static_cast<long>(*back));
+                    code.insert(code.begin() + static_cast<long>(k) + 1, copy);
+                    readInstead(code, k + 2, iter, variable);
+                }
+            }
+            followCopy(copyOf, code[k]);
+        }
+    }
+
+    // Updates which register each one is a copy of.
+    static void followCopy(std::map<uint32_t, uint32_t>& copyOf, const Instruction& i) {
+        std::optional<uint32_t> from;
+        if (isMove(i.mnemonic)) {
+            from = i.operands.at(1).u32;
+            if (auto it = copyOf.find(*from); it != copyOf.end()) from = it->second;
+        }
+        for (uint32_t w : writtenRegisters(i)) {
+            copyOf.erase(w);
+            for (auto it = copyOf.begin(); it != copyOf.end();) it = it->second == w ? copyOf.erase(it) : std::next(it);
+        }
+        if (from && *from != i.operands[0].u32) copyOf[i.operands[0].u32] = *from;
+    }
+
+    // Closes the iterator itself instead of a copy, which may come from another block.
+    void closeInPlace() {
+        auto closes = [](const Out& o) {
+            return std::any_of(o.code.begin(), o.code.end(), [](const Instruction& i) { return i.mnemonic == "IteratorClose"; });
+        };
+        if (out_.empty() || std::none_of(out_.begin(), out_.end(), closes)) return;
+        using Copies = std::map<uint32_t, uint32_t>;
+        std::vector<std::optional<Copies>> in(out_.size());
+        std::vector<uint32_t> work;
+        auto enter = [&](uint32_t b, const Copies& copies) {
+            if (!in[b]) in[b] = copies;
+            else if (!intersectEqual(*in[b], copies)) return;
+            work.push_back(b);
+        };
+        enter(0, {});
+        while (!work.empty()) {
+            const uint32_t b = work.back();
+            work.pop_back();
+            Copies copies = *in[b];
+            for (const auto& i : out_[b].code) followCopy(copies, i);
+            for (uint32_t s : out_[b].succ) enter(s, copies);
+            for (uint32_t c : out_[b].tries) enter(c, {});  // from any point of the block
+        }
+        for (uint32_t b = 0; b < out_.size(); b++) {
+            if (!in[b] || out_[b].dead) continue;
+            for (Instruction& i : out_[b].code) {
+                if (i.mnemonic == "IteratorClose")
+                    if (auto it = in[b]->find(i.operands.at(0).u32); it != in[b]->end()) i.operands[0] = regOp(it->second);
+                followCopy(*in[b], i);
+            }
+        }
+    }
+
+    // From `k` on, `r` is a copy of `variable`: the copies and the test that follow read
+    // the latter.
+    static void readInstead(std::vector<Instruction>& code, size_t k, uint32_t r, uint32_t variable) {
+        std::set<uint32_t> holds{r};
+        for (; k < code.size(); k++) {
+            Instruction& i = code[k];
+            const bool move = isMove(i.mnemonic);
+            if (move || i.mnemonic == "StrictEq" || i.mnemonic.rfind("JStrict", 0) == 0)
+                for (size_t n = 1; n < i.operands.size(); n++)
+                    if (isRegisterOperand(i.operands[n]) && holds.count(i.operands[n].u32)) i.operands[n] = regOp(variable);
+            const auto w = writtenRegisters(i);
+            for (uint32_t x : w) {
+                if (x == variable) return;
+                holds.erase(x);
+            }
+            if (move && i.operands[1].u32 == variable) holds.insert(i.operands[0].u32);
+        }
+    }
+
+    // Where `variable` gets back what the instruction at `k` left in `r`, if nothing
+    // uses it or can throw before.
+    static std::optional<size_t> copiedBack(const std::vector<Instruction>& code, size_t k, uint32_t r, uint32_t variable) {
+        std::set<uint32_t> holds{r};
+        for (size_t n = k + 1; n < code.size(); n++) {
+            const Instruction& i = code[n];
+            if (isMove(i.mnemonic)) {
+                const uint32_t to = i.operands.at(0).u32, from = i.operands.at(1).u32;
+                if (from == variable) return std::nullopt;
+                if (to == variable) return holds.count(from) ? std::optional<size_t>(n) : std::nullopt;
+                if (holds.count(from)) holds.insert(to);
+                else holds.erase(to);
+            } else if (i.mnemonic.rfind("LoadConst", 0) == 0) {
+                if (i.operands.at(0).u32 == variable) return std::nullopt;
+                holds.erase(i.operands[0].u32);
+            } else {
+                return std::nullopt;
+            }
+        }
+        return std::nullopt;
+    }
+
     // Drops the constants reloaded after a yield, then what nobody reads.
     void cleanUp() {
+        for (Out& o : out_) iterateInPlace(o.code);
+        closeInPlace();
         dropReloads();
         while (dropUnread()) {}
     }

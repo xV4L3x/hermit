@@ -165,14 +165,25 @@ private:
             if (failed_) return rawDump();
             if (restart_) continue;
             // Unreachable code: still shown, so no instruction is silently lost.
+            // A function that just ends must not run into it.
+            const size_t end = out.size();
+            const bool falls = !endsForGood(out);
             for (uint32_t i = 0; i < nodes_.size(); i++)
                 if (!emitted_[i] && !nodes_[i].suppressed && !nodes_[i].ins.empty()) {
                     if (rpo_[i] != NO_BLOCK) return rawDump();  // reachable but lost
                     out += indentStr(1) + "// unreachable code: B" +
                            std::to_string(nodes_[i].blockId) + "\n" + statements(nodes_[i], 1, 0);
                 }
+            if (falls && out.size() > end) out.insert(end, indentStr(1) + "return;\n");
             return out;
         }
+    }
+
+    // Whether the last statement of the body is a `return` or a `throw`.
+    static bool endsForGood(const std::string& body) {
+        if (body.empty()) return false;
+        const size_t line = body.size() < 2 ? 0 : body.rfind('\n', body.size() - 2) + 1;
+        return body.compare(line, 9, indentStr(1) + "return ") == 0 || body.compare(line, 8, indentStr(1) + "throw ") == 0;
     }
 
     enum class Term : uint8_t { Exit, Jump, Cond, Switch, Yield };
@@ -319,6 +330,7 @@ private:
     // yield does by itself on .return(). `closes`: iterators it closes first.
     bool onlyReturns(uint32_t b, uint32_t value, std::vector<uint32_t>& closes) const {
         std::set<uint32_t> holds{value};
+        std::map<uint32_t, uint32_t> copies;
         for (size_t steps = 0; steps < nodes_.size(); steps++) {
             const Node& n = nodes_[b];
             for (const Instruction* i : n.ins) {
@@ -326,8 +338,11 @@ private:
                 if (m == "Ret") return holds.count(i->operands.at(0).u32) != 0;
                 if (m == "CompleteGenerator" || m == "Jmp" || m == "JmpLong") continue;
                 if (m == "IteratorClose" && i->operands.size() >= 2 && !i->operands[1].u32) {
-                    closes.push_back(i->operands[0].u32);
+                    const auto it = copies.find(i->operands[0].u32);
+                    closes.push_back(it == copies.end() ? i->operands[0].u32 : it->second);
                 } else if (isMov(*i)) {
+                    const auto from = copies.find(i->operands[1].u32);
+                    copies[i->operands[0].u32] = from == copies.end() ? i->operands[1].u32 : from->second;
                     if (holds.count(i->operands[1].u32)) holds.insert(i->operands[0].u32);
                     else holds.erase(i->operands[0].u32);
                 } else if (m.rfind("LoadConst", 0) == 0) {
@@ -498,7 +513,7 @@ private:
     struct ForOf {
         std::string text;        // "v of source"
         std::vector<bool> body;  // nodes that run before the iterator is closed
-        uint32_t iterator = 0;   // register
+        uint32_t iterator = 0;   // register it is in during the loop
     };
 
     // No effect and no exception: may run before or after the iterator is touched.
@@ -629,14 +644,19 @@ private:
             std::vector<uint32_t> chain;
             std::map<uint32_t, uint32_t> copies;
             int stage = 0;
-            uint32_t error = 0;
+            std::set<uint32_t> error;  // the registers that hold it
             for (uint32_t b = catchStart[k]; chain.size() < 4; b = nodes_[b].succ[0]) {
                 chain.push_back(b);
                 for (const Instruction* i : nodes_[b].ins) {
-                    if (stage == 0 && i->mnemonic == "Catch") { error = reg(*i, 0); stage = 1; }
-                    else if (stage == 1 && isMov(*i)) copies[reg(*i, 0)] = reg(*i, 1);
+                    if (stage == 0 && i->mnemonic == "Catch") { error = {reg(*i, 0)}; stage = 1; }
+                    else if (stage == 1 && isMov(*i)) {
+                        auto it = copies.find(reg(*i, 1));
+                        copies[reg(*i, 0)] = it == copies.end() ? reg(*i, 1) : it->second;
+                        if (error.count(reg(*i, 1))) error.insert(reg(*i, 0));
+                        else error.erase(reg(*i, 0));
+                    }
                     else if (stage == 1 && closes(*i, copies, 1)) stage = 2;
-                    else if (stage == 2 && i->mnemonic == "Throw" && reg(*i, 0) == error) stage = 3;
+                    else if (stage == 2 && i->mnemonic == "Throw" && error.count(reg(*i, 0))) stage = 3;
                     else stage = 9;
                 }
                 if (nodes_[b].term != Term::Jump) break;
@@ -670,7 +690,7 @@ private:
             }
             if (closed) {
                 if (covered(n)) return;
-                for (size_t k = 0; k < closeAt[b]; k++) if (!isPure(*n.ins[k])) return;
+                for (size_t k = 0; k < closeAt[b]; k++) if (!isSafe(*n.ins[k])) return;
                 continue;
             }
             if (n.term == Term::Exit && (n.ins.empty() || n.ins.back()->mnemonic != "Throw")) return;
@@ -715,7 +735,8 @@ private:
         // ---- IteratorBegin, right before the loop ----
         std::vector<const Instruction*> drop{next};
         const Instruction* begin = nullptr;
-        uint32_t it = iter;
+        uint32_t it = iter, from = source;  // before the copies
+        std::set<uint32_t> held{iter}, overwritten;  // by the iterator when the loop starts
         for (uint32_t b = pre; !begin;) {
             const Node& n = nodes_[b];
             if (n.term != Term::Jump || n.catches != head.catches) return;
@@ -724,9 +745,15 @@ private:
                 if (i.mnemonic == "IteratorBegin" && reg(i, 0) == it) { begin = &i; break; }
                 if (!isPure(i)) return;
                 const auto w = writtenRegisters(i);
-                if (isMov(i) && reg(i, 0) == it) { it = reg(i, 1); drop.push_back(&i); }
+                overwritten.insert(w.begin(), w.end());
+                if (isMov(i) && reg(i, 0) == it) {
+                    it = reg(i, 1);
+                    drop.push_back(&i);
+                    if (!overwritten.count(it)) held.insert(it);
+                }
                 else if (std::find(w.begin(), w.end(), it) != w.end()) return;
-                if (std::find(w.begin(), w.end(), source) != w.end()) return;
+                if (isMov(i) && reg(i, 0) == from) from = reg(i, 1);
+                else if (std::find(w.begin(), w.end(), from) != w.end()) return;
             }
             if (begin) break;
             uint32_t only = NO_BLOCK;
@@ -736,17 +763,16 @@ private:
             if (only == NO_BLOCK || only == pre) return;
             b = only;
         }
-        if (begin->operands.size() < 2 || reg(*begin, 1) != source) return;
+        if (begin->operands.size() < 2 || reg(*begin, 1) != from) return;
         drop.push_back(begin);
 
         // ---- What the dropped instructions wrote is not used ----
-        written.insert(iter);
-        written.insert(it);
+        written.insert(held.begin(), held.end());
         // The header may also hold a copy unrelated to the iteration: it moves to
         // the start of the body, to the end of the loop, or both.
         std::vector<const Instruction*> atStart, atEnd;
         for (uint32_t r : written) {
-            const bool s = r != iter && r != it && readsFirst(start, r, catchStart);
+            const bool s = r != iter && r != value && readsFirst(start, r, catchStart);
             const bool e = readsFirst(end, r, catchStart);
             if (!s && !e) continue;
             const Instruction* only = nullptr;
@@ -760,7 +786,7 @@ private:
             if (only->mnemonic != "LoadConstUndefined") {
                 if (!isMov(*only)) return;
                 const uint32_t from = reg(*only, 1);
-                if (from == iter || from == it || written.count(from) || (e && from == value)) return;
+                if (written.count(from) || (e && from == value)) return;
             }
             if (s) atStart.push_back(only);
             if (e) atEnd.push_back(only);
@@ -820,7 +846,7 @@ private:
         }
         dropped_.insert(drop.begin(), drop.end());
         body[h] = true;
-        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body), it};
+        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body), iter};
     }
 
     static bool endsInJmp(const Node& n) {
@@ -838,8 +864,13 @@ private:
             bool written = false;
             for (const Instruction* in : n.ins) {
                 const auto w = writtenRegisters(*in);
-                for (size_t k = 0; k < in->operands.size(); k++)
-                    if (isRegisterOperand(in->operands[k]) && in->operands[k].u32 == r &&
+                // An environment is never written as a register.
+                const std::string& mn = in->mnemonic;
+                const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
+                                 : createsFunction(mn) ? capturedEnvOperand(mn) : SIZE_MAX;
+                const bool onlyEnv = createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment";
+                for (size_t k = 0; k < in->operands.size() && !onlyEnv; k++)
+                    if (k != env && isRegisterOperand(in->operands[k]) && in->operands[k].u32 == r &&
                         !(k == 1 && in->mnemonic == "ResumeGenerator") &&  // an output too
                         (k > 0 || w.empty() || w.front() != r)) return true;
                 const FrameArgs args = frameArgs(*in);
