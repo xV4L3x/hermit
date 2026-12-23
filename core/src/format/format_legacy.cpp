@@ -154,6 +154,7 @@ public:
     }
     bool     literalTag6IsUndefined()    const override { return false; }
     uint32_t callerExtraRegisters()      const override { return 6; }
+    bool     functionKindInHeader()      const override { return false; }
     bool     objectLiteralUsesShapeTable() const override { return false; }
 
     void writeFuncHeader(uint8_t* fhBase, uint32_t index,

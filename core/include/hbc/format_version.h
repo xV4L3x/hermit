@@ -115,6 +115,9 @@ public:
     // (StackFrameLayout::CallerExtraRegistersAtEnd in the Hermes source).
     virtual uint32_t callerExtraRegisters() const = 0;
 
+    // Whether the function header says if a function is async or a generator (v98+).
+    virtual bool functionKindInHeader() const = 0;
+
     // Operand index of the value-buffer index in a NewObjectWithBuffer[Long]
     // instruction (4 on v94-96, 2 on v98).
     virtual uint32_t objectValueOperandIndex() const = 0;

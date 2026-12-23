@@ -192,6 +192,7 @@ public:
     }
     bool     literalTag6IsUndefined() const override { return true; }
     uint32_t callerExtraRegisters() const override { return 7; }
+    bool     functionKindInHeader() const override { return true; }
     bool     objectLiteralUsesShapeTable() const override { return true; }
 
     // The tail header words (segmentID, cjsModuleCount, functionSourceCount,

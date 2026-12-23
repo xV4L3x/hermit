@@ -539,8 +539,8 @@ uint32_t HBCFile::obj_value_buffer_offset() const { return offsetOfSection(*this
 // Disassembly and CFG
 // -----------------------------------------------------------------------------
 
-// Also updates isAsync/isGenerator in the cached FunctionInfo: they are not
-// stored in the header, so they are detected from the CreateGenerator / Await
+// On v94-96 also updates isAsync/isGenerator in the cached FunctionInfo: they are
+// not stored in the header, so they are detected from the CreateGenerator / Await
 // opcodes the first time the function is disassembled.
 const std::vector<Instruction>& HBCFile::disasm(uint32_t functionIndex) const {
     checkFunctionIndex(*this, functionIndex, "disasm");
@@ -554,14 +554,16 @@ const std::vector<Instruction>& HBCFile::disasm(uint32_t functionIndex) const {
         raw_data(), static_cast<uint32_t>(raw_size())
     );
 
-    bool hasCreateGenerator = false;
-    bool hasAwait           = false;
-    for (const auto& instr : result) {
-        if (instr.mnemonic == "CreateGenerator") hasCreateGenerator = true;
-        if (instr.mnemonic == "Await")           hasAwait           = true;
+    if (!formatForVersion(version())->functionKindInHeader()) {
+        bool hasCreateGenerator = false;
+        bool hasAwait           = false;
+        for (const auto& instr : result) {
+            if (instr.mnemonic == "CreateGenerator") hasCreateGenerator = true;
+            if (instr.mnemonic == "Await")           hasAwait           = true;
+        }
+        (*impl_->functions)[functionIndex].isGenerator = hasCreateGenerator;
+        (*impl_->functions)[functionIndex].isAsync     = hasAwait;
     }
-    (*impl_->functions)[functionIndex].isGenerator = hasCreateGenerator;
-    (*impl_->functions)[functionIndex].isAsync     = hasAwait;
 
     return impl_->disasmCache.emplace(functionIndex, std::move(result)).first->second;
 }
