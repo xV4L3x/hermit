@@ -365,15 +365,16 @@ const std::vector<int64_t>& HBCFile::function_modules() const {
     return *impl_->functionGroups;
 }
 
-std::vector<InstrValues> HBCFile::value_flow(uint32_t functionIndex) const {
+const std::vector<InstrValues>& HBCFile::value_flow(uint32_t functionIndex) const {
+    static const std::vector<InstrValues> none;
     checkFunctionIndex(*this, functionIndex, "value_flow");
     if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
     const ValueGroup* g = valueGroup(*this, (*impl_->functionGroups)[functionIndex],
                                      impl_->functionGroups, impl_->valueGroups,
                                      impl_->valueGroupsInProgress);
-    if (!g) return {};
+    if (!g) return none;
     auto it = g->flow.find(functionIndex);
-    return it == g->flow.end() ? std::vector<InstrValues>{} : it->second;
+    return it == g->flow.end() ? none : it->second;
 }
 
 ModuleExports HBCFile::module_exports(uint32_t moduleId) const {
@@ -398,7 +399,7 @@ AbstractValue HBCFile::resolve_value(const AbstractValue& v) const {
 const std::vector<ResolvedCall>& HBCFile::resolved_calls(uint32_t functionIndex) const {
     if (auto memo = impl_->resolvedCalls.find(functionIndex); memo != impl_->resolvedCalls.end())
         return memo->second;
-    const auto flow = value_flow(functionIndex);  // checks the index
+    const auto& flow = value_flow(functionIndex);  // checks the index
     std::map<uint32_t, const InstrValues*> at;
     for (const auto& iv : flow) at[iv.offset] = &iv;
     std::vector<ResolvedCall> out;

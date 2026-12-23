@@ -559,7 +559,7 @@ public:
     // value is known, in offset order. env_slot_value(): the value every store
     // of that slot agrees on, if any. function_module(): the Metro module the
     // function belongs to (its factory or a function nested in it).
-    std::vector<InstrValues>         value_flow(uint32_t functionIndex) const;
+    const std::vector<InstrValues>&  value_flow(uint32_t functionIndex) const;
     std::optional<AbstractValue>     env_slot_value(const EnvKey& env, uint32_t slot) const;
     std::optional<uint32_t>          function_module(uint32_t functionIndex) const;
     // The module of every function at once (index-aligned to functions()): the

@@ -144,20 +144,24 @@ struct Ctx {
     const std::function<bool(uint32_t)>& isInteropHelper;  // module id -> bool
 };
 
-std::optional<V> regValue(const RegState& st, const Operand& op) {
-    if (!isRegisterOperand(op)) return std::nullopt;
+// nullptr if unknown. Valid until `st` changes.
+const V* findValue(const RegState& st, const Operand& op) {
+    if (!isRegisterOperand(op)) return nullptr;
     auto it = st.find(op.u32);
-    if (it == st.end()) return std::nullopt;
-    return it->second;
+    return it == st.end() ? nullptr : &it->second;
 }
+
+std::optional<V> copyOf(const V* v) { return v ? std::optional<V>(*v) : std::nullopt; }
+
+std::optional<V> regValue(const RegState& st, const Operand& op) { return copyOf(findValue(st, op)); }
 
 // Value of the destination of `instr`, from the state before it.
 std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ctx& c) {
     const auto& ops = instr.operands;
     const std::string& mn = instr.mnemonic;
-    auto r = [&](size_t i) { return i < ops.size() ? regValue(st, ops[i]) : std::nullopt; };
+    auto r = [&](size_t i) { return i < ops.size() ? findValue(st, ops[i]) : nullptr; };
 
-    if (mn == "Mov" || mn == "MovLong") return r(1);
+    if (mn == "Mov" || mn == "MovLong") return copyOf(r(1));
     if (mn == "GetGlobalObject") return make(VKind::GlobalObject);
     if (mn == "LoadConstZero") return makeNum(0);
     if (mn == "LoadConstUInt8" && ops.size() >= 2) return makeNum(ops[1].u32);
@@ -236,11 +240,11 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
     return std::nullopt;
 }
 
-void apply(const Instruction& instr, RegState& st, const Ctx& c) {
-    const auto v = resultOf(instr, st, c);
+// `v` is resultOf(instr) before it.
+void apply(const Instruction& instr, RegState& st, std::optional<V> v) {
     const auto written = writtenRegisters(instr);
     for (uint32_t w : written) st.erase(w);
-    if (v && !written.empty()) st[written.front()] = *v;
+    if (v && !written.empty()) st[written.front()] = std::move(*v);
 }
 
 using ObjKey = std::pair<uint32_t, uint32_t>;  // (function, allocation offset)
@@ -304,7 +308,7 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
     const auto in = forwardDataflow(
         cfg, RegState{},
         [&](const BasicBlock& bb, RegState& st) {
-            for (const auto& instr : bb.instructions) apply(instr, st, c);
+            for (const auto& instr : bb.instructions) apply(instr, st, resultOf(instr, st, c));
         },
         [](RegState& into, const RegState& from) { return intersectEqual(into, from); });
 
@@ -391,7 +395,7 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                                        isRegisterOperand(ops[0]) && written.front() == ops[0].u32;
                 for (size_t k = 0; k < ops.size(); ++k) {
                     if (k == 0 && writesOp0) continue;
-                    const auto v = regValue(st, ops[k]);
+                    const V* v = findValue(st, ops[k]);
                     if (!v || v->kind != VKind::Closure) continue;
                     const bool benign = (isCall && k == 1) ||
                                         ((mn == "Mov" || mn == "MovLong") && k == 1) ||
@@ -438,8 +442,9 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                     }
             }
 
+            std::optional<V> result = iv.result;
             if (any) run.flow.push_back(std::move(iv));
-            apply(instr, st, c);
+            apply(instr, st, std::move(result));
         }
     }
     std::sort(run.flow.begin(), run.flow.end(),

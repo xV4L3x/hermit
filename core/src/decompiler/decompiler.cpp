@@ -3068,7 +3068,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
         std::unordered_map<uint32_t, const Instruction*> instrAt;
         for (const auto& i : original) instrAt[i.offset] = &i;
-        const auto values = self.value_flow(functionIndex);
+        const auto& values = self.value_flow(functionIndex);
         for (const auto& iv : values) {
             auto ii = instrAt.find(iv.offset);
             if (ii == instrAt.end()) continue;
