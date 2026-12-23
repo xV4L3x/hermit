@@ -6,7 +6,6 @@ import re
 from typing import Optional
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
@@ -71,65 +70,6 @@ def _source_annotations(instrs: list, src_locs: Optional[list]):
                 prev_line = loc[0]
                 comment = f"L{loc[0]}:{loc[1]}"
         yield instr, comment
-
-
-def format_operand(op: _libhbc.Operand) -> Text:
-    """Format a single operand with semantic colors."""
-    t = op.type
-    T = _libhbc.OperandType
-
-    if t in (T.Reg8, T.Reg32):
-        return Text(f"r{op.u32}", style="cyan")
-
-    if t == T.StringID:
-        s = op.resolved_string
-        # The disassembler appends " [identifier]" / " [string]" to the value:
-        # split it off so the quotes hold only the value.
-        kind_label = ""
-        for suffix in (" [identifier]", " [string]"):
-            if s.endswith(suffix):
-                kind_label = suffix
-                s = s[: -len(suffix)]
-                break
-        result = Text(f'"{s}"', style="green")
-        if kind_label:
-            result.append(kind_label, style="dim")
-        result.append(f" [{op.u32}]", style="dim")
-        return result
-
-    if t == T.Double:
-        return Text(str(op.f64), style="yellow")
-
-    if t in (T.Addr8, T.Addr32):
-        offset = op.i32
-        sign = "+" if offset >= 0 else ""
-        return Text(f"{sign}{offset}", style="magenta")
-
-    if t == T.Imm32:
-        return Text(str(op.i32), style="yellow")
-
-    # UInt8 / UInt16 / UInt32
-    return Text(str(op.u32), style="white")
-
-
-def format_instruction_line(
-    instr: _libhbc.Instruction,
-    annotation: Optional[str] = None,
-) -> Text:
-    """Format one disassembly line: `0x0000  Mnemonic    operand, operand`."""
-    line = Text()
-    line.append(f"  {instr.offset:#06x}  ", style="dim")
-    line.append(f"{instr.mnemonic:<20}", style="bold yellow")
-
-    for i, op in enumerate(instr.operands):
-        if i:
-            line.append(", ")
-        line.append_text(format_operand(op))
-
-    if annotation:
-        line.append(f"  ; {annotation}", style="dim italic green")
-
-    return line
 
 
 def make_info_table(hbc: _libhbc.HBCFile) -> Table:
@@ -366,63 +306,6 @@ def make_info_functions_table(hbc: _libhbc.HBCFile) -> Table:
     return table
 
 
-def make_strings_table(
-    strings: list[str],
-    kinds: list,
-    filter_text: Optional[str] = None,
-) -> Table:
-    """String table with optional filter."""
-    table = Table(show_header=True, box=None, padding=(0, 1))
-    table.add_column("idx", style="dim", justify="right", min_width=5)
-    table.add_column("value", min_width=30)
-    table.add_column("kind", min_width=12)
-
-    for i, (s, k) in enumerate(zip(strings, kinds)):
-        if filter_text and filter_text.lower() not in s.lower():
-            continue
-        kind_str = "identifier" if k == _libhbc.StringKind.Identifier else "string"
-        kind_style = "cyan" if k == _libhbc.StringKind.Identifier else "green"
-        table.add_row(
-            f"[{i}]",
-            repr(s) if any(c < ' ' for c in s) else s,
-            Text(f"[{kind_str}]", style=kind_style),
-        )
-
-    return table
-
-
-def make_functions_table(
-    funcs: list,
-    global_idx: int,
-) -> Table:
-    """Function table with js_params and flags."""
-    table = Table(show_header=True, box=None, padding=(0, 1))
-    table.add_column("idx",     style="dim",  justify="right", min_width=5)
-    table.add_column("name",    min_width=28)
-    table.add_column("offset",  min_width=10)
-    table.add_column("size",    justify="right", min_width=6)
-    table.add_column("params",  justify="right", min_width=6)
-    table.add_column("regs",    justify="right", min_width=5)
-    table.add_column("flags",   min_width=16)
-
-    for f in funcs:
-        js_params = f.paramCount - 1
-        marker = "*" if f.index == global_idx else " "
-        flag_str = ",".join(_function_flags(f, extra=True))
-
-        table.add_row(
-            f"[{f.index}]{marker}",
-            f.name,
-            f"{f.offset:#010x}",
-            str(f.bytecodeSizeInBytes),
-            str(js_params),
-            str(f.frameSize),
-            flag_str,
-        )
-
-    return table
-
-
 def functions_to_ansi_rows(
     funcs: list,
     global_idx: int,
@@ -608,25 +491,6 @@ def decompiled_function_rows(hbc, func, nested: bool = False) -> list[str]:
     return js_to_ansi_rows("\n".join(lines[i:]))
 
 
-def call_graph_to_ansi_rows(sites: list, funcs: list, mode: str) -> list[str]:
-    """Call graph sites for show_list(). mode = 'callers' or 'callees'."""
-    rows = []
-    for cs in sites:
-        if mode == "callers":
-            rows.append(_call_row(cs.caller_index, _func_name(funcs, cs.caller_index),
-                                  cs.offset, cs.mnemonic))
-        elif cs.is_resolved:
-            rows.append(_call_row(cs.callee_index, _func_name(funcs, cs.callee_index),
-                                  cs.offset, cs.mnemonic))
-        else:
-            rows.append(
-                f"\x1b[2m[unresolved]\x1b[0m  "
-                f"@ \x1b[33m{cs.offset:#06x}\x1b[0m  "
-                f"\x1b[2m({cs.mnemonic})\x1b[0m"
-            )
-    return rows
-
-
 def xrefs_detail_to_ansi_rows(xrefs: list, funcs: list) -> list[str]:
     """Detailed XREFs for show_list(): a header per string, one row per site."""
     rows = []
@@ -733,46 +597,6 @@ def lookup_src_line(
     if idx < 0:
         return None
     return line_by_addr[addr_list[idx]]
-
-
-def make_disasm_panel(
-    func,
-    instrs: list,
-    src_locs: Optional[list] = None,
-) -> Panel:
-    """rich Panel with header + disassembly body for one function."""
-    js_params = func.paramCount - 1
-    flags_str = "  ".join(_function_flags(func))
-
-    header_text = Text()
-    header_text.append(func.name, style="bold")
-    header_text.append(f"  params={js_params}  regs={func.frameSize}", style="dim")
-    if flags_str:
-        header_text.append(f"  {flags_str}", style="italic yellow")
-
-    body = Text()
-    for instr, src_comment in _source_annotations(instrs, src_locs):
-        body.append_text(format_instruction_line(instr, annotation=src_comment))
-        body.append("\n")
-
-    if func.hasExceptionHandler and func.exceptionHandlers:
-        body.append("\n")
-        body.append("  Exception Handlers:\n", style="dim")
-        for i, eh in enumerate(func.exceptionHandlers):
-            body.append(f"    [{i}]  try ", style="dim")
-            body.append(f"{eh.start:#06x}", style="dim")
-            body.append("..", style="dim")
-            body.append(f"{eh.end:#06x}", style="dim")
-            body.append("  ->  catch @ ", style="dim")
-            body.append(f"{eh.target:#06x}", style="cyan")
-            body.append("\n")
-
-    content = Text()
-    content.append_text(header_text)
-    content.append("\n")
-    content.append_text(body)
-
-    return Panel(content, title=f"func {func.index}", border_style="blue")
 
 
 def _fmt_instr_ansi(instr, src_comment: Optional[str] = None,
