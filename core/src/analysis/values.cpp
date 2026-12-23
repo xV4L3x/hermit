@@ -309,143 +309,139 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
         [&](const BasicBlock& bb, RegState& st) {
             for (const auto& instr : bb.instructions) apply(instr, st, resultOf(instr, st, c));
         },
-        [](RegState& into, const RegState& from) { return intersectEqual(into, from); });
+        intersectEqual<RegState>);
 
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        RegState st = *in[bb.id];
-        for (const auto& instr : bb.instructions) {
-            const auto& ops = instr.operands;
-            const std::string& mn = instr.mnemonic;
+    replayBlocks(cfg, in, [&](const Instruction& instr, RegState& st) {
+        const auto& ops = instr.operands;
+        const std::string& mn = instr.mnemonic;
 
-            InstrValues iv;
-            iv.offset = instr.offset;
-            bool any = false;
-            iv.operands.reserve(ops.size());
-            for (const auto& op : ops) {
-                auto v = regValue(st, op);
-                any |= v.has_value();
-                iv.operands.push_back(std::move(v));
-            }
-            iv.result = resultOf(instr, st, c);
-            any |= iv.result.has_value();
-
-            if (isEnvStore(mn)) {
-                auto a = c.envAt.find(instr.offset);
-                if (a != c.envAt.end() && a->second.resolved && ops.size() >= 3)
-                    run.stores.push_back({{a->second.env, a->second.slot}, regValue(st, ops[2])});
-            }
-            // Property stores: module.exports = v, exports.X = v,
-            // module.exports.X = v, object literal fields.
-            std::optional<V> storeObj, storeVal;
-            std::optional<std::string> storeName;
-            bool isStore = false;
-            if (isPutById(mn) && ops.size() >= 3) {
-                isStore = true;
-                storeObj = regValue(st, ops[0]);
-                storeVal = regValue(st, ops[1]);
-                if (ops.back().u32 < c.strings.size()) storeName = c.strings[ops.back().u32];
-            } else if ((mn == "PutByVal" || mn == "PutOwnByVal") && ops.size() >= 3) {
-                isStore = true;
-                storeObj = regValue(st, ops[0]);
-                storeVal = regValue(st, ops[2]);
-                const auto key = regValue(st, ops[1]);
-                if (key && key->kind == VKind::String) storeName = key->name;
-            }
-            if (isStore) {
-                if (isFactoryParam(storeObj, 5) && storeName == std::optional<std::string>("exports")) {
-                    run.moduleExportStores.push_back(storeVal);
-                } else if (const int t = exportTarget(storeObj); t >= 0) {
-                    run.exportEvents.push_back({t, storeName, storeVal, std::nullopt});
-                } else if (auto k = objectKey(storeObj); k && storeName) {
-                    run.objectFields.push_back({*k, *storeName, storeVal, std::nullopt});
-                }
-            }
-            // Object literal accessor: PutOwnGetterSetterByVal obj, key, getter, setter, enum
-            if (mn == "PutOwnGetterSetterByVal" && ops.size() >= 4) {
-                const auto obj = regValue(st, ops[0]), key = regValue(st, ops[1]),
-                           get = regValue(st, ops[2]);
-                if (auto k = objectKey(obj); k && key && key->kind == VKind::String)
-                    run.objectFields.push_back(
-                        {*k, key->name, std::nullopt,
-                         get && get->kind == VKind::Closure ? std::optional<uint32_t>(get->index)
-                                                            : std::nullopt});
-            }
-            // Object.defineProperty(target, name, descriptor)
-            if (mn == "Call4" && ops.size() >= 6) {
-                const auto callee = regValue(st, ops[1]);
-                if (callee && callee->kind == VKind::Prop && callee->name == "defineProperty" &&
-                    callee->base && callee->base->kind == VKind::Global &&
-                    callee->base->name == "Object") {
-                    const auto target = regValue(st, ops[3]);
-                    if (const int t = exportTarget(target); t >= 0) {
-                        const auto name = regValue(st, ops[4]);
-                        ExportEvent ev{t, std::nullopt, std::nullopt, regValue(st, ops[5])};
-                        if (name && name->kind == VKind::String) ev.name = name->name;
-                        run.exportEvents.push_back(std::move(ev));
-                    }
-                }
-            }
-            // Closure uses: calls (with their arguments) and escapes.
-            {
-                const bool isCall = mn.rfind("Call", 0) == 0 || mn.rfind("Construct", 0) == 0;
-                const auto written = writtenRegisters(instr);
-                const bool writesOp0 = !written.empty() && !ops.empty() &&
-                                       isRegisterOperand(ops[0]) && written.front() == ops[0].u32;
-                for (size_t k = 0; k < ops.size(); ++k) {
-                    if (k == 0 && writesOp0) continue;
-                    const V* v = findValue(st, ops[k]);
-                    if (!v || v->kind != VKind::Closure) continue;
-                    const bool benign = (isCall && k == 1) ||
-                                        (isMove(mn) && k == 1) ||
-                                        (mn.find("ToEnvironment") != std::string::npos && k == 2);
-                    if (!benign) run.escapes.push_back(v->index);
-                }
-                if (isCall && ops.size() >= 2) {
-                    const auto callee = regValue(st, ops[1]);
-                    if (callee && callee->kind == VKind::Closure) {
-                        const bool fixedArgs = mn == "Call1" || mn == "Call2" || mn == "Call3" ||
-                                               mn == "Call4";
-                        std::optional<std::vector<std::optional<V>>> args;
-                        if (fixedArgs) {
-                            args.emplace();
-                            for (size_t k = 2; k < ops.size(); ++k) args->push_back(regValue(st, ops[k]));
-                        }
-                        run.calls.emplace_back(callee->index, std::move(args));
-                    }
-                }
-            }
-            // Constant fields of NewObjectWithBuffer literals.
-            if ((mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") && ops.size() >= 5) {
-                const auto keys = decodeSLP(c.file.obj_key_buffer(), ops[3].u32, ops[2].u32);
-                const auto vals = decodeSLP(c.file.obj_value_buffer(), ops[4].u32, ops[2].u32);
-                if (keys && vals && keys->size() == vals->size())
-                    for (size_t k = 0; k < keys->size(); ++k) {
-                        const auto& key = (*keys)[k];
-                        if (!isSLPStringTag(key.tag) || key.stringIndex >= c.strings.size()) continue;
-                        const auto& e = (*vals)[k];
-                        std::optional<V> v;
-                        switch (e.tag) {
-                            case SLPTag::Null:    v = make(VKind::Null); break;
-                            case SLPTag::Undefined: v = make(VKind::Undefined); break;
-                            case SLPTag::True:    { V b = make(VKind::Boolean); b.number = 1; v = b; break; }
-                            case SLPTag::False:   v = make(VKind::Boolean); break;
-                            case SLPTag::Number:  v = makeNum(e.number); break;
-                            case SLPTag::Integer: v = makeNum(e.integer); break;
-                            default:
-                                if (isSLPStringTag(e.tag) && e.stringIndex < c.strings.size())
-                                    v = makeStr(VKind::String, c.strings[e.stringIndex]);
-                        }
-                        run.objectFields.push_back({ObjKey{c.function, instr.offset},
-                                                    c.strings[key.stringIndex], v, std::nullopt});
-                    }
-            }
-
-            std::optional<V> result = iv.result;
-            if (any) run.flow.push_back(std::move(iv));
-            apply(instr, st, std::move(result));
+        InstrValues iv;
+        iv.offset = instr.offset;
+        bool any = false;
+        iv.operands.reserve(ops.size());
+        for (const auto& op : ops) {
+            auto v = regValue(st, op);
+            any |= v.has_value();
+            iv.operands.push_back(std::move(v));
         }
-    }
+        iv.result = resultOf(instr, st, c);
+        any |= iv.result.has_value();
+
+        if (isEnvStore(mn)) {
+            auto a = c.envAt.find(instr.offset);
+            if (a != c.envAt.end() && a->second.resolved && ops.size() >= 3)
+                run.stores.push_back({{a->second.env, a->second.slot}, regValue(st, ops[2])});
+        }
+        // Property stores: module.exports = v, exports.X = v,
+        // module.exports.X = v, object literal fields.
+        std::optional<V> storeObj, storeVal;
+        std::optional<std::string> storeName;
+        bool isStore = false;
+        if (isPutById(mn) && ops.size() >= 3) {
+            isStore = true;
+            storeObj = regValue(st, ops[0]);
+            storeVal = regValue(st, ops[1]);
+            if (ops.back().u32 < c.strings.size()) storeName = c.strings[ops.back().u32];
+        } else if ((mn == "PutByVal" || mn == "PutOwnByVal") && ops.size() >= 3) {
+            isStore = true;
+            storeObj = regValue(st, ops[0]);
+            storeVal = regValue(st, ops[2]);
+            const auto key = regValue(st, ops[1]);
+            if (key && key->kind == VKind::String) storeName = key->name;
+        }
+        if (isStore) {
+            if (isFactoryParam(storeObj, 5) && storeName == std::optional<std::string>("exports")) {
+                run.moduleExportStores.push_back(storeVal);
+            } else if (const int t = exportTarget(storeObj); t >= 0) {
+                run.exportEvents.push_back({t, storeName, storeVal, std::nullopt});
+            } else if (auto k = objectKey(storeObj); k && storeName) {
+                run.objectFields.push_back({*k, *storeName, storeVal, std::nullopt});
+            }
+        }
+        // Object literal accessor: PutOwnGetterSetterByVal obj, key, getter, setter, enum
+        if (mn == "PutOwnGetterSetterByVal" && ops.size() >= 4) {
+            const auto obj = regValue(st, ops[0]), key = regValue(st, ops[1]),
+                       get = regValue(st, ops[2]);
+            if (auto k = objectKey(obj); k && key && key->kind == VKind::String)
+                run.objectFields.push_back(
+                    {*k, key->name, std::nullopt,
+                     get && get->kind == VKind::Closure ? std::optional<uint32_t>(get->index)
+                                                        : std::nullopt});
+        }
+        // Object.defineProperty(target, name, descriptor)
+        if (mn == "Call4" && ops.size() >= 6) {
+            const auto callee = regValue(st, ops[1]);
+            if (callee && callee->kind == VKind::Prop && callee->name == "defineProperty" &&
+                callee->base && callee->base->kind == VKind::Global &&
+                callee->base->name == "Object") {
+                const auto target = regValue(st, ops[3]);
+                if (const int t = exportTarget(target); t >= 0) {
+                    const auto name = regValue(st, ops[4]);
+                    ExportEvent ev{t, std::nullopt, std::nullopt, regValue(st, ops[5])};
+                    if (name && name->kind == VKind::String) ev.name = name->name;
+                    run.exportEvents.push_back(std::move(ev));
+                }
+            }
+        }
+        // Closure uses: calls (with their arguments) and escapes.
+        {
+            const bool isCall = mn.rfind("Call", 0) == 0 || mn.rfind("Construct", 0) == 0;
+            const auto written = writtenRegisters(instr);
+            const bool writesOp0 = !written.empty() && !ops.empty() &&
+                                   isRegisterOperand(ops[0]) && written.front() == ops[0].u32;
+            for (size_t k = 0; k < ops.size(); ++k) {
+                if (k == 0 && writesOp0) continue;
+                const V* v = findValue(st, ops[k]);
+                if (!v || v->kind != VKind::Closure) continue;
+                const bool benign = (isCall && k == 1) ||
+                                    (isMove(mn) && k == 1) ||
+                                    (mn.find("ToEnvironment") != std::string::npos && k == 2);
+                if (!benign) run.escapes.push_back(v->index);
+            }
+            if (isCall && ops.size() >= 2) {
+                const auto callee = regValue(st, ops[1]);
+                if (callee && callee->kind == VKind::Closure) {
+                    const bool fixedArgs = mn == "Call1" || mn == "Call2" || mn == "Call3" ||
+                                           mn == "Call4";
+                    std::optional<std::vector<std::optional<V>>> args;
+                    if (fixedArgs) {
+                        args.emplace();
+                        for (size_t k = 2; k < ops.size(); ++k) args->push_back(regValue(st, ops[k]));
+                    }
+                    run.calls.emplace_back(callee->index, std::move(args));
+                }
+            }
+        }
+        // Constant fields of NewObjectWithBuffer literals.
+        if ((mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") && ops.size() >= 5) {
+            const auto keys = decodeSLP(c.file.obj_key_buffer(), ops[3].u32, ops[2].u32);
+            const auto vals = decodeSLP(c.file.obj_value_buffer(), ops[4].u32, ops[2].u32);
+            if (keys && vals && keys->size() == vals->size())
+                for (size_t k = 0; k < keys->size(); ++k) {
+                    const auto& key = (*keys)[k];
+                    if (!isSLPStringTag(key.tag) || key.stringIndex >= c.strings.size()) continue;
+                    const auto& e = (*vals)[k];
+                    std::optional<V> v;
+                    switch (e.tag) {
+                        case SLPTag::Null:    v = make(VKind::Null); break;
+                        case SLPTag::Undefined: v = make(VKind::Undefined); break;
+                        case SLPTag::True:    { V b = make(VKind::Boolean); b.number = 1; v = b; break; }
+                        case SLPTag::False:   v = make(VKind::Boolean); break;
+                        case SLPTag::Number:  v = makeNum(e.number); break;
+                        case SLPTag::Integer: v = makeNum(e.integer); break;
+                        default:
+                            if (isSLPStringTag(e.tag) && e.stringIndex < c.strings.size())
+                                v = makeStr(VKind::String, c.strings[e.stringIndex]);
+                    }
+                    run.objectFields.push_back({ObjKey{c.function, instr.offset},
+                                                c.strings[key.stringIndex], v, std::nullopt});
+                }
+        }
+
+        std::optional<V> result = iv.result;
+        if (any) run.flow.push_back(std::move(iv));
+        apply(instr, st, std::move(result));
+    });
     std::sort(run.flow.begin(), run.flow.end(),
               [](const InstrValues& a, const InstrValues& b) { return a.offset < b.offset; });
     return run;

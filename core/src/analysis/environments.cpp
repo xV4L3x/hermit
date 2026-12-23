@@ -147,12 +147,7 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
     if (!relevant) return facts;
 
     const CFGData& cfg = self.cfg(f);
-    const auto in = forwardDataflow(
-        cfg, EnvState{},
-        [](const BasicBlock& bb, EnvState& st) {
-            for (const auto& instr : bb.instructions) applyEnv(instr, st);
-        },
-        [](EnvState& into, const EnvState& from) { return joinEnv(into, from); });
+    const auto in = forwardDataflow(cfg, EnvState{}, eachInstruction(applyEnv), joinEnv);
 
     auto lookup = [](const EnvState& st, const Operand& op) -> std::optional<EnvRef> {
         if (!isRegisterOperand(op)) return std::nullopt;
@@ -161,32 +156,28 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
         return it->second;
     };
 
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;  // unreachable block
-        EnvState st = *in[bb.id];
-        for (const auto& instr : bb.instructions) {
-            const auto& mn  = instr.mnemonic;
-            const auto& ops = instr.operands;
-            if (createsEnvironment(mn)) {
-                const auto parent = parentOperand(instr);
-                const auto ref = parent ? lookup(st, ops[*parent]) : std::nullopt;
-                // v98+ also passes the captured environment explicitly: that is
-                // still the function's own scope, not an inner one.
-                const bool inner = parent && !(ref && ref->kind == EnvRef::Kind::Captured &&
-                                               ref->value == 0 && ref->up == 0);
-                facts.ownEnvs.push_back({instr.offset, inner, ref});
-            } else if (createsFunction(mn) && ops.size() > createdFunctionOperand(mn)) {
-                facts.closures.push_back({instr.offset, ops[createdFunctionOperand(mn)].u32,
-                                          lookup(st, ops[capturedEnvOperand(mn)])});
-            } else if (isEnvLoad(mn) && ops.size() >= 3) {
-                facts.accesses.push_back({instr.offset, false, ops[2].u32, lookup(st, ops[1]), std::nullopt});
-            } else if (isEnvStore(mn) && ops.size() >= 3) {
-                facts.accesses.push_back({instr.offset, true, ops[1].u32,
-                                          lookup(st, ops[0]), lookup(st, ops[2])});
-            }
-            applyEnv(instr, st);
+    replayBlocks(cfg, in, [&](const Instruction& instr, EnvState& st) {
+        const auto& mn  = instr.mnemonic;
+        const auto& ops = instr.operands;
+        if (createsEnvironment(mn)) {
+            const auto parent = parentOperand(instr);
+            const auto ref = parent ? lookup(st, ops[*parent]) : std::nullopt;
+            // v98+ also passes the captured environment explicitly: that is
+            // still the function's own scope, not an inner one.
+            const bool inner = parent && !(ref && ref->kind == EnvRef::Kind::Captured &&
+                                           ref->value == 0 && ref->up == 0);
+            facts.ownEnvs.push_back({instr.offset, inner, ref});
+        } else if (createsFunction(mn) && ops.size() > createdFunctionOperand(mn)) {
+            facts.closures.push_back({instr.offset, ops[createdFunctionOperand(mn)].u32,
+                                      lookup(st, ops[capturedEnvOperand(mn)])});
+        } else if (isEnvLoad(mn) && ops.size() >= 3) {
+            facts.accesses.push_back({instr.offset, false, ops[2].u32, lookup(st, ops[1]), std::nullopt});
+        } else if (isEnvStore(mn) && ops.size() >= 3) {
+            facts.accesses.push_back({instr.offset, true, ops[1].u32,
+                                      lookup(st, ops[0]), lookup(st, ops[2])});
         }
-    }
+        applyEnv(instr, st);
+    });
     auto byOffset = [](const auto& a, const auto& b) { return a.offset < b.offset; };
     std::sort(facts.ownEnvs.begin(), facts.ownEnvs.end(), byOffset);
     std::sort(facts.accesses.begin(), facts.accesses.end(), byOffset);

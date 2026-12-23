@@ -122,6 +122,25 @@ std::vector<std::optional<State>> forwardDataflow(
     return byId;
 }
 
+// Transfer of a block, from what one instruction does to the state.
+template <typename Apply>
+auto eachInstruction(Apply& apply) {
+    return [&apply](const BasicBlock& bb, auto& state) {
+        for (const auto& instr : bb.instructions) apply(instr, state);
+    };
+}
+
+// Goes once more over the reachable blocks with the fixpoint `in`: visit(instr,
+// state&) gets the state before the instruction and has to apply it.
+template <typename State, typename Visit>
+void replayBlocks(const CFGData& cfg, const std::vector<std::optional<State>>& in, Visit&& visit) {
+    for (const auto& bb : cfg.blocks) {
+        if (bb.id >= in.size() || !in[bb.id]) continue;
+        State state = *in[bb.id];
+        for (const auto& instr : bb.instructions) visit(instr, state);
+    }
+}
+
 // Join for map-like states: keep only the keys present on both sides with equal
 // values. Returns true if `into` lost an entry.
 template <typename Map>

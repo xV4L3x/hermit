@@ -42,9 +42,17 @@ bool readsRegister(const Instruction& instr, uint32_t reg, int64_t thisReg) {
            thisReg - static_cast<int64_t>(reg) < static_cast<int64_t>(args.count);
 }
 
+using Blocks = std::map<uint32_t, const BasicBlock*>;  // by id
+
+Blocks blocksById(const CFGData& cfg) {
+    Blocks blocks;
+    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    return blocks;
+}
+
 // True if some path starting after instruction `from` of `block` reads `reg`
 // before overwriting it.
-bool mayBeRead(const std::map<uint32_t, const BasicBlock*>& blocks, const BasicBlock& block, size_t from,
+bool mayBeRead(const Blocks& blocks, const BasicBlock& block, size_t from,
                uint32_t reg, int64_t thisReg) {
     std::set<uint32_t> seen;
     std::vector<std::pair<const BasicBlock*, size_t>> work{{&block, from}};
@@ -80,8 +88,7 @@ struct Value {
 void annotateCalls(const CFGData& cfg, int64_t thisReg,
                    const std::vector<ExceptionHandlerInfo>& handlers,
                    std::unordered_map<uint32_t, InstrAnnot>& annots) {
-    std::map<uint32_t, const BasicBlock*> blocks;
-    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    auto blocks = blocksById(cfg);
 
     // `new` makes `this` by itself: removes the CreateThis at `created` and its
     // copy into the call frame, unless something else before `end` reads them.
@@ -277,36 +284,28 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
         for (uint32_t r : written) st.erase(r);
         if (v && !written.empty()) st[written.front()] = *v;
     };
-    const auto in = forwardDataflow(
-        cfg, State{},
-        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
-        [](State& into, const State& from) { return intersectEqual(into, from); });
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        State st = *in[bb.id];
-        for (const auto& i : bb.instructions) {
-            if (isSlotPut(i.mnemonic) && i.operands.size() >= 3) {
-                auto lit = st.find(i.operands[0].u32);
-                auto keys = lit == st.end() ? keysOf.end() : keysOf.find(lit->second);
-                if (keys != keysOf.end() && i.operands[2].u32 < keys->second.size()) {
-                    const SLPElement& key = keys->second[i.operands[2].u32];
-                    if (isSLPStringTag(key.tag)) annots[i.offset].slotKey = key.stringIndex;
-                    else if (key.tag == SLPTag::Integer && key.integer >= 0)
-                        annots[i.offset].slotIndex = static_cast<uint32_t>(key.integer);
-                    else if (key.tag == SLPTag::Number && key.number >= 0 && key.number < 4294967295.0 &&
-                             key.number == std::floor(key.number))
-                        annots[i.offset].slotIndex = static_cast<uint32_t>(key.number);
-                }
+    const auto in = forwardDataflow(cfg, State{}, eachInstruction(apply), intersectEqual<State>);
+    replayBlocks(cfg, in, [&](const Instruction& i, State& st) {
+        if (isSlotPut(i.mnemonic) && i.operands.size() >= 3) {
+            auto lit = st.find(i.operands[0].u32);
+            auto keys = lit == st.end() ? keysOf.end() : keysOf.find(lit->second);
+            if (keys != keysOf.end() && i.operands[2].u32 < keys->second.size()) {
+                const SLPElement& key = keys->second[i.operands[2].u32];
+                if (isSLPStringTag(key.tag)) annots[i.offset].slotKey = key.stringIndex;
+                else if (key.tag == SLPTag::Integer && key.integer >= 0)
+                    annots[i.offset].slotIndex = static_cast<uint32_t>(key.integer);
+                else if (key.tag == SLPTag::Number && key.number >= 0 && key.number < 4294967295.0 &&
+                         key.number == std::floor(key.number))
+                    annots[i.offset].slotIndex = static_cast<uint32_t>(key.number);
             }
-            apply(i, st);
         }
-    }
+        apply(i, st);
+    });
 }
 
 void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
                          std::unordered_map<uint32_t, InstrAnnot>& annots) {
-    std::map<uint32_t, const BasicBlock*> blocks;
-    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    auto blocks = blocksById(cfg);
     auto annotOf = [&](const Instruction& i) {
         auto it = annots.find(i.offset);
         return it == annots.end() ? nullptr : &it->second;
@@ -520,8 +519,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
         if (held && !written.empty()) st.holds[written.front()] = *held;
     };
     const auto in = forwardDataflow(
-        cfg, State{},
-        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
+        cfg, State{}, eachInstruction(apply),
         [](State& into, const State& from) {
             bool changed = intersectEqual(into.holds, from.holds);
             for (const auto& [object, keys] : from.accessors)
@@ -536,29 +534,25 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
         if (v->kind == Kind::Closure) return true;
         return std::nullopt;
     };
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        State st = *in[bb.id];
-        for (const auto& i : bb.instructions) {
-            if (isAccessorDefinition(i.mnemonic) && i.operands.size() >= 5) {
-                annots[i.offset].hasGetter = present(i, 2);
-                annots[i.offset].hasSetter = present(i, 3);
-            } else if (const OwnStore store = ownStore(i); store.is) {
-                auto obj = st.holds.find(i.operands[0].u32);
-                // An object of unknown origin may be a literal started before a
-                // `yield`: the generator (v98+) reloads it from its environment.
-                bool hit = accessors || store.maybeProto || definesFields;
-                if (obj != st.holds.end()) {
-                    auto keys = st.accessors.find(obj->second);
-                    hit = (store.maybeProto && !arrays.count(obj->second)) ||
-                          (keys != st.accessors.end() && !keys->second.empty() &&
-                          (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key)));
-                }
-                if (hit) annots[i.offset].defineOwn = true;
+    replayBlocks(cfg, in, [&](const Instruction& i, State& st) {
+        if (isAccessorDefinition(i.mnemonic) && i.operands.size() >= 5) {
+            annots[i.offset].hasGetter = present(i, 2);
+            annots[i.offset].hasSetter = present(i, 3);
+        } else if (const OwnStore store = ownStore(i); store.is) {
+            auto obj = st.holds.find(i.operands[0].u32);
+            // An object of unknown origin may be a literal started before a
+            // `yield`: the generator (v98+) reloads it from its environment.
+            bool hit = accessors || store.maybeProto || definesFields;
+            if (obj != st.holds.end()) {
+                auto keys = st.accessors.find(obj->second);
+                hit = (store.maybeProto && !arrays.count(obj->second)) ||
+                      (keys != st.accessors.end() && !keys->second.empty() &&
+                      (!store.key || keys->second.count(std::nullopt) || keys->second.count(store.key)));
             }
-            apply(i, st);
+            if (hit) annots[i.offset].defineOwn = true;
         }
-    }
+        apply(i, st);
+    });
 }
 
 void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
@@ -585,32 +579,25 @@ void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion*
         for (uint32_t r : written) st.erase(r);
         if (v && !written.empty()) st[written.front()] = *v;
     };
-    const auto in = forwardDataflow(
-        cfg, State{},
-        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
-        [](State& into, const State& from) { return intersectEqual(into, from); });
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        State st = *in[bb.id];
-        for (const auto& i : bb.instructions) {
-            // (this, id, cooked are the same, raw..., cooked...)
-            const int64_t count = frameArgs(i).count;
-            if (wanted(i) && count >= 4 && count <= thisReg + 1) {
-                auto arg = [&](int64_t k) -> std::optional<int64_t> {
-                    auto it = st.find(static_cast<uint32_t>(thisReg - k));
-                    return it == st.end() ? std::nullopt : std::optional<int64_t>(it->second);
-                };
-                std::vector<uint32_t> raw;
-                const auto same = arg(2);
-                const int64_t parts = same == TRUE_VALUE ? count - 3 : same == FALSE_VALUE ? (count - 3) / 2 : 0;
-                for (int64_t k = 0; k < parts; k++)
-                    if (const auto id = arg(3 + k); id && *id >= 0) raw.push_back(static_cast<uint32_t>(*id));
-                if (parts > 0 && static_cast<int64_t>(raw.size()) == parts)
-                    annots[i.offset].templateRaw = std::move(raw);
-            }
-            apply(i, st);
+    const auto in = forwardDataflow(cfg, State{}, eachInstruction(apply), intersectEqual<State>);
+    replayBlocks(cfg, in, [&](const Instruction& i, State& st) {
+        // (this, id, cooked are the same, raw..., cooked...)
+        const int64_t count = frameArgs(i).count;
+        if (wanted(i) && count >= 4 && count <= thisReg + 1) {
+            auto arg = [&](int64_t k) -> std::optional<int64_t> {
+                auto it = st.find(static_cast<uint32_t>(thisReg - k));
+                return it == st.end() ? std::nullopt : std::optional<int64_t>(it->second);
+            };
+            std::vector<uint32_t> raw;
+            const auto same = arg(2);
+            const int64_t parts = same == TRUE_VALUE ? count - 3 : same == FALSE_VALUE ? (count - 3) / 2 : 0;
+            for (int64_t k = 0; k < parts; k++)
+                if (const auto id = arg(3 + k); id && *id >= 0) raw.push_back(static_cast<uint32_t>(*id));
+            if (parts > 0 && static_cast<int64_t>(raw.size()) == parts)
+                annots[i.offset].templateRaw = std::move(raw);
         }
-    }
+        apply(i, st);
+    });
 }
 
 void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersion* format,
@@ -651,32 +638,25 @@ void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersio
         for (uint32_t r : written) st.erase(r);
         if (v && !written.empty()) st[written.front()] = *v;
     };
-    const auto in = forwardDataflow(
-        cfg, State{},
-        [&](const BasicBlock& bb, State& st) { for (const auto& i : bb.instructions) apply(i, st); },
-        [](State& into, const State& from) { return intersectEqual(into, from); });
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        State st = *in[bb.id];
-        for (const auto& i : bb.instructions) {
-            const FrameArgs args = frameArgs(i);
-            auto it = st.end();
-            if (isStoreByValue(i)) it = st.find(i.operands[2].u32);
-            else if (wanted(i) && args.count >= 2 && args.count <= thisReg + 1)
-                it = st.find(static_cast<uint32_t>(thisReg - (args.count - 1)));
-            if (it != st.end()) {
-                InstrAnnot& an = annots[i.offset];
-                an.lastIsUndefined = it->second == UNDEFINED;
-                an.lastIsNull = it->second == NULL_VALUE;
-                if (it->second >= 0) an.lastArg = static_cast<uint32_t>(it->second);
-            }
-            apply(i, st);
-            if (i.mnemonic == "Add") {
-                auto sum = st.find(i.operands[0].u32);
-                if (sum != st.end()) annots[i.offset].lastArg = static_cast<uint32_t>(sum->second);
-            }
+    const auto in = forwardDataflow(cfg, State{}, eachInstruction(apply), intersectEqual<State>);
+    replayBlocks(cfg, in, [&](const Instruction& i, State& st) {
+        const FrameArgs args = frameArgs(i);
+        auto it = st.end();
+        if (isStoreByValue(i)) it = st.find(i.operands[2].u32);
+        else if (wanted(i) && args.count >= 2 && args.count <= thisReg + 1)
+            it = st.find(static_cast<uint32_t>(thisReg - (args.count - 1)));
+        if (it != st.end()) {
+            InstrAnnot& an = annots[i.offset];
+            an.lastIsUndefined = it->second == UNDEFINED;
+            an.lastIsNull = it->second == NULL_VALUE;
+            if (it->second >= 0) an.lastArg = static_cast<uint32_t>(it->second);
         }
-    }
+        apply(i, st);
+        if (i.mnemonic == "Add") {
+            auto sum = st.find(i.operands[0].u32);
+            if (sum != st.end()) annots[i.offset].lastArg = static_cast<uint32_t>(sum->second);
+        }
+    });
 }
 
 namespace {
@@ -691,9 +671,7 @@ public:
                  const std::vector<ExceptionHandlerInfo>& handlers,
                  std::unordered_map<uint32_t, InstrAnnot>& annots)
         : self_(self), format_(formatForVersion(self.version())), cfg_(cfg), thisReg_(thisReg),
-          handlers_(handlers), annots_(annots) {
-        for (const auto& bb : cfg.blocks) blocks_[bb.id] = &bb;
-    }
+          handlers_(handlers), annots_(annots), blocks_(blocksById(cfg)) {}
 
     void run() {
         for (const auto& bb : cfg_.blocks)
@@ -1059,7 +1037,7 @@ private:
     const int64_t thisReg_;
     const std::vector<ExceptionHandlerInfo>& handlers_;
     std::unordered_map<uint32_t, InstrAnnot>& annots_;
-    std::map<uint32_t, const BasicBlock*> blocks_;
+    Blocks blocks_;
 
     const BasicBlock* bb_ = nullptr;
     Held held_;
@@ -1079,8 +1057,7 @@ void annotateSpreads(const HBCFile& self, const CFGData& cfg, int64_t thisReg,
 }
 
 bool canRepeat(const CFGData& cfg, uint32_t block) {
-    std::map<uint32_t, const BasicBlock*> blocks;
-    for (const auto& bb : cfg.blocks) blocks[bb.id] = &bb;
+    auto blocks = blocksById(cfg);
     std::set<uint32_t> seen;
     std::vector<uint32_t> work{block};
     while (!work.empty()) {
