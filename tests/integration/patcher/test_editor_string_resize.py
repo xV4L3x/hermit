@@ -22,17 +22,10 @@ from cli.editor import (
     encode_string_relocation_commit,
 )
 from cli.repl import HermitREPL
-from testutil import CORPUS, CX, HERMES, drive_strings, load_project
+from testutil import CORPUS, CX, HERMES, drive_strings, load_project, string_index
 
 
 BS = "\x7f"      # backspace
-
-
-def _idx(proj, value):
-    for i, s in enumerate(proj.hbc.strings()):
-        if s == value:
-            return i
-    raise AssertionError(f"no string == {value!r}")
 
 
 def _shared_with(proj, idx):
@@ -123,13 +116,13 @@ def test_encode_new_value_rejects_non_bmp():
 
 def test_encode_string_relocation_commit_noop_when_unchanged():
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "hermit"))
+    st = _state(proj, string_index(proj, "hermit"))
     assert encode_string_relocation_commit(st) is None
 
 
 def test_encode_string_relocation_commit_accepts_identifier():
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "log"))
+    st = _state(proj, string_index(proj, "log"))
     st.value = "LOG"
     assert encode_string_relocation_commit(st) == b"LOG"
 
@@ -139,15 +132,15 @@ def test_encode_string_relocation_commit_accepts_identifier():
 
 def test_shared_entry_opens_with_banner_not_rejected():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "global")   # shared with "log"
+    idx = string_index(proj, "global")   # shared with "log"
     st = _state(proj, idx)
     assert st.is_shared is True
-    assert st.shared_with == [_idx(proj, "log")]
+    assert st.shared_with == [string_index(proj, "log")]
 
 
 def test_non_shared_entry_has_no_banner():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "hermit")   # standalone
+    idx = string_index(proj, "hermit")   # standalone
     st = _state(proj, idx)
     assert st.is_shared is False
     assert st.shared_with == []
@@ -158,8 +151,8 @@ def test_non_shared_entry_has_no_banner():
 
 def test_shared_same_length_uses_relocation_not_patch():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "global")           # 6 chars
-    log_idx = _idx(proj, "log")
+    idx = string_index(proj, "global")           # 6 chars
+    log_idx = string_index(proj, "log")
     before_log = proj.hbc.strings()[log_idx]
 
     _commit(proj, idx, BS * 6 + "planet")   # 6 chars, same length
@@ -170,14 +163,14 @@ def test_shared_same_length_uses_relocation_not_patch():
 
 def test_non_shared_same_length_uses_apply_string_patch():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "hermit")
+    idx = string_index(proj, "hermit")
     _commit(proj, idx, BS * 6 + "HERMIT")   # same length, not shared
     assert proj.hbc.strings()[idx] == "HERMIT"
 
 
 def test_non_shared_different_length_grows():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "hermit")
+    idx = string_index(proj, "hermit")
     others_before = [s for j, s in enumerate(proj.hbc.strings()) if j != idx]
     _commit(proj, idx, BS * 6 + "HERMIT-LONGER-VALUE")
     assert proj.hbc.strings()[idx] == "HERMIT-LONGER-VALUE"
@@ -186,7 +179,7 @@ def test_non_shared_different_length_grows():
 
 def test_non_shared_different_length_shrinks():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "use strict")   # 10 char
+    idx = string_index(proj, "use strict")   # 10 char
     _commit(proj, idx, BS * 10 + "ok")
     assert proj.hbc.strings()[idx] == "ok"
 
@@ -196,7 +189,7 @@ def test_non_shared_different_length_shrinks():
 
 def test_apply_string_relocation_rejects_overflow_promotion():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "use strict")
+    idx = string_index(proj, "use strict")
     big = "x" * 300
     with pytest.raises(ValueError, match="overflow"):
         proj.apply_string_relocation(idx, big.encode("ascii"), big)
@@ -223,7 +216,7 @@ def test_empty_entry_grows_into_real_string():
 
 def test_apply_string_relocation_renames_identifier():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "log")
+    idx = string_index(proj, "log")
     hashes0 = list(proj.hbc.identifier_hashes())
     proj.apply_string_relocation(idx, b"LOG", "LOG")
     assert proj.is_patched is True
@@ -245,7 +238,7 @@ def test_apply_string_relocation_rejects_out_of_range():
 
 def test_apply_string_relocation_rejects_wrong_new_bytes_for_expected():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "hermit")
+    idx = string_index(proj, "hermit")
     with pytest.raises(ValueError, match="expected"):
         proj.apply_string_relocation(idx, b"XYZ", "not-what-was-encoded")
     assert proj.is_patched is False
@@ -256,8 +249,8 @@ def test_apply_string_relocation_rejects_wrong_new_bytes_for_expected():
 
 def test_sequential_relocations_stack():
     proj = load_project("hello.hbc")
-    i3 = _idx(proj, "hermit")
-    i4 = _idx(proj, "use strict")
+    i3 = string_index(proj, "hermit")
+    i4 = string_index(proj, "use strict")
 
     proj.apply_string_relocation(i3, b"HERMIT-GROWN", "HERMIT-GROWN")
     proj.apply_string_relocation(i4, b"tiny", "tiny")
@@ -271,7 +264,7 @@ def test_sequential_relocations_stack():
 
 def test_write_patched_after_relocation(tmp_path):
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "hermit")
+    idx = string_index(proj, "hermit")
     orig = Path(proj.hbc_path).read_bytes()
 
     proj.apply_string_relocation(idx, b"HERMIT-EXTRA-LONG", "HERMIT-EXTRA-LONG")
@@ -309,7 +302,7 @@ def test_hermes_prints_a_longer_string(tmp_path):
     if not (CORPUS / name).exists():
         pytest.skip(f"missing corpus: {name}")
     proj = load_project(name)
-    idx = _idx(proj, "Hello, world")
+    idx = string_index(proj, "Hello, world")
 
     r_orig = subprocess.run([HERMES, str(CORPUS / name)],
                             capture_output=True, text=True, timeout=30)
@@ -334,8 +327,8 @@ def test_hermes_prints_a_longer_string(tmp_path):
 def test_hermes_detach_of_shared_entry(tmp_path):
     name = "hello.hbc"
     proj = load_project(name)
-    idx = _idx(proj, "global")
-    log_idx = _idx(proj, "log")
+    idx = string_index(proj, "global")
+    log_idx = string_index(proj, "log")
 
     _commit(proj, idx, BS * 6 + "planet")
 

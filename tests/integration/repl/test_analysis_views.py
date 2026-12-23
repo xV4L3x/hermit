@@ -11,17 +11,9 @@ Ground truth:
   env_chain_g.hbc      outer > middle > inner (`x`, `y`), debug names.
 """
 
-import pytest
-
 import _libhbc
-import cli.repl as repl_mod
 from cli import display
-from cli.repl import HermitREPL
-from testutil import corpus_path, strip_ansi
-
-
-def _open(name):
-    return _libhbc.HBCFile.open(str(corpus_path(name)), _libhbc.ValidationMode.Strict)
+from testutil import open_corpus, open_repl, strip_ansi
 
 
 def _named(f, name):
@@ -32,25 +24,11 @@ def _plain(rows):
     return [strip_ansi(r) for r in rows]
 
 
-@pytest.fixture
-def shown(monkeypatch):
-    calls = []
-    monkeypatch.setattr(repl_mod, "show_list",
-                        lambda rows, title="", **kw: calls.append((title, rows)))
-    return calls
-
-
-def _repl(name):
-    r = HermitREPL()
-    r._open_file(str(corpus_path(name)))
-    return r
-
-
 # --- disasm annotations -----------------------------------------------------
 
 
 def test_disasm_annotations_metro_factory():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     notes = display.disasm_annotations(f, 83, f.functions())
     assert notes[0x10] == "require -> module_1"
     assert notes[0x1c] == "require -> module_2"
@@ -65,7 +43,7 @@ def test_disasm_annotations_metro_factory():
 
 
 def test_disasm_annotations_debug_names():
-    f = _open("env_chain_g.hbc")
+    f = open_corpus("env_chain_g.hbc")
     inner, outer, middle = (_named(f, n).index for n in ("inner", "outer", "middle"))
     notes = list(display.disasm_annotations(f, inner, f.functions()).values())
     assert notes == [f"func:{outer} (outer) slot 0 x", f"func:{middle} (middle) slot 0 y",
@@ -73,7 +51,7 @@ def test_disasm_annotations_debug_names():
 
 
 def test_disasm_annotations_calls():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     funcs = f.functions()
     # module 12 is CommonJS: importDefaultOf(module_12).default is module_12 itself
     assert display.disasm_annotations(f, 219, funcs)[0x43] == "module_12(...) = func:221 (invariant)"
@@ -84,7 +62,7 @@ def test_disasm_annotations_calls():
 
 
 def test_disasm_rows_show_annotations():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     func = f.functions()[84]
     notes = display.disasm_annotations(f, 84, f.functions())
     rows = _plain(display.disasm_to_ansi_rows(func, f.disasm(84), [], None, notes))
@@ -94,7 +72,7 @@ def test_disasm_rows_show_annotations():
 
 
 def test_value_text_es_module_default_import():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     v = f.env_slot_value(f.env_accesses(84)[0].env, 0)
     assert v.kind == _libhbc.AbstractValue.Kind.ImportDefault
     assert display.value_text(f, v, f.functions()) == "module_513"
@@ -104,7 +82,7 @@ def test_value_text_es_module_default_import():
 
 
 def test_env_view_counter():
-    f = _open("closure_scope_g.hbc")
+    f = open_corpus("closure_scope_g.hbc")
     mk, inc = _named(f, "makeCounter"), _named(f, "increment")
     rows = _plain(display.env_view_rows(f, mk, f.functions(), f.call_graph()))
     assert rows[0] == f"func:{mk.index} (makeCounter)"
@@ -118,7 +96,7 @@ def test_env_view_counter():
 
 
 def test_env_view_captured_chain_and_accesses():
-    f = _open("env_chain_g.hbc")
+    f = open_corpus("env_chain_g.hbc")
     inner, middle, outer = (_named(f, n) for n in ("inner", "middle", "outer"))
     rows = _plain(display.env_view_rows(f, inner, f.functions(), f.call_graph()))
     assert "  environment  none" in rows
@@ -132,7 +110,7 @@ def test_env_view_captured_chain_and_accesses():
 
 
 def test_env_view_metro_factory():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     rows = _plain(display.env_view_rows(f, f.functions()[83], f.functions(), f.call_graph(),
                                         (0, True)))
     assert rows[0].endswith("# module 0 entry")
@@ -142,7 +120,7 @@ def test_env_view_metro_factory():
 
 
 def test_env_command(shown):
-    r = _repl("hermitvault.hbc")
+    r = open_repl("hermitvault.hbc")
     r._dispatch("env func:84")
     title, rows = shown[-1]
     assert title == "env  func:84 (anonymous_func_84)"
@@ -152,7 +130,7 @@ def test_env_command(shown):
 
 
 def test_env_command_bad_usage(shown, capsys):
-    r = _repl("hermitvault.hbc")
+    r = open_repl("hermitvault.hbc")
     r._dispatch("env")
     r._dispatch("env module:0")
     assert capsys.readouterr().out.count("Usage: env func:<N|name>") == 2
@@ -163,7 +141,7 @@ def test_env_command_bad_usage(shown, capsys):
 
 
 def test_function_callers_include_export_calls():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     rows = _plain(display.function_callers_rows(f, f.functions()[86], f.functions(),
                                                 f.call_graph()))
     # one row per caller: its calls, and separately the closure creation
@@ -176,7 +154,7 @@ def test_function_callers_include_export_calls():
 
 
 def test_function_callees_complete_unresolved_sites():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     rows = _plain(display.function_callees_rows(f, f.functions()[83], f.functions(),
                                                 f.call_graph()))
     assert rows == [
@@ -191,7 +169,7 @@ def test_function_callees_complete_unresolved_sites():
 
 
 def test_xrefs_func_command_uses_resolved_calls(shown):
-    r = _repl("hermitvault.hbc")
+    r = open_repl("hermitvault.hbc")
     r._dispatch("xrefs func:86")
     title, rows = shown[-1]
     assert title == "xrefs  func:86 (_interopRequireDefault)  callers"
@@ -201,7 +179,7 @@ def test_xrefs_func_command_uses_resolved_calls(shown):
 def test_export_function_index_and_reprs():
     """The export value resolves to a function index directly, and bound
     analysis objects have readable reprs (discoverability, not correctness)."""
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
 
     # module 2 exports `unstable_batchedUpdates`, bound to a closure.
     ex = next(n for n in f.module_exports(2).names if n.function_index is not None)

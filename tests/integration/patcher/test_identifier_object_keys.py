@@ -25,7 +25,8 @@ from cli.editor import ArrayEditState, StringEditState, _SLP_TAG_ORDER
 from cli.literals import SLPTag, decode_slp, encode_slp_sequence, reencode_value_bytes
 from cli.project import HermitProject
 from cli.repl import HermitREPL
-from test_identifier_add import VERSIONS, _compiler
+from test_identifier_add import VERSIONS
+from testutil import hermes_compiler, identifier_state, string_index
 
 ID = _libhbc.StringKind.Identifier
 
@@ -43,19 +44,19 @@ ORIG = ['{"alpha":1,"gamma":3,"zz":5}', '["alpha","plain text",7,true]', "4"]
 
 
 def _compile(tmp_path, version=96):
-    if _compiler(version) is None:
+    if hermes_compiler(version) is None:
         pytest.skip(f"no hermes for HBC {version}")
     js = tmp_path / "objkeys.js"
     js.write_text(OBJ)
     out = tmp_path / f"objkeys_v{version}.hbc"
-    r = subprocess.run([_compiler(version), "-emit-binary", "-g0", "-out", str(out), str(js)],
+    r = subprocess.run([hermes_compiler(version), "-emit-binary", "-g0", "-out", str(out), str(js)],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return out
 
 
 def _run(path, version=96):
-    return subprocess.run([_compiler(version), str(path)], capture_output=True,
+    return subprocess.run([hermes_compiler(version), str(path)], capture_output=True,
                           text=True, timeout=30)
 
 
@@ -75,10 +76,6 @@ def path(tmp_path):
 @pytest.fixture
 def proj(path):
     return HermitProject.from_hbc(str(path))
-
-
-def _idx(p, value):
-    return list(p.hbc.strings()).index(value)
 
 
 def _object_site(p):
@@ -123,19 +120,19 @@ def test_add_pair_with_new_identifier_key(version, tmp_path):
 
 
 def test_add_pair_with_existing_identifier_key(proj, tmp_path):
-    _add_pair(proj, _idx(proj, "stringify"))
+    _add_pair(proj, string_index(proj, "stringify"))
     assert _run_proj(proj, tmp_path)[0] == '{"alpha":1,"gamma":3,"zz":5,"stringify":9}'
 
 
 def test_apply_array_resize_refuses_string_key(proj):
     with pytest.raises(ValueError, match="not an Identifier"):
-        _add_pair(proj, _idx(proj, "plain text"))
+        _add_pair(proj, string_index(proj, "plain text"))
     assert proj.is_patched is False
 
 
 def test_apply_array_resize_refuses_repeated_key(proj):
     with pytest.raises(ValueError, match='already has the key "gamma"'):
-        _add_pair(proj, _idx(proj, "gamma"))
+        _add_pair(proj, string_index(proj, "gamma"))
     assert proj.is_patched is False
 
 
@@ -149,12 +146,12 @@ def test_editor_refuses_string_key(proj):
     st.begin_add()
     st.type_pick_sel = _SLP_TAG_ORDER.index(SLPTag.SHORT_STRING)
     st.add_type_pick_confirm()
-    st.buf = str(_idx(proj, "plain text"))
+    st.buf = str(string_index(proj, "plain text"))
     st.commit_add_field()
     assert st.mode == "add_edit"
     assert st.add_stage == "key"
     assert "not an Identifier" in st.edit_err
-    st.buf = str(_idx(proj, "stringify"))
+    st.buf = str(string_index(proj, "stringify"))
     st.commit_add_field()
     assert st.add_stage == "value"
 
@@ -166,29 +163,29 @@ def test_editor_refuses_string_key(proj):
 def test_global_rename_of_a_key_renames_the_array_value_too(version, tmp_path):
     """`alpha` is a key, a GetById name and an array element: one entry."""
     p = HermitProject.from_hbc(str(_compile(tmp_path, version)))
-    p.apply_string_relocation(_idx(p, "alpha"), b"zeta", "zeta")
+    p.apply_string_relocation(string_index(p, "alpha"), b"zeta", "zeta")
     assert _run_proj(p, tmp_path, version) == [
         '{"zeta":1,"gamma":3,"zz":5}', '["zeta","plain text",7,true]', "4"]
 
 
 def test_rename_to_a_key_of_the_same_literal_is_refused(proj):
     """Without the guard: `{"alpha":1,"zz":3}` (values shifted) and 2."""
-    assert proj.object_key_clashes(_idx(proj, "gamma"), "alpha") == [_object_site(proj)[0]]
+    assert proj.object_key_clashes(string_index(proj, "gamma"), "alpha") == [_object_site(proj)[0]]
     with pytest.raises(ValueError, match="key twice"):
-        proj.apply_string_relocation(_idx(proj, "gamma"), b"alpha", "alpha")
+        proj.apply_string_relocation(string_index(proj, "gamma"), b"alpha", "alpha")
     assert proj.is_patched is False
 
 
 def test_rename_to_a_name_outside_the_literal_is_allowed(proj, tmp_path):
     """`zz` -> `stringify`: another Identifier, not a key of this literal."""
-    proj.apply_string_relocation(_idx(proj, "zz"), b"stringify", "stringify")
+    proj.apply_string_relocation(string_index(proj, "zz"), b"stringify", "stringify")
     assert _run_proj(proj, tmp_path)[0] == '{"alpha":1,"gamma":3,"stringify":5}'
 
 
 def test_one_site_rename_leaves_the_key(proj, tmp_path):
     """Only `o.alpha` is re-pointed: the key and the array value keep `alpha`."""
     main = next(f for f in proj.hbc.functions() if f.name == "main")
-    alpha = _idx(proj, "alpha")
+    alpha = string_index(proj, "alpha")
     site = next(x for x in proj.hbc.string_xrefs() if x.string_index == alpha)
     get = next(st for st in site.sites if st.kind == _libhbc.XRefKind.Operand)
     assert get.function_index == main.index
@@ -199,14 +196,8 @@ def test_one_site_rename_leaves_the_key(proj, tmp_path):
 # --- editor and REPL ---------------------------------------------------------
 
 
-def _state(p, idx):
-    xrefs = [x for x in p.hbc.string_xrefs() if x.string_index == idx]
-    return StringEditState(idx, p.hbc.strings(), p.hbc.string_kinds(),
-                           p.hbc.string_entries(), xrefs, p.hbc.functions())
-
-
 def test_editor_counts_value_sites(proj):
-    st = _state(proj, _idx(proj, "alpha"))
+    st = identifier_state(proj, string_index(proj, "alpha"))
     assert st.site_count == 3                      # key + array element + GetById
     assert [s.kind for s in st.value_sites] == [_libhbc.XRefKind.ArrayElement]
     assert [s.mnemonic for s in st.operand_sites] == ["GetByIdShort"]
@@ -223,6 +214,6 @@ def test_repl_rename_clash_is_rejected(path, monkeypatch, capsys):
         return st
 
     monkeypatch.setattr(cli.editor, "run_string_editor", fake_editor)
-    r._edit_string(r.project, f"string:{_idx(r.project, 'gamma')}")
+    r._edit_string(r.project, f"string:{string_index(r.project, 'gamma')}")
     assert r.project.is_patched is False
     assert "key twice" in capsys.readouterr().out

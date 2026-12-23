@@ -21,17 +21,10 @@ from cli.editor import (
     encode_string_value,
 )
 from cli.repl import HermitREPL
-from testutil import CORPUS, CX, ESC, HERMES, drive_strings, load_project
+from testutil import CORPUS, CX, ESC, HERMES, drive_strings, load_project, string_index
 
 
 BS = "\x7f"      # backspace
-
-
-def _idx(proj, value):
-    for i, s in enumerate(proj.hbc.strings()):
-        if s == value:
-            return i
-    raise AssertionError(f"no string == {value!r}")
 
 
 def _state(proj, idx, *, with_xrefs=False):
@@ -115,7 +108,7 @@ def test_encode_string_commit_noop_when_unchanged():
 
 def test_encode_string_commit_rejects_identifier():
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "log"))   # Identifier
+    st = _state(proj, string_index(proj, "log"))   # Identifier
     st.value = "LOG"
     with pytest.raises(_StrEditError, match="Identifier"):
         encode_string_commit(st)
@@ -126,7 +119,7 @@ def test_encode_string_commit_rejects_identifier():
 
 def test_happy_path_rewrites_string_in_memory():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "Hello, ")
+    idx = string_index(proj, "Hello, ")
     e = proj.hbc.string_entries()[idx]
     off = e.storage_offset
     others_before = [s for j, s in enumerate(proj.hbc.strings()) if j != idx]
@@ -145,7 +138,7 @@ def test_happy_path_rewrites_string_in_memory():
 
 def test_ctrlx_without_change_exits_immediately():
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "Hello, "))
+    st = _state(proj, string_index(proj, "Hello, "))
     drive_strings(st, CX)
     assert st.commit is False
     assert st.mode == "edit"
@@ -163,7 +156,7 @@ def test_wrong_length_no_longer_blocks_in_editor():
     editor's commit changes, now dispatching to `apply_string_relocation`
     (see `test_editor_string_resize.py`)."""
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "Hello, "))
+    st = _state(proj, string_index(proj, "Hello, "))
     drive_strings(st, BS * 7 + "HI")
     drive_strings(st, CX)
     assert st.mode == "exit_ask"   # same-length: stayed "edit"; resize: proceeds
@@ -174,7 +167,7 @@ def test_bad_encoding_still_blocks_in_edit():
     """The encoding (ASCII on an 8-bit entry) remains a blocking constraint even
     on the resize path - only the LENGTH constraint was removed."""
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "Hello, "))
+    st = _state(proj, string_index(proj, "Hello, "))
     drive_strings(st, BS * 7 + "café")
     drive_strings(st, CX)
     assert st.mode == "edit"       # never reaches exit_ask
@@ -185,7 +178,7 @@ def test_bad_encoding_still_blocks_in_edit():
 
 def test_exit_ask_no_discards():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "Hello, ")
+    idx = string_index(proj, "Hello, ")
     st = _state(proj, idx)
     drive_strings(st, BS * 7 + "HELLO, " + CX + "n")
     assert st.commit is False
@@ -194,7 +187,7 @@ def test_exit_ask_no_discards():
 
 def test_escape_reverts_buffer():
     proj = load_project("hello.hbc")
-    st = _state(proj, _idx(proj, "Hello, "))
+    st = _state(proj, string_index(proj, "Hello, "))
     drive_strings(st, BS * 7 + "ZZZZZZZ" + ESC)
     assert st.buf == "Hello, "
     assert st.value == "Hello, "
@@ -203,7 +196,7 @@ def test_escape_reverts_buffer():
 
 def test_editor_opens_with_xrefs_body():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "Hello, ")
+    idx = string_index(proj, "Hello, ")
     st = _state(proj, idx, with_xrefs=True)
     drive_strings(st, CX)   # just opening + clean exit
     assert st.commit is False
@@ -243,8 +236,8 @@ def test_resolve_string_arg():
 
 def test_sequential_string_edits_stack():
     proj = load_project("hello.hbc")
-    i3 = _idx(proj, "hermit")
-    i4 = _idx(proj, "use strict")
+    i3 = string_index(proj, "hermit")
+    i4 = string_index(proj, "use strict")
     orig = Path(proj.hbc_path).read_bytes()
 
     _commit(proj, i3, BS * 6 + "HERMIT")
@@ -265,7 +258,7 @@ def test_sequential_string_edits_stack():
 
 def test_apply_string_patch_rejects_wrong_size_blob():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "Hello, ")
+    idx = string_index(proj, "Hello, ")
     with pytest.raises(ValueError, match="length"):
         proj.apply_string_patch(idx, b"SHORT", "SHORT")
     assert proj.is_patched is False
@@ -274,7 +267,7 @@ def test_apply_string_patch_rejects_wrong_size_blob():
 
 def test_apply_string_patch_rejects_identifier():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "log")
+    idx = string_index(proj, "log")
     with pytest.raises(ValueError, match="Identifier"):
         proj.apply_string_patch(idx, b"LOG", "LOG")
     assert proj.is_patched is False
@@ -282,7 +275,7 @@ def test_apply_string_patch_rejects_identifier():
 
 def test_apply_string_patch_rejects_suffix_shared():
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "global")   # kind String but suffix-shared with "log"
+    idx = string_index(proj, "global")   # kind String but suffix-shared with "log"
     with pytest.raises(ValueError, match="suffix-sharing"):
         proj.apply_string_patch(idx, b"GLOBAL", "GLOBAL")
     assert proj.is_patched is False
@@ -293,7 +286,7 @@ def test_apply_string_patch_rejects_suffix_shared():
 
 def test_write_patched_after_string_commit(tmp_path):
     proj = load_project("hello.hbc")
-    idx = _idx(proj, "Hello, ")
+    idx = string_index(proj, "Hello, ")
     e = proj.hbc.string_entries()[idx]
     lo, hi = e.storage_offset, e.storage_offset + e.byte_length
     orig = Path(proj.hbc_path).read_bytes()
@@ -327,7 +320,7 @@ def test_hermes_prints_patched_string(tmp_path):
         pytest.skip(f"missing corpus: {name} - `seeder.compile --g0 seeder/samples/greeting.js`")
     proj = load_project(name)
     try:
-        idx = _idx(proj, "Hello, world")
+        idx = string_index(proj, "Hello, world")
     except AssertionError:
         pytest.skip("greeting_g0.hbc: unexpected string layout")
     e = proj.hbc.string_entries()[idx]

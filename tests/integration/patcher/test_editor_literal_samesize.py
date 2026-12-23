@@ -28,28 +28,13 @@ from testutil import (
     UP,
     drive_arrays,
     load_project,
+    site_values,
     strip_ansi,
 )
 
 
-def _site_values(proj, idx):
-    """Replicates `HermitREPL._edit_array`: decodes values/keys with an
-    ABSOLUTE byte_off against `proj.image_bytes`."""
-    site = proj.hbc.literal_sites()[idx]
-    image = proj.image_bytes
-    if site.is_object:
-        key_off = proj.hbc.obj_key_buffer_offset()
-        val_off = proj.hbc.obj_value_buffer_offset()
-        keys = decode_slp(image, key_off + site.key_buffer_idx, site.count)
-        vals = decode_slp(image, val_off + site.buffer_idx, site.count)
-        return site, vals, keys
-    arr_off = proj.hbc.array_buffer_offset()
-    vals = decode_slp(image, arr_off + site.buffer_idx, site.count)
-    return site, vals, None
-
-
 def _state(proj, idx):
-    site, vals, keys = _site_values(proj, idx)
+    site, vals, keys = site_values(proj, idx)
     return ArrayEditState(idx, site, vals, keys, proj.hbc.strings(), proj.hbc.functions())
 
 
@@ -125,13 +110,13 @@ def test_slp_render():
 def test_happy_path_changes_one_element():
     proj = load_project("literals_g0.hbc")
     idx = 0
-    site, vals, _ = _site_values(proj, idx)
+    site, vals, _ = site_values(proj, idx)
     assert [v.value for v in vals] == [10, 20, 30]
 
     st = _commit(proj, idx, DOWN + ENTER + "999" + ENTER)
 
     assert proj.is_patched is True
-    _, vals2, _ = _site_values(proj, idx)
+    _, vals2, _ = site_values(proj, idx)
     assert [v.value for v in vals2] == [10, 999, 30]
 
 
@@ -284,7 +269,7 @@ def test_write_patched_after_array_commit(tmp_path):
     for i in changed:
         assert len(orig) - 20 <= i < len(orig) or True  # in the buffer or in the footer
     chk = _libhbc.HBCFile.open(str(out))
-    _, vals, _ = _site_values(HermitProject.from_hbc(str(out)), 0)
+    _, vals, _ = site_values(HermitProject.from_hbc(str(out)), 0)
     assert [v.value for v in vals] == [10, 999, 30]
     assert chk.header().file_length == len(orig)
 

@@ -21,8 +21,8 @@ from cli.editor import (
     encode_new_identifier, run_editor,
 )
 from cli.project import HermitProject
-from test_identifier_add import EXPECTED, SAMPLE, _compiler
-from testutil import CC, CX, ENTER, HERMES, RIGHT, DOWN, drive_strings
+from test_identifier_add import EXPECTED, SAMPLE
+from testutil import CC, CX, DOWN, ENTER, HERMES, RIGHT, drive_strings, hermes_compiler
 
 ID = _libhbc.StringKind.Identifier
 
@@ -32,7 +32,7 @@ def sample(tmp_path):
     if HERMES is None:
         pytest.skip("hermes not available")
     out = tmp_path / "identifiers_g0.hbc"
-    r = subprocess.run([_compiler(96), "-emit-binary", "-g0", "-out", str(out), str(SAMPLE)],
+    r = subprocess.run([hermes_compiler(96), "-emit-binary", "-g0", "-out", str(out), str(SAMPLE)],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return out

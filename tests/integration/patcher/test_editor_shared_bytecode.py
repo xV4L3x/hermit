@@ -12,9 +12,9 @@ The editor shows a banner when the bytecode is shared and asks for confirmation
 import pytest
 
 import _libhbc
-from cli.editor import EditorState, assemble_committed_function
+from cli.editor import assemble_committed_function
 from cli.project import HermitProject
-from testutil import CORPUS, CX, DOWN, ENTER, RIGHT, drive_instructions
+from testutil import CORPUS, CX, DOWN, ENTER, RIGHT, drive_instructions, instruction_state
 
 
 def _open(name):
@@ -22,14 +22,6 @@ def _open(name):
     if not p.exists():
         pytest.skip(f"missing corpus: {name} (gitignored)")
     return HermitProject.from_hbc(str(p))
-
-
-def _editor(proj, func_idx):
-    f = proj.hbc.functions()[func_idx]
-    return EditorState(f, proj.hbc.disasm(func_idx),
-                       strings=proj.hbc.strings(),
-                       opcodes=_libhbc.opcode_table(proj.hbc.version()),
-                       version=proj.hbc.version())
 
 
 def _first_reg_operand_edit(ins):
@@ -57,7 +49,7 @@ def test_shared_function_state_flags():
     sf = _shared_plain_func(proj.hbc.functions())
     if sf is None:
         pytest.skip("no non-overflow/non-EH shared function")
-    st = _editor(proj, sf.index)
+    st = instruction_state(proj, sf.index)
     assert st.shared is True
     assert st.share_count >= 2
     assert st.edit_all is False
@@ -73,7 +65,7 @@ def test_shared_ctrlx_enters_share_ask_not_exit_ask():
         pytest.skip("no Reg8 operand to modify")
     row, tok, nv = ed
 
-    st = _editor(proj, sf.index)
+    st = instruction_state(proj, sf.index)
     drive_instructions(st, DOWN * row + RIGHT * tok + ENTER + f"r{nv}" + ENTER + CX)
     assert st.mode == "share_ask"
     assert st.commit is False
@@ -89,7 +81,7 @@ def test_shared_prompt_no_aborts_commit():
         pytest.skip("no Reg8 operand")
     row, tok, nv = ed
 
-    st = _editor(proj, sf.index)
+    st = instruction_state(proj, sf.index)
     drive_instructions(st, DOWN * row + RIGHT * tok + ENTER + f"r{nv}" + ENTER + CX + "n")
     assert st.edit_all is False
     assert st.mode == "nav"
@@ -108,7 +100,7 @@ def test_shared_edit_all_reparses_and_updates_whole_group():
         pytest.skip("no Reg8 operand")
     row, tok, nv = ed
 
-    st = _editor(proj, sf.index)
+    st = instruction_state(proj, sf.index)
     drive_instructions(st, DOWN * row + RIGHT * tok + ENTER + f"r{nv}" + ENTER + CX + "y" + "y")
     assert st.commit is True and st.edit_all is True
 
@@ -140,7 +132,7 @@ def test_shared_edit_all_false_is_refused_by_repl_path():
         pytest.skip("no Reg8 operand")
     row, tok, nv = ed
 
-    st = _editor(proj, sf.index)
+    st = instruction_state(proj, sf.index)
     drive_instructions(st, DOWN * row + RIGHT * tok + ENTER + f"r{nv}" + ENTER + CX + "n")
     # the user said N: no commit, the project stays unpatched
     assert st.commit is False
@@ -160,7 +152,7 @@ def test_overflow_function_framesize_not_capped_at_127():
         pytest.skip("no Reg8 operand")
     row, tok, nv = ed
 
-    st = _editor(proj, ov.index)
+    st = instruction_state(proj, ov.index)
     drive_instructions(st, DOWN * row + RIGHT * tok + ENTER + f"r{nv}" + ENTER + CX + "y")
     assert st.commit is True
 
@@ -181,7 +173,7 @@ def test_overflow_function_insert_grows_and_reparses():
     sz0 = ov.bytecodeSizeInBytes
     n0 = len(proj.hbc.disasm(ov.index))
 
-    st = _editor(proj, ov.index)
+    st = instruction_state(proj, ov.index)
     drive_instructions(st, DOWN + "o" + "Mov" + ENTER + ENTER + "r0" + ENTER
                + RIGHT + ENTER + "r0" + ENTER + CX + "y")
     fidx, asm, frame, warnings, _edall = assemble_committed_function(st)
@@ -202,7 +194,7 @@ def test_plain_corpus_no_share_prompt_on_clean_exit():
     idx = next(f.index for f in proj.hbc.functions() if f.name == "max")
     f = proj.hbc.functions()[idx]
     assert f.shared is False and f.overflowed is False
-    st = _editor(proj, idx)
+    st = instruction_state(proj, idx)
     drive_instructions(st, CX)                    # no changes -> direct exit
     assert st.mode == "nav"
     assert st.edit_all is False

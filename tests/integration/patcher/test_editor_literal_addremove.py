@@ -17,28 +17,13 @@ import pytest
 import _libhbc
 
 from cli.editor import ArrayEditState, _SLP_TAG_ORDER
-from cli.literals import SLPTag, decode_slp, encode_slp_sequence, reencode_value_bytes
+from cli.literals import SLPTag, encode_slp_sequence, reencode_value_bytes
 from cli.project import HermitProject
-from cli.repl import HermitREPL
-from testutil import CORPUS, CX, ENTER, HERMES, drive_arrays, load_project
-
-
-def _site_values(proj, idx):
-    site = proj.hbc.literal_sites()[idx]
-    image = proj.image_bytes
-    if site.is_object:
-        key_off = proj.hbc.obj_key_buffer_offset()
-        val_off = proj.hbc.obj_value_buffer_offset()
-        keys = decode_slp(image, key_off + site.key_buffer_idx, site.count)
-        vals = decode_slp(image, val_off + site.buffer_idx, site.count)
-        return site, vals, keys
-    arr_off = proj.hbc.array_buffer_offset()
-    vals = decode_slp(image, arr_off + site.buffer_idx, site.count)
-    return site, vals, None
+from testutil import CORPUS, CX, ENTER, HERMES, drive_arrays, load_project, site_values
 
 
 def _state(proj, idx):
-    site, vals, keys = _site_values(proj, idx)
+    site, vals, keys = site_values(proj, idx)
     return ArrayEditState(idx, site, vals, keys, proj.hbc.strings(), proj.hbc.functions(),
                           kinds=proj.hbc.string_kinds())
 
@@ -225,14 +210,14 @@ def test_request_exit_asks_when_resize_pending():
 
 def test_add_element_end_to_end_array():
     proj = load_project("literals_g0.hbc")
-    site, vals, _ = _site_values(proj, 0)
+    site, vals, _ = site_values(proj, 0)
     assert [v.value for v in vals] == [10, 20, 30]
 
     # 'a' -> add_type_pick (default Integer) -> Enter confirms type -> "999" -> Enter.
     st = _commit(proj, 0, "a" + ENTER + "999" + ENTER)
 
     assert proj.is_patched is True
-    site2, vals2, _ = _site_values(proj, 0)
+    site2, vals2, _ = site_values(proj, 0)
     assert [v.value for v in vals2] == [10, 20, 30, 999]
     assert site2.count == 4
     assert site2.buffer_idx > site.buffer_idx
@@ -243,7 +228,7 @@ def test_remove_last_end_to_end_array():
     st = _commit(proj, 0, "d")
 
     assert proj.is_patched is True
-    site2, vals2, _ = _site_values(proj, 0)
+    site2, vals2, _ = site_values(proj, 0)
     assert [v.value for v in vals2] == [10, 20]
     assert site2.count == 2
 
@@ -251,7 +236,7 @@ def test_remove_last_end_to_end_array():
 def test_add_property_end_to_end_object():
     proj = load_project("medium.hbc")
     idx = next(i for i, s in enumerate(proj.hbc.literal_sites()) if s.is_object)
-    _, vals0, keys0 = _site_values(proj, idx)
+    _, vals0, keys0 = site_values(proj, idx)
 
     # 'a' -> key stage (ShortString default) -> Enter -> "0" -> Enter ->
     # value stage (Integer default) -> Enter -> "42" -> Enter.
@@ -259,7 +244,7 @@ def test_add_property_end_to_end_object():
     st = _commit(proj, idx, "a" + ENTER + str(key) + ENTER + ENTER + "42" + ENTER)
 
     assert proj.is_patched is True
-    site2, vals2, keys2 = _site_values(proj, idx)
+    site2, vals2, keys2 = site_values(proj, idx)
     assert [v.value for v in vals2] == [v.value for v in vals0] + [42]
     assert [k.value for k in keys2] == [k.value for k in keys0] + [key]
     assert site2.count == len(vals0) + 1
@@ -268,12 +253,12 @@ def test_add_property_end_to_end_object():
 def test_remove_property_end_to_end_object():
     proj = load_project("medium.hbc")
     idx = next(i for i, s in enumerate(proj.hbc.literal_sites()) if s.is_object)
-    _, vals0, keys0 = _site_values(proj, idx)
+    _, vals0, keys0 = site_values(proj, idx)
 
     st = _commit(proj, idx, "d")
 
     assert proj.is_patched is True
-    site2, vals2, keys2 = _site_values(proj, idx)
+    site2, vals2, keys2 = site_values(proj, idx)
     assert [v.value for v in vals2] == [v.value for v in vals0][:-1]
     assert [k.value for k in keys2] == [k.value for k in keys0][:-1]
 
@@ -284,12 +269,12 @@ def test_remove_property_end_to_end_object():
 def test_apply_array_resize_rejects_removing_when_empty():
     proj = load_project("literals_g0.hbc")
     for _ in range(3):   # [10,20,30] -> [10,20] -> [10] -> []
-        site, vals, _ = _site_values(proj, 0)
+        site, vals, _ = site_values(proj, 0)
         new_buf = encode_slp_sequence(
             [(v.tag, reencode_value_bytes(v.tag, v.value)) for v in vals[:-1]])
         proj.apply_array_resize(site.function_index, site.instruction_offset, False, False,
                                 new_buf, b"", 0)
-    site, vals, _ = _site_values(proj, 0)
+    site, vals, _ = site_values(proj, 0)
     assert vals == []
     with pytest.raises(ValueError, match="has no elements to remove"):
         proj.apply_array_resize(site.function_index, site.instruction_offset, False, False,
@@ -302,24 +287,6 @@ def test_apply_array_resize_mismatched_site_rejected():
         proj.apply_array_resize(999, 999, False, True, b"", b"", 0)
 
 
-def test_edit_array_rejects_shared_function_body_for_resize(capsys):
-    if not (CORPUS / "ridemovi.hbc").exists():
-        pytest.skip("missing corpus: ridemovi.hbc")
-    r = HermitREPL()
-    r._open_file(str(CORPUS / "ridemovi.hbc"))
-
-    sites = r.project.hbc.literal_sites()
-    funcs = r.project.hbc.functions()
-    shared_idx = next((i for i, s in enumerate(sites) if funcs[s.function_index].shared), None)
-    if shared_idx is None:
-        pytest.skip("no site on a shared-bytecode function in ridemovi.hbc")
-
-    r._edit_array(r.project, f"array:{shared_idx}")
-    out = capsys.readouterr().out
-    assert "private clone" in out
-    assert r.project.is_patched is False
-
-
 # --- write_patched + hermes oracle ------------------------------------------
 
 
@@ -330,7 +297,7 @@ def test_write_patched_after_add(tmp_path):
     out = tmp_path / "literals_resize_add.hbc"
     proj.write_patched(str(out))
     chk = HermitProject.from_hbc(str(out))
-    _, vals, _ = _site_values(chk, 0)
+    _, vals, _ = site_values(chk, 0)
     assert [v.value for v in vals] == [10, 20, 30, 40]
 
 

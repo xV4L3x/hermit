@@ -13,32 +13,20 @@ version (94, 95, 96):
 Sample: `seeder/samples/identifiers.js`, compiled at test time (`-g0`).
 """
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import _libhbc
+from testutil import hermes_compiler
 
 SAMPLE = Path(__file__).resolve().parents[3] / "seeder" / "samples" / "identifiers.js"
-_LOCAL = Path.home() / ".local" / "share" / "hermit" / "hermes"
 EXPECTED = ["1", "1", "7", "7", "beta value"]
 
 
-def _compiler(version):
-    if version == 96:
-        return shutil.which("hermes")
-    env = os.environ.get(f"HERMES{version}")
-    if env and Path(env).exists():
-        return env
-    p = _LOCAL / f"hermes{version}"
-    return str(p) if p.exists() else None
-
-
 VERSIONS = [
-    pytest.param(v, marks=pytest.mark.skipif(_compiler(v) is None,
+    pytest.param(v, marks=pytest.mark.skipif(hermes_compiler(v) is None,
                                              reason=f"no hermes for HBC {v}"))
     for v in (94, 95, 96, 98)
 ]
@@ -46,14 +34,14 @@ VERSIONS = [
 
 def _compile(version, tmp_path):
     out = tmp_path / f"identifiers_v{version}.hbc"
-    r = subprocess.run([_compiler(version), "-emit-binary", "-g0", "-out", str(out),
+    r = subprocess.run([hermes_compiler(version), "-emit-binary", "-g0", "-out", str(out),
                         str(SAMPLE)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return out
 
 
 def _run(version, path):
-    return subprocess.run([_compiler(version), str(path)], capture_output=True,
+    return subprocess.run([hermes_compiler(version), str(path)], capture_output=True,
                           text=True, timeout=30)
 
 

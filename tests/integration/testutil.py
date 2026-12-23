@@ -1,6 +1,7 @@
 """Helpers shared by the integration tests: corpus loading, the `hermes` VM,
 terminal key codes and headless drivers for the three editors."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -10,8 +11,13 @@ import pytest
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from cli.editor import run_array_editor, run_editor, run_string_editor
+import _libhbc
+from cli.editor import (
+    EditorState, StringEditState, run_array_editor, run_editor, run_string_editor,
+)
+from cli.literals import decode_slp
 from cli.project import HermitProject
+from cli.repl import HermitREPL
 
 CORPUS = Path(__file__).resolve().parents[2] / "seeder" / "corpus"
 
@@ -42,6 +48,65 @@ def corpus_path(name: str) -> Path:
 
 def load_project(name: str) -> HermitProject:
     return HermitProject.from_hbc(str(corpus_path(name)))
+
+
+def open_corpus(name: str) -> "_libhbc.HBCFile":
+    return _libhbc.HBCFile.open(str(corpus_path(name)), _libhbc.ValidationMode.Strict)
+
+
+def open_repl(name: str) -> HermitREPL:
+    r = HermitREPL()
+    r._open_file(str(corpus_path(name)))
+    return r
+
+
+def hermes_compiler(version: int):
+    """Path of the `hermes` of an HBC version, or None (see README.md)."""
+    if version == 96:
+        return shutil.which("hermes")
+    env = os.environ.get(f"HERMES{version}")
+    if env and Path(env).exists():
+        return env
+    p = Path.home() / ".local" / "share" / "hermit" / "hermes" / f"hermes{version}"
+    return str(p) if p.exists() else None
+
+
+def function_index(proj, name):
+    return next(f.index for f in proj.hbc.functions() if f.name == name)
+
+
+def string_index(proj, value):
+    return list(proj.hbc.strings()).index(value)
+
+
+def instruction_state(proj, func_idx) -> EditorState:
+    """The state `edit func:<func_idx>` opens the editor with."""
+    hbc = proj.hbc
+    return EditorState(hbc.functions()[func_idx], hbc.disasm(func_idx), strings=hbc.strings(),
+                       opcodes=_libhbc.opcode_table(hbc.version()), version=hbc.version())
+
+
+def identifier_state(proj, idx) -> StringEditState:
+    hbc = proj.hbc
+    xrefs = [x for x in hbc.string_xrefs() if x.string_index == idx]
+    return StringEditState(idx, hbc.strings(), hbc.string_kinds(), hbc.string_entries(),
+                           xrefs, hbc.functions())
+
+
+def site_values(proj, idx):
+    """(site, values, keys or None) of `array:<idx>`, as `EditCommand._edit_array`
+    decodes them: byte offsets are absolute in `proj.image_bytes`."""
+    site = proj.hbc.literal_sites()[idx]
+    image = proj.image_bytes
+    if site.is_object:
+        key_off = proj.hbc.obj_key_buffer_offset()
+        val_off = proj.hbc.obj_value_buffer_offset()
+        keys = decode_slp(image, key_off + site.key_buffer_idx, site.count)
+        vals = decode_slp(image, val_off + site.buffer_idx, site.count)
+        return site, vals, keys
+    arr_off = proj.hbc.array_buffer_offset()
+    vals = decode_slp(image, arr_off + site.buffer_idx, site.count)
+    return site, vals, None
 
 
 def run_hermes(path):

@@ -14,8 +14,8 @@ from cli import display
 from cli.literals import SLPTag, decode_slp, encode_slp_sequence, tag6_is_undefined
 from cli.project import HermitProject
 from cli.repl import HermitREPL
-from test_multiversion import VERSIONS, _compiler
-from testutil import CT, CX, DOWN, ENTER, LEFT, RIGHT
+from test_multiversion import VERSIONS
+from testutil import CT, CX, DOWN, ENTER, LEFT, RIGHT, hermes_compiler
 
 STATIC_HERMES = [p for p in VERSIONS if p.values[0] >= 98]
 
@@ -28,13 +28,13 @@ print(JSON.stringify([o.a, String(o.u), o.s, o.n, Object.keys(o)]));
 def _compile(version, tmp_path):
     js, out = tmp_path / "s.js", tmp_path / "s.hbc"
     js.write_text(SOURCE)
-    subprocess.run([_compiler(version), "-O", "-emit-binary", "-out", str(out), str(js)],
+    subprocess.run([hermes_compiler(version), "-O", "-emit-binary", "-out", str(out), str(js)],
                    check=True, capture_output=True, timeout=60)
     return out
 
 
 def _run(version, path):
-    r = subprocess.run([_compiler(version), "-b", str(path)], capture_output=True, text=True, timeout=30)
+    r = subprocess.run([hermes_compiler(version), "-b", str(path)], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
