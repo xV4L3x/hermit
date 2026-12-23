@@ -2981,9 +2981,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     // A Metro factory's parameters are (global, require, importDefault,
     // importAll, module, exports, dependencyMap).
-    bool isFactory = false;
-    for (const auto& mod : self.recover_modules())
-        if (mod.functionIndex == functionIndex) { isFactory = true; break; }
+    const bool isFactory = self.factory_module(functionIndex).has_value();
     auto paramName = [&](uint32_t jsIndex) -> std::string {  // 0-based JS parameter
         if (isFactory && jsIndex + 1 < 8) return kFactoryParamNames[jsIndex + 1];
         return "param_" + std::to_string(jsIndex);
@@ -3261,9 +3259,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
     const bool calledDirectly = self.called_directly(shownIndex);
 
-    int32_t moduleId = -1;
-    for (const auto& mod : self.recover_modules())
-        if (mod.functionIndex == shownIndex) { moduleId = static_cast<int32_t>(mod.moduleId); break; }
+    const auto module = self.factory_module(shownIndex);
+    const int32_t moduleId = module ? static_cast<int32_t>(*module) : -1;
 
     const std::string name = headerName(shown, shownIndex);
 

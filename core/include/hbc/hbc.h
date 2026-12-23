@@ -531,6 +531,8 @@ public:
     // Whether a CallDirect* names this function.
     bool                             called_directly(uint32_t functionIndex) const;
     const std::vector<MetroModule>&   recover_modules()              const;
+    // The module whose factory is this function, if any.
+    std::optional<uint32_t>          factory_module(uint32_t functionIndex) const;
     // Metro entry points: the module ids passed to `__r(id)` in the global
     // function, in call order (empty if the file is not a Metro bundle).
     const std::vector<uint32_t>&     metro_entry_modules()          const;

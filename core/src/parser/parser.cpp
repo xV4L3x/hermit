@@ -59,6 +59,7 @@ struct HBCFile::Impl {
     mutable std::optional<std::vector<CallSite>>     callGraph;
     mutable std::optional<std::set<uint32_t>>        directCallees;
     mutable std::optional<MetroModules>              modules;
+    mutable std::optional<std::map<uint32_t, uint32_t>> factoryModules;  // factory -> its first module
     mutable std::optional<EnvModel>                  envModel;
     mutable std::optional<std::vector<int64_t>>      functionGroups;
     mutable std::map<int64_t, std::unique_ptr<ValueGroup>> valueGroups;
@@ -271,6 +272,15 @@ const std::vector<MetroModule>& HBCFile::recover_modules() const {
     if (!impl_->modules)
         impl_->modules = computeModules(*this);
     return impl_->modules->modules;
+}
+
+std::optional<uint32_t> HBCFile::factory_module(uint32_t functionIndex) const {
+    if (!impl_->factoryModules) {
+        impl_->factoryModules.emplace();
+        for (const auto& m : recover_modules()) impl_->factoryModules->emplace(m.functionIndex, m.moduleId);
+    }
+    auto it = impl_->factoryModules->find(functionIndex);
+    return it == impl_->factoryModules->end() ? std::nullopt : std::optional<uint32_t>(it->second);
 }
 
 const std::vector<uint32_t>& HBCFile::metro_entry_modules() const {
