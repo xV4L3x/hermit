@@ -135,6 +135,36 @@ def _check_fields_unchanged(h0, h1, fields, what: str = "") -> None:
                 f"({getattr(h0, field)} -> {getattr(h1, field)})")
 
 
+def _check_field(h1, field: str, expected: int) -> None:
+    if getattr(h1, field) != expected:
+        raise ValueError(f"{field} {getattr(h1, field)} ≠ {expected}")
+
+
+def _overlap(a, b):
+    """Common part of two half-open `[start, end)` ranges, or None. An empty range
+    strictly inside the other one counts."""
+    return (max(a[0], b[0]), min(a[1], b[1])) if a[0] < b[1] and b[0] < a[1] else None
+
+
+def _check_body(instrs, asm_instrs, where: str) -> None:
+    if len(instrs) != len(asm_instrs):
+        raise ValueError(
+            f"integrity: {len(instrs)} re-disassembled instructions ≠ {len(asm_instrs)} expected")
+    if any(x.mnemonic == "???" for x in instrs):
+        raise ValueError(f"integrity: unknown opcode in the {where}")
+
+
+def _value_buffer(hbc, is_object: bool) -> bytes:
+    return hbc.obj_value_buffer() if is_object else hbc.array_buffer()
+
+
+def _sites_after(new_hbc, sites0: list) -> list:
+    sites1 = list(new_hbc.literal_sites())
+    if len(sites1) != len(sites0):
+        raise ValueError(f"literal_sites() count changed ({len(sites0)} -> {len(sites1)})")
+    return sites1
+
+
 def _check_other_sites_unchanged(sites0: list, sites1: list, skip: int, what: str) -> None:
     for j, s in enumerate(sites1):
         if j != skip and _site_full(s) != _site_full(sites0[j]):
@@ -328,16 +358,15 @@ class HermitProject:
 
         # Authoritative re-scan for suffix sharing: [off, off+len) must not
         # intersect any other entry (half-open; empty entries don't count).
-        a0, a1 = off, off + len(new_bytes)
         for j, other in enumerate(entries0):
             if j == str_idx or other.byte_length == 0:
                 continue
-            b0 = other.storage_offset
-            b1 = b0 + other.byte_length
-            if a0 < b1 and b0 < a1:
+            start = other.storage_offset
+            common = _overlap((off, off + len(new_bytes)), (start, start + other.byte_length))
+            if common:
                 raise ValueError(
                     f"suffix-sharing with string:{j} {strings0[j]!r} - "
-                    f"bytes [{max(a0, b0):#x},{min(a1, b1):#x}) shared")
+                    f"bytes [{common[0]:#x},{common[1]:#x}) shared")
 
         self._splice(base, off, new_bytes)
         self._refresh_footer(base)
@@ -384,7 +413,7 @@ class HermitProject:
         # and `new_bytes` must have its original width (local decode of the
         # site; the overlap scan below looks at the OTHER sites).
         site = sites[site_idx]
-        target_buf = self.hbc.array_buffer() if buffer_name == "array" else self.hbc.obj_value_buffer()
+        target_buf = _value_buffer(self.hbc, buffer_name == "objvalue")
         site_elems = _decode_site(self.hbc, target_buf, site.buffer_idx, site.count)
         target = next((e for e in site_elems if e.byte_off + buf_off == abs_off), None)
         if target is None:
@@ -401,11 +430,11 @@ class HermitProject:
             rng = self._site_byte_range(s, buffer_name)
             if rng is None:
                 continue
-            b0, b1 = rng
-            if a0 < b1 and b0 < a1:
+            common = _overlap((a0, a1), rng)
+            if common:
                 raise ValueError(
                     f"buffer shared with array:{j} (func {s.function_index}) - "
-                    f"bytes [{max(a0, b0):#x},{min(a1, b1):#x}) shared. "
+                    f"bytes [{common[0]:#x},{common[1]:#x}) shared. "
                     f"Detach needs relocation")
 
         self._splice(base, a0, new_bytes)
@@ -467,16 +496,12 @@ class HermitProject:
         rng = self._site_byte_range(site, buffer_name)
         if rng is None or rng[0] == rng[1]:
             return []
-        a0, a1 = rng
         out = []
         for j, s in enumerate(sites):
             if j == site_idx:
                 continue
             r = self._site_byte_range(s, buffer_name)
-            if r is None:
-                continue
-            b0, b1 = r
-            if a0 < b1 and b0 < a1:
+            if r is not None and _overlap(rng, r):
                 out.append(j)
         return out
 
@@ -537,10 +562,7 @@ class HermitProject:
         _check_file_length(h1, len(new_image))
         _check_fields_unchanged(h0, h1, ("string_count", "string_kind_count",
                                          "overflow_string_count", "identifier_count"))
-        if h1.string_storage_size != h0.string_storage_size + len(new_bytes):
-            raise ValueError(
-                f"string_storage_size {h1.string_storage_size} ≠ "
-                f"{h0.string_storage_size + len(new_bytes)}")
+        _check_field(h1, "string_storage_size", h0.string_storage_size + len(new_bytes))
 
         self._check_string_state(new_hbc, str_idx, expected_value, strings0, kinds0, "relocation")
 
@@ -591,20 +613,14 @@ class HermitProject:
         enc = value.encode("ascii")
         h1 = new_hbc.header()
         _check_file_length(h1, len(new_image))
-        if h1.string_count != h0.string_count + 1:
-            raise ValueError(f"string_count {h1.string_count} ≠ {h0.string_count + 1}")
-        if h1.string_storage_size != h0.string_storage_size + len(enc):
-            raise ValueError(
-                f"string_storage_size {h1.string_storage_size} ≠ "
-                f"{h0.string_storage_size + len(enc)}")
+        _check_field(h1, "string_count", h0.string_count + 1)
+        _check_field(h1, "string_storage_size", h0.string_storage_size + len(enc))
         if h1.string_kind_count not in (h0.string_kind_count, h0.string_kind_count + 1):
             raise ValueError(
                 f"string_kind_count {h1.string_kind_count} outside "
                 f"[{h0.string_kind_count}, {h0.string_kind_count + 1}]")
-        exp_ovf = h0.overflow_string_count + (1 if len(enc) >= 255 else 0)
-        if h1.overflow_string_count != exp_ovf:
-            raise ValueError(
-                f"overflow_string_count {h1.overflow_string_count} ≠ {exp_ovf}")
+        _check_field(h1, "overflow_string_count",
+                     h0.overflow_string_count + (1 if len(enc) >= 255 else 0))
 
         strings1 = list(new_hbc.strings())
         if idx != h0.string_count or strings1[idx] != value:
@@ -619,8 +635,7 @@ class HermitProject:
         # Identifier Hash Table: unchanged by add_string; one more hash, of the
         # new name, at the end for add_identifier.
         exp_hashes = hashes0 + ([_libhbc.identifier_hash(enc)] if is_id else [])
-        if h1.identifier_count != len(exp_hashes):
-            raise ValueError(f"identifier_count {h1.identifier_count} ≠ {len(exp_hashes)}")
+        _check_field(h1, "identifier_count", len(exp_hashes))
         if list(new_hbc.identifier_hashes()) != exp_hashes:
             raise ValueError(f"{what} left the Identifier Hash Table out of sync")
 
@@ -652,7 +667,7 @@ class HermitProject:
                 raise ValueError(f"changed_indices contains {i}, out of range (0–{site0.count - 1})")
 
         h0 = self.hbc.header()
-        old_buf = self.hbc.obj_value_buffer() if is_object else self.hbc.array_buffer()
+        old_buf = _value_buffer(self.hbc, is_object)
         old_elems = _decode_site(self.hbc, old_buf, site0.buffer_idx, site0.count)
 
         new_image, new_hbc, _ = self._structural(
@@ -665,17 +680,12 @@ class HermitProject:
         target_field = self._value_size_field(is_object)
         other_fields = [f for f in ("array_buffer_size", "obj_key_buffer_size", "obj_value_buffer_size")
                         if f != target_field]
-        exp_target = getattr(h0, target_field) + len(new_buffer_bytes)
-        if getattr(h1, target_field) != exp_target:
-            raise ValueError(f"{target_field} {getattr(h1, target_field)} ≠ {exp_target}")
+        _check_field(h1, target_field, getattr(h0, target_field) + len(new_buffer_bytes))
         for f in other_fields:
             if getattr(h1, f) != getattr(h0, f):
                 raise ValueError(f"{f} changed unexpectedly ({getattr(h0, f)} -> {getattr(h1, f)})")
 
-        new_sites = list(new_hbc.literal_sites())
-        if len(new_sites) != len(sites0):
-            raise ValueError(
-                f"literal_sites() count changed ({len(sites0)} -> {len(new_sites)})")
+        new_sites = _sites_after(new_hbc, sites0)
 
         site1 = new_sites[site_idx]
         if (_site_id(site1), site1.count, site1.key_buffer_idx) != \
@@ -686,7 +696,7 @@ class HermitProject:
                 f"expected bufferIdx {getattr(h0, target_field)}, found {site1.buffer_idx}")
         _check_other_sites_unchanged(sites0, new_sites, site_idx, "relocation")
 
-        new_buf = new_hbc.obj_value_buffer() if is_object else new_hbc.array_buffer()
+        new_buf = _value_buffer(new_hbc, is_object)
         new_elems = _decode_site(new_hbc, new_buf, site1.buffer_idx, site1.count)
         for i in range(site0.count):
             if i not in changed_indices and \
@@ -738,7 +748,7 @@ class HermitProject:
         # buffer, so the header-growth and operand checks differ from the inline
         # (v94-96) layout. Ask the format, don't branch on the version number.
         shape_keys = self._merged_values()
-        old_val_buf = self.hbc.obj_value_buffer() if is_object else self.hbc.array_buffer()
+        old_val_buf = _value_buffer(self.hbc, is_object)
         old_elems = _decode_site(self.hbc, old_val_buf, site0.buffer_idx, site0.count)
         old_keys = (_decode_site(self.hbc, self.hbc.obj_key_buffer(), site0.key_buffer_idx, site0.count)
                     if is_object else None)
@@ -755,21 +765,15 @@ class HermitProject:
         # literal value buffer (array_buffer_size) for arrays and for v98 objects,
         # the separate object value buffer for v94-96 objects.
         val_field = self._value_size_field(is_object)
-        exp_val = getattr(h0, val_field) + len(new_buffer_bytes)
-        if getattr(h1, val_field) != exp_val:
-            raise ValueError(f"{val_field} {getattr(h1, val_field)} ≠ {exp_val}")
+        _check_field(h1, val_field, getattr(h0, val_field) + len(new_buffer_bytes))
+        if is_object:
+            _check_field(h1, "obj_key_buffer_size", h0.obj_key_buffer_size + len(new_key_buffer_bytes))
         if is_object and shape_keys:
-            exp_key = h0.obj_key_buffer_size + len(new_key_buffer_bytes)
-            if h1.obj_key_buffer_size != exp_key:
-                raise ValueError(f"obj_key_buffer_size {h1.obj_key_buffer_size} ≠ {exp_key}")
             # One shape entry is appended (obj_value_buffer_size is the shape count).
             if h1.obj_value_buffer_size != h0.obj_value_buffer_size + 1:
                 raise ValueError(
                     f"shape-table count {h1.obj_value_buffer_size} ≠ {h0.obj_value_buffer_size + 1}")
         elif is_object:
-            exp_key = h0.obj_key_buffer_size + len(new_key_buffer_bytes)
-            if h1.obj_key_buffer_size != exp_key:
-                raise ValueError(f"obj_key_buffer_size {h1.obj_key_buffer_size} ≠ {exp_key}")
             if h1.array_buffer_size != h0.array_buffer_size:
                 raise ValueError("array_buffer_size changed unexpectedly")
         else:
@@ -777,10 +781,7 @@ class HermitProject:
                 if getattr(h1, f) != getattr(h0, f):
                     raise ValueError(f"{f} changed unexpectedly")
 
-        new_sites = list(new_hbc.literal_sites())
-        if len(new_sites) != len(sites0):
-            raise ValueError(
-                f"literal_sites() count changed ({len(sites0)} -> {len(new_sites)})")
+        new_sites = _sites_after(new_hbc, sites0)
 
         site1 = new_sites[site_idx]
         if _site_id(site1) != _site_id(site0):
@@ -810,7 +811,7 @@ class HermitProject:
 
         _check_other_sites_unchanged(sites0, new_sites, site_idx, "resize")
 
-        new_val_buf = new_hbc.obj_value_buffer() if is_object else new_hbc.array_buffer()
+        new_val_buf = _value_buffer(new_hbc, is_object)
         new_elems = _decode_site(new_hbc, new_val_buf, site1.buffer_idx, site1.count)
         if is_add:
             if _tag_values(new_elems[:-1]) != _tag_values(old_elems):
@@ -853,12 +854,7 @@ class HermitProject:
         new_image = m.serialize()
         new_hbc = _parse_image(new_image, "structural edit")
 
-        ins = new_hbc.disasm(func_idx)
-        if len(ins) != len(asm_instrs):
-            raise ValueError(
-                f"integrity: {len(ins)} re-disassembled instructions ≠ {len(asm_instrs)} expected")
-        if any(x.mnemonic == "???" for x in ins):
-            raise ValueError("integrity: unknown opcode in the re-serialized body")
+        _check_body(new_hbc.disasm(func_idx), asm_instrs, "re-serialized body")
 
         self._commit(new_image, new_hbc)
         return list(m.warnings())
@@ -936,21 +932,12 @@ class HermitProject:
 
         h1 = new_hbc.header()
         _check_file_length(h1, len(new_image))
-        if h1.function_count != h0.function_count + 1:
-            raise ValueError(
-                f"function_count {h1.function_count} ≠ {h0.function_count + 1}")
-        if h1.global_code_index != h0.global_code_index:
-            raise ValueError(
-                f"global_code_index {h1.global_code_index} ≠ {h0.global_code_index}")
+        _check_field(h1, "function_count", h0.function_count + 1)
+        _check_field(h1, "global_code_index", h0.global_code_index)
         if idx != n0:
             raise ValueError(f"add_function: index {idx} ≠ expected {n0}")
 
-        ins = new_hbc.disasm(idx)
-        if len(ins) != len(asm_instrs):
-            raise ValueError(
-                f"integrity: {len(ins)} re-disassembled instructions ≠ {len(asm_instrs)} expected")
-        if any(x.mnemonic == "???" for x in ins):
-            raise ValueError("integrity: unknown opcode in the new function's body")
+        _check_body(new_hbc.disasm(idx), asm_instrs, "new function's body")
 
         self._check_disasm_sample(new_hbc, h0, "add_function")
         self._commit(new_image, new_hbc)
