@@ -125,9 +125,10 @@ the functions that Babel makes of a class, and that is what hermit shows.
 4. **Annotations** (`decompiler/local_facts.cpp`): facts about single
    instructions, such as "this call takes `this` from the object the method was
    read from", "this array is a spread argument", "this copy is not needed".
-5. **Structuring** (`Structurer` in `decompiler/decompiler.cpp`): the graph
+5. **Structuring** (`Structurer` in `decompiler/structurer.cpp`): the graph
    becomes nested statements, using its dominator tree.
-6. **Emission** (`emitExpression`): each instruction becomes a line of text.
+6. **Emission** (`emitExpression` in `decompiler/expression.cpp`): each instruction
+   becomes a line of text.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.

@@ -57,6 +57,13 @@ inline bool isEnvStore(const std::string& mn) {
            mn == "StoreNPToEnvironment" || mn == "StoreNPToEnvironmentL";
 }
 
+// Jumps (Jmp*, J<compare>*) and SwitchImm have no line of their own: the
+// if/while/try structure already expresses them. Every HBC jump mnemonic
+// starts with 'J'.
+inline bool isBranchMnemonic(const std::string& mn) {
+    return !mn.empty() && mn[0] == 'J';
+}
+
 // Switches with a table after the bytecode. UIntSwitchImm (v98+) is SwitchImm
 // under another name; the table of StringSwitchImm (v98+) also holds the labels.
 inline bool isTableSwitch(const std::string& mn) {
