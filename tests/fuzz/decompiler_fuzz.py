@@ -381,7 +381,7 @@ class Generator:
 
         members = [f"{p}{rnd.choice(['', ' = ' + outside(value)])};" for p in private]
         if method:
-            members.append(rnd.choice([f"#m(w) {{ log.push('#m'); return {value()}; }}",
+            members.append(rnd.choice([f"#m(w) {{ tick(); log.push('#m'); return {value()}; }}",
                                        f"#m = (w) => {outside(value)};"]))
         # A static field with the name of a static method is not made enumerable by
         # the VM of v98, so static keys are not repeated.
