@@ -345,8 +345,10 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
         } else if ((mn == "PutByVal" || mn == "PutOwnByVal") && ops.size() >= 3) {
             isStore = true;
             storeObj = regValue(st, ops[0]);
-            storeVal = regValue(st, ops[2]);
-            const auto key = regValue(st, ops[1]);
+            // PutOwnByVal takes the value before the key.
+            const bool own = mn == "PutOwnByVal";
+            storeVal = regValue(st, ops[own ? 1 : 2]);
+            const auto key = regValue(st, ops[own ? 2 : 1]);
             if (key && key->kind == VKind::String) storeName = key->name;
         }
         if (isStore) {
