@@ -2669,7 +2669,7 @@ private:
     }
 
     bool isMain(const EnvKey& env) const {
-        const auto envs = self.environments(env.function);
+        const auto& envs = self.environments(env.function);
         return !envs.empty() && envs.front().env == env;
     }
 
@@ -2877,7 +2877,7 @@ std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionI
     parts.setupYield = shell->calls == 1;
     parts.body = *shell->child;
     if (parts.body >= funcs.size()) return std::nullopt;
-    const auto code = self.disasm(parts.body);
+    const auto& code = self.disasm(parts.body);
     if (code.empty() || (code.front().mnemonic != "StartGenerator" && !rebuildStepGenerator(self, parts.body)))
         return std::nullopt;
     // The body computes the default values of the parameters: in a `function*` that
@@ -2945,7 +2945,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         return out.str();
     }
 
-    const auto original = self.disasm(functionIndex);
+    const auto& original = self.disasm(functionIndex);
     // The body of a generator on v98+: from here on as on v94-96.
     auto step = rebuildStepGenerator(self, functionIndex);
     if (!step) step = foldYieldStars(self, functionIndex);
@@ -3045,7 +3045,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
         auto slotName = [&](const EnvAccess& a) -> std::string {
             if (!a.resolved) return "";
             if (nest) return nest->access(a.env, a.slot);
-            const auto envs = self.environments(a.env.function);
+            const auto& envs = self.environments(a.env.function);
             if (!envs.empty() && envs.front().env.offset != a.env.offset)  // not the main scope
                 return "f" + std::to_string(a.env.function) + "_env" + std::to_string(a.env.offset) +
                        "_slot" + std::to_string(a.slot);

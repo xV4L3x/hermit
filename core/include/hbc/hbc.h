@@ -543,8 +543,8 @@ public:
     // global function, or not traceable, or the function is never created by
     // a CreateClosure*/CreateGenerator*).
     // env_slot_uses(): every load/store of one slot, across the whole file.
-    std::vector<EnvAccess>           env_accesses(uint32_t functionIndex) const;
-    std::vector<EnvironmentInfo>     environments(uint32_t functionIndex) const;
+    const std::vector<EnvAccess>&    env_accesses(uint32_t functionIndex) const;
+    const std::vector<EnvironmentInfo>& environments(uint32_t functionIndex) const;
     std::optional<EnvKey>            captured_environment(uint32_t functionIndex) const;
     // The environment that holds `env` in one of its slots, if any (the body
     // scope of a v98+ generator lives in the scope of the function around it).

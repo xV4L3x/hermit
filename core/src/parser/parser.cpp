@@ -301,12 +301,12 @@ static void checkFunctionIndex(const HBCFile& self, uint32_t f, const char* what
                                 std::to_string(self.functions().size()) + ")");
 }
 
-std::vector<EnvAccess> HBCFile::env_accesses(uint32_t functionIndex) const {
+const std::vector<EnvAccess>& HBCFile::env_accesses(uint32_t functionIndex) const {
     checkFunctionIndex(*this, functionIndex, "env_accesses");
     return envModel(*this, impl_->envModel).accesses[functionIndex];
 }
 
-std::vector<EnvironmentInfo> HBCFile::environments(uint32_t functionIndex) const {
+const std::vector<EnvironmentInfo>& HBCFile::environments(uint32_t functionIndex) const {
     checkFunctionIndex(*this, functionIndex, "environments");
     return envModel(*this, impl_->envModel).environments[functionIndex];
 }

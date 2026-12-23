@@ -93,14 +93,14 @@ struct Creation {
 
 std::optional<Creation> creationOf(const HBCFile& self, uint32_t step) {
     // Before anything slower: it starts by reading the state from its environment.
-    const auto body = self.disasm(step);
+    const auto& body = self.disasm(step);
     if (std::none_of(body.begin(), body.begin() + static_cast<long>(std::min<size_t>(body.size(), 4)),
                      [](const Instruction& i) { return i.mnemonic == "GetParentEnvironment"; }))
         return std::nullopt;
     const auto env = self.captured_environment(step);
     const auto& funcs = self.functions();
     if (!env || env->function >= funcs.size() || env->function == step) return std::nullopt;
-    const auto code = self.disasm(env->function);
+    const auto& code = self.disasm(env->function);
     if (std::none_of(code.begin(), code.end(), [&](const Instruction& i) {
             return isClosureOrGenerator(i.mnemonic) && !isClosureCreation(i.mnemonic) &&
                    i.operands.size() >= 3 && i.operands[2].u32 == step;
@@ -1442,7 +1442,7 @@ std::optional<StepGenerator> rebuildStepGenerator(const HBCFile& self, uint32_t 
 std::optional<StepGenerator> foldYieldStars(const HBCFile& self, uint32_t function) {
     if (function >= self.functions().size()) return std::nullopt;
     const FormatVersion* format = formatForVersion(self.version());
-    const auto code = self.disasm(function);
+    const auto& code = self.disasm(function);
     if (code.empty() || code.front().mnemonic != "StartGenerator" ||
         std::none_of(code.begin(), code.end(), [&](const Instruction& i) {
             return calledBuiltin(i, format) == "HermesBuiltin.generatorSetDelegated"; }))
