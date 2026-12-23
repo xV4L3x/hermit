@@ -116,13 +116,6 @@ uint32_t packSmallString(bool isUTF16, uint32_t offset, uint32_t length) {
     return (isUTF16 ? 1u : 0u) | ((offset & 0x7FFFFFu) << 1) | ((length & 0xFFu) << 24);
 }
 
-// Number of registers a CALLER must reserve at the top of its own frame, above
-// its locals, to set up an outgoing call (PreviousFrame, SavedIP, SavedCodeBlock,
-// ArgCount, NewTarget, CalleeClosureOrCB - the 6 fixed slots; `this` and the
-// explicit args sit directly above those). Hermes source:
-// include/hermes/BCGen/HBC/StackFrameLayout.h, CallerExtraRegistersAtEnd.
-constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
-
 // Safe minimum frameSize for `ir`: enough to cover every register it touches,
 // plus the call-setup window of any NEWLY INSERTED (origByteOffset == -1)
 // Call1..Call4 (see CallArgInfo's comment in opcode_categories.h for why only
@@ -130,7 +123,8 @@ constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
 // visible via register operands). A frameSize smaller than this makes the VM
 // overlap the callee's call-setup window with the caller's own live
 // registers: undefined reads or SIGSEGV, non-deterministically depending on
-// the exact value.
+// the exact value. The window is FormatVersion::callerExtraRegisters() fixed
+// slots, which depend on the version, plus `this` and the arguments.
 //
 // The overhead only ever applies to NEW Call1..Call4: a PRE-EXISTING one
 // (copied through from the original, correctly-compiled body) already has its
@@ -149,11 +143,13 @@ constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
 // original - every instruction is new regardless of what its origByteOffset
 // happens to carry (the CLI reuses that field positionally for its own seed
 // bookkeeping) - so it passes false and every Call1..Call4 counts.
-uint32_t computeMinSafeFrameSize(const OpcodeInfo* table, const std::vector<AsmInstr>& ir,
+uint32_t computeMinSafeFrameSize(uint32_t version, const OpcodeInfo* table,
+                                 const std::vector<AsmInstr>& ir,
                                  bool trustPreExistingCallWindows) {
     uint32_t maxReg         = 0;
     bool     anyReg         = false;
     uint32_t maxCallOverhead = 0;
+    const uint32_t extraRegisters = formatForVersion(version)->callerExtraRegisters();
     for (const AsmInstr& a : ir) {
         const OpcodeInfo& info = table[a.opcode];
         if (!info.mnemonic)
@@ -173,7 +169,7 @@ uint32_t computeMinSafeFrameSize(const OpcodeInfo* table, const std::vector<AsmI
                        // already covered by the original frameSize
         const CallArgInfo ci = callArgInfo(info.mnemonic);
         if (ci.isCall) {
-            const uint32_t overhead = kCallerExtraRegistersAtEnd + ci.fixedArgs;
+            const uint32_t overhead = extraRegisters + ci.fixedArgs;
             if (overhead > maxCallOverhead) maxCallOverhead = overhead;
         }
     }
@@ -355,7 +351,7 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
     // registers/call window `ir` actually uses (see computeMinSafeFrameSize).
     // Pre-existing Call1..Call4 (copied through from the original body) are
     // trusted: this is a replacement of an already-compiled function.
-    const uint32_t safeMin = computeMinSafeFrameSize(table, ir, /*trustPreExistingCallWindows=*/true);
+    const uint32_t safeMin = computeMinSafeFrameSize(version_, table, ir, /*trustPreExistingCallWindows=*/true);
     const uint32_t effectiveFrameSize = std::max(frameSize, safeMin);
     const bool frameSizeBumped        = safeMin > frameSize;
 
@@ -734,7 +730,7 @@ uint32_t Module::add_function(std::vector<AsmInstr> ir, uint32_t frameSize) {
     // registers/call window `ir` actually uses (see computeMinSafeFrameSize).
     // No original body exists for a brand-new function, so every
     // Call1..Call4 counts regardless of its origByteOffset.
-    const uint32_t safeMin = computeMinSafeFrameSize(table, ir, /*trustPreExistingCallWindows=*/false);
+    const uint32_t safeMin = computeMinSafeFrameSize(version_, table, ir, /*trustPreExistingCallWindows=*/false);
     const uint32_t effectiveFrameSize = std::max(frameSize, safeMin);
     const bool frameSizeBumped        = safeMin > frameSize;
 
