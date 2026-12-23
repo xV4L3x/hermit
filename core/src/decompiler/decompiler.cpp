@@ -150,7 +150,8 @@ struct NestedScopes {
             "arguments", "caught", "e", "global", "require", "importDefault", "importAll", "module", "exports",
             "dependencyMap", "let", "static", "yield", "await", "implements", "interface", "package", "private",
             "protected", "public"};
-        const bool numbered = n.size() > 1 && (n[0] == 'r' || n[0] == 'f' || n[0] == 'L') && isAsciiDigit(n[1]);
+        const bool numbered = n.size() > 1 && isAsciiDigit(n[1]) &&  // r12, f3_slot0
+                              (n[0] == 'r' || (n[0] == 'f' && n.find('_') != std::string::npos));
         return !isValidIdentifier(n) || TAKEN.count(n) || numbered || n.rfind("param_", 0) == 0 ||
                uses.count(n) || globalVars.count(n);
     }

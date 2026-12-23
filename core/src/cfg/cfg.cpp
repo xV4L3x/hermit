@@ -159,7 +159,10 @@ CFGData buildCFG(
 
             case JumpKind::None:
             case JumpKind::GeneratorSave:  // a resume point right after it splits the block
-                if (hasNext && !alwaysThrows(last, format))
+                // Nothing falls into a catch. One right after a call means that the call
+                // never returns: the compiler knew, and left no mark (Hermes writes
+                // Unreachable only in builds with asserts).
+                if (hasNext && !alwaysThrows(last, format) && !targets.count(cfg.blocks[b + 1].startOffset))
                     addEdge(b, cfg.blocks[b + 1].startOffset, EdgeKind::FallThrough);
                 break;
 
