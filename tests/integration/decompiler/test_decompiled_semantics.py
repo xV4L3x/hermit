@@ -668,7 +668,8 @@ SPREAD_SAMPLES = {
 
 def _run_js(exe, code, calls, path):
     # Warnings about undeclared registers go to stderr; stdout is what matters.
-    path.write_text(code + "\n" + "\n".join(f"print(JSON.stringify(f({c})));" for c in calls))
+    # `f` is a global for the bytecode, which reads it as globalThis.f.
+    path.write_text(code + "\nglobalThis.f = f;\n" + "\n".join(f"print(JSON.stringify(f({c})));" for c in calls))
     r = subprocess.run([exe, str(path)], capture_output=True, text=True, timeout=5)
     assert r.returncode == 0, r.stderr + "\n" + code
     return r.stdout.splitlines()

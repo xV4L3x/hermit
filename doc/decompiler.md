@@ -95,6 +95,18 @@ the functions that Babel makes of a class, and that is what hermit shows.
 
 - `param_N` is parameter N, `rN` a register, `fF_slotS` a captured variable: slot
   S of the environment of function F.
+- In a Metro module the parameters are `global`, `require`, `importDefault`,
+  `importAll`, `module`, `exports` and `dependencyMap`, and `module_N` is what
+  `require` returns for module N. In default mode these names, and paths such as
+  `module_2.AppRegistry`, are written in place of the register that holds the
+  value, unless the function may have changed that property after reading it. In
+  nested mode they are comments (`r4 = require(dependencyMap[1]);  // module_2`)
+  and the code uses the register: reading the property again could give another
+  value, or run a getter twice.
+- A global that the bundle itself declares is read as `globalThis.name`:
+  `const f = function...` alone does not make one, so code that calls `f` by name
+  needs `globalThis.f = f` first. In nested mode any other global is written as
+  `name`, which is an error if there is none, as in the original.
 - `// line N` comes from the debug info, when there is any.
 - `// func[N] name` after an inner function is its index, for `disasm func:<N>`.
 - **A comment with an instruction in it, `/* JmpTrue ... */`, or `// unstructured

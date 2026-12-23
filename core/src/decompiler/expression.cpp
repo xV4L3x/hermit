@@ -604,6 +604,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     }
 
     // ---- Property access by string (GetById*/PutById*) ----
+    if (annot && !annot->globalName.empty()) return reg(0) + " = " + annot->globalName + ";";
     if (isGetById(mn) && op.size() >= 4)
         return reg(0) + " = " + propAccess(reg(1), strAt(ctx, op[3].u32)) + ";";
 

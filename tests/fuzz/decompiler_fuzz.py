@@ -42,7 +42,7 @@ TIMEOUT = 20    # seconds per VM run
 # The one for calling something that isn't a function depends on how the call is
 # written: `new f(...a)`, Reflect.apply, Reflect.construct, f.call(o).
 PRELUDE = r"""
-var steps = 0;
+var steps = 0, shared = 0;
 function tick() { if (++steps > 25) throw new Error('fuel'); }
 function same(s) {
   s = s.replace(/ \(native stack depth\)/g, '').replace(/Cannot convert (null|undefined) value to object|target is not an object/g, 'NOT-AN-OBJECT');
@@ -249,6 +249,8 @@ class Generator:
             if depth < 3 and rnd.random() < .35:
                 return self.guarded_yield(names, depth, i)
             return f"{self.target(names)} = {self.suspend(names)};"
+        if rnd.random() < .06:
+            return self.read_then_change(names, i)
         if self.classes and depth < 3 and rnd.random() < .12:
             return self.class_(names, depth, i)
         k = rnd.random()
@@ -290,6 +292,16 @@ class Generator:
         if k < .96:
             return f"o2[{self.expr(names)}] = {self.expr(names)};"
         return "log.push(J(this === undefined), J(o.m(1)));"
+
+    def read_then_change(self, names, i):
+        """A global or a property used after having been read and then replaced."""
+        rnd = self.rnd
+        place = rnd.choice(["globalThis.shared", "shared", "o2.q", "globalThis.shared"])
+        old, new = self.expr(names), self.expr(names)
+        if rnd.random() < .4:
+            return (f"{place} = function (x) {{ return [{old}, x]; }}; var q{i} = {place}; {place} = function () {{ return {new}; }}; "
+                    f"log.push(J(q{i}({place}(1)))); {place} = 0;")
+        return f"{place} = {old}; var q{i} = {place}; {place} = {new}; log.push(J([q{i}, {place}])); {place} = q{i};"
 
     def closure(self, names, depth, i):
         rnd = self.rnd

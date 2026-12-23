@@ -316,7 +316,9 @@ def test_construct(version, name, opt, tmp_path, request):
 
     def run(code):
         path = tmp_path / "run.js"
-        path.write_text(code + "\n;(function () { var show = function (x) { print(JSON.stringify(x)); };"
+        # Globals for the bytecode, which reads them as globalThis.f.
+        path.write_text(code + "\nglobalThis.f = f; if (typeof run === 'function') globalThis.run = run;"
+                        "\n;(function () { var show = function (x) { print(JSON.stringify(x)); };"
                         f" try {{ var r = f({arguments}); if (r && r.then) r.then(show, function (e) {{ print('rejected ' + e); }});"
                         " else show(r); } catch (e) { print('threw ' + e); } })();\n")
         r = subprocess.run([exe, "-O0", "-w", path], capture_output=True, text=True, timeout=5)

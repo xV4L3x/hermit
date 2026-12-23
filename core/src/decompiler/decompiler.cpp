@@ -30,7 +30,7 @@ namespace {
 // Register names: rN by default. A register loaded from a parameter takes the
 // parameter's name (`this` / param_N) when the two can be treated as one variable.
 std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector<Instruction>& instrs,
-                                       bool entryIsLoop, bool readsArguments) {
+                                       bool entryIsLoop, bool readsArguments, bool isFactory) {
     uint32_t maxReg = fi.frameSize;
     for (const auto& instr : instrs)
         for (const auto& op : instr.operands)
@@ -52,6 +52,7 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
 
     // In sloppy code `arguments` follows assignments to the parameters, which it
     // never does in Hermes: with `arguments` in use no parameter is reassigned.
+    // Nor are the ones of a Metro factory, whose names also stand for their values.
     const bool usesArguments = readsArguments || std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
         return i.mnemonic.rfind("GetArguments", 0) == 0 || i.mnemonic.rfind("ReifyArguments", 0) == 0 ||
                i.mnemonic.rfind("CreateGenerator", 0) == 0;
@@ -59,7 +60,7 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
 
     std::set<uint32_t> named;
     std::vector<bool> written(maxReg, false);
-    bool prologue = !entryIsLoop && !usesArguments;
+    bool prologue = !entryIsLoop && !usesArguments && !isFactory;
     for (const auto& instr : instrs) {
         if (const auto index = loadedParam(instr)) {
             const uint32_t dest = instr.operands[0].u32;
@@ -100,6 +101,9 @@ struct NestedScopes {
                 if (a.resolved) slots.insert({a.env, a.slot});
         }
         for (const auto& [env, slot] : slots) uses[debugName(env, slot)]++;
+        for (const auto& i : self.disasm(self.header().globalCodeIndex))
+            if (i.mnemonic == "DeclareGlobalVar" && !i.operands.empty() && i.operands[0].u32 < self.strings_wtf8().size())
+                globalVars.insert(self.strings_wtf8()[i.operands[0].u32]);
     }
 
     EnvKey actual(EnvKey env) const {
@@ -137,6 +141,18 @@ struct NestedScopes {
             if (here) out += (out.empty() ? "" : ", ") + name(env, slot);
         }
         return out;
+    }
+
+    // Whether `name`, written in the code, may be something else than the global: a
+    // variable of the output, or a word that not every function can use.
+    bool hidesGlobal(const std::string& n) const {
+        static const std::unordered_set<std::string> TAKEN = {
+            "arguments", "caught", "e", "global", "require", "importDefault", "importAll", "module", "exports",
+            "dependencyMap", "let", "static", "yield", "await", "implements", "interface", "package", "private",
+            "protected", "public"};
+        const bool numbered = n.size() > 1 && (n[0] == 'r' || n[0] == 'f' || n[0] == 'L') && isAsciiDigit(n[1]);
+        return !isValidIdentifier(n) || TAKEN.count(n) || numbered || n.rfind("param_", 0) == 0 ||
+               uses.count(n) || globalVars.count(n);
     }
 
     // Whether to write the closure in place. Not a function that (in a malformed
@@ -185,6 +201,7 @@ private:
     std::set<std::pair<EnvKey, uint32_t>> slots;  // every slot the tree reads or writes
     std::set<std::pair<EnvKey, uint32_t>> used;   // the ones written so far
     std::map<std::string, uint32_t> uses;
+    std::set<std::string> globalVars;  // written as `var` in the global function
 };
 
 // `var r0, r1, ...;` for the registers the body mentions.
@@ -429,7 +446,33 @@ bool inexact(const std::string& name) { return name.find("\xEF\xBF\xBD") != std:
 // The names of values and environment slots, as seen from one function.
 class ValueNames {
 public:
-    explicit ValueNames(const FunctionCode& code) : code_(code) {}
+    explicit ValueNames(const FunctionCode& code) : code_(code) {
+        for (const auto& i : code.original) {
+            const bool store = i.mnemonic.rfind("Put", 0) == 0 || i.mnemonic.rfind("TryPut", 0) == 0 ||
+                               i.mnemonic.rfind("Del", 0) == 0 || i.mnemonic.rfind("Define", 0) == 0;
+            for (const auto& op : i.operands) {
+                if (op.type == Operand::Type::Addr8 || op.type == Operand::Type::Addr32)
+                    jumpsBack_ |= op.i32 <= 0;
+                if (op.type != Operand::Type::StringID || op.u32 >= code.self.strings_wtf8().size()) continue;
+                const std::string& name = code.self.strings_wtf8()[op.u32];
+                if (store) lastStore_[name] = i.offset;
+                else firstRead_.emplace(name, i.offset);
+            }
+        }
+    }
+
+    // Text that can be written instead of a register holding `v`, or "". Reading a
+    // property or a global again may give another value, or run a getter twice: the
+    // code to run (nested) never does it, the code to read does unless this very
+    // function may change the property after having read it.
+    std::string inPlaceOf(const AbstractValue& v) {
+        using K = AbstractValue::Kind;
+        if (code_.nest)
+            return v.kind == K::FactoryParam || v.kind == K::GlobalObject || v.kind == K::DepIndex ? value(v) : "";
+        for (const AbstractValue* p = &v; p; p = p->base.get())
+            if ((p->kind == K::Prop || p->kind == K::Global) && changesAfterReading(p->name)) return "";
+        return value(v);
+    }
 
     // Name of a value that is an entity worth naming; "" for constants,
     // object literals and anything unknown (the register stays rN).
@@ -481,6 +524,13 @@ public:
     }
 
 private:
+    bool changesAfterReading(const std::string& name) const {
+        const auto store = lastStore_.find(name);
+        if (store == lastStore_.end()) return false;
+        const auto read = firstRead_.find(name);
+        return jumpsBack_ || (read != firstRead_.end() && read->second < store->second);
+    }
+
     bool isES(uint32_t m) {
         auto it = esModule_.find(m);
         if (it == esModule_.end()) it = esModule_.emplace(m, code_.self.module_exports(m).esModule).first;
@@ -489,6 +539,8 @@ private:
 
     const FunctionCode& code_;
     std::map<uint32_t, bool> esModule_;
+    std::map<std::string, uint32_t> lastStore_, firstRead_;  // property -> offset
+    bool jumpsBack_ = false;
     std::map<uint32_t, std::vector<std::string>> debugNames_;  // owner -> scope variables
 };
 
@@ -511,7 +563,7 @@ void annotateValues(const FunctionCode& code, ValueNames& names, Annotations& an
         an.operandNames.resize(iv.operands.size());
         for (size_t k = 0; k < iv.operands.size(); ++k)
             if (iv.operands[k] && !(k == 0 && writesOp0))
-                an.operandNames[k] = names.value(*iv.operands[k]);
+                an.operandNames[k] = names.inPlaceOf(*iv.operands[k]);
         const std::string& mn = instr.mnemonic;
         if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
             iv.operands[1] && iv.operands[1]->kind == K::String &&
@@ -528,9 +580,12 @@ void annotateValues(const FunctionCode& code, ValueNames& names, Annotations& an
             if (callee && callee->kind == K::FactoryParam && callee->index == 2 &&
                 iv.result && iv.result->kind == K::Module)
                 an.comment = names.value(*iv.result);
+            // Not written in place of the register, but good to know.
+            else if (code.nest && callee && callee->kind != K::FactoryParam && !an.methodId)
+                an.comment = commentText(names.value(*callee));
         }
         if (isEnvLoad(mn) && iv.result)
-            an.loadValue = names.value(*iv.result);
+            (code.nest ? an.comment : an.loadValue) = code.nest ? commentText(names.value(*iv.result)) : names.value(*iv.result);
     }
 }
 
@@ -572,6 +627,12 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
 
     const std::set<EnvKey> unread = unreadEnvironments(code);
     if (code.nest) code.nest->unread.insert(unread.begin(), unread.end());
+    if (code.nest)
+        for (const auto& i : code.original)
+            if (i.mnemonic.rfind("TryGetById", 0) == 0 && i.operands.size() >= 4 &&
+                i.operands[3].u32 < self.strings_wtf8().size() &&
+                !code.nest->hidesGlobal(self.strings_wtf8()[i.operands[3].u32]))
+                annots[i.offset].globalName = self.strings_wtf8()[i.operands[3].u32];
     for (const auto& a : self.env_accesses(code.index)) {
         if (a.resolved && unread.count(a.env)) annots[a.offset].drop = true;
         else annots[a.offset].slotName = names.slot(a);
@@ -680,12 +741,12 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
                calledBuiltin(i, format) == "HermesBuiltin.applyArguments";
     });
 
-    auto regNames = buildRegNames(fi, instrs, !cfgData.blocks.empty() &&
-                                              cfgData.blocks[cfgData.entryId].isLoopHeader, copiesArguments);
-
     // A Metro factory's parameters are (global, require, importDefault,
     // importAll, module, exports, dependencyMap).
     const bool isFactory = self.factory_module(functionIndex).has_value();
+    auto regNames = buildRegNames(fi, instrs, !cfgData.blocks.empty() &&
+                                              cfgData.blocks[cfgData.entryId].isLoopHeader, copiesArguments, isFactory);
+
     auto paramName = [&](uint32_t jsIndex) -> std::string {  // 0-based JS parameter
         if (isFactory && jsIndex + 1 < 8) return kFactoryParamNames[jsIndex + 1];
         return "param_" + std::to_string(jsIndex);
