@@ -218,7 +218,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                         startsWith(mn, "CreateDerivedClass"))
                 sideEffect = i + 1;
 
-            const bool copy = (mn == "Mov" || mn == "MovLong") && ops.size() >= 2;
+            const bool copy = isMove(mn) && ops.size() >= 2;
             const uint32_t copied = copy ? valueOf(ops[1].u32) : 0;
             for (uint32_t r : writtenRegisters(instr)) {
                 if (copy) { held[r] = copied; continue; }
@@ -269,7 +269,7 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
         std::optional<uint32_t> v;
         if (isLiteral(instr.mnemonic)) {
             v = instr.offset;
-        } else if ((instr.mnemonic == "Mov" || instr.mnemonic == "MovLong") && instr.operands.size() >= 2) {
+        } else if (isMove(instr.mnemonic) && instr.operands.size() >= 2) {
             auto it = st.find(instr.operands[1].u32);
             if (it != st.end()) v = it->second;
         }
@@ -511,7 +511,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
                 if (!parent || parent->kind != Kind::Null) st.accessors[instr.offset].insert(std::nullopt);
             }
             held = instr.offset;
-        } else if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+        } else if (isMove(mn) && ops.size() >= 2) {
             auto it = st.holds.find(ops[1].u32);
             if (it != st.holds.end()) held = it->second;
         }
@@ -577,7 +577,7 @@ void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion*
         if (mn == "LoadConstTrue") v = TRUE_VALUE;
         else if (mn == "LoadConstFalse") v = FALSE_VALUE;
         else if (startsWith(mn, "LoadConstString") && instr.operands.size() >= 2) v = instr.operands[1].u32;
-        else if ((mn == "Mov" || mn == "MovLong") && instr.operands.size() >= 2) {
+        else if (isMove(mn) && instr.operands.size() >= 2) {
             auto it = st.find(instr.operands[1].u32);
             if (it != st.end()) v = it->second;
         }
@@ -643,7 +643,7 @@ void annotateBuiltinArgs(const CFGData& cfg, int64_t thisReg, const FormatVersio
         else if (instr.mnemonic == "LoadConstUInt8" && ops.size() >= 2) v = ops[1].u32;
         else if (instr.mnemonic == "LoadConstInt" && ops.size() >= 2 && ops[1].i32 >= 0)
             v = ops[1].i32;
-        else if ((instr.mnemonic == "Mov" || instr.mnemonic == "MovLong") && ops.size() >= 2) {
+        else if (isMove(instr.mnemonic) && ops.size() >= 2) {
             auto it = st.find(ops[1].u32);
             if (it != st.end()) v = it->second;
         }
@@ -831,7 +831,7 @@ private:
 
             for (uint32_t r : reads(instr)) uses_.push_back({valueOf(r), at});
 
-            if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+            if (isMove(mn) && ops.size() >= 2) {
                 const uint32_t v = valueOf(ops[1].u32);
                 for (auto& [value, lit] : literals_)
                     if (value == v || (lit.spreadDone && lit.length == v)) lit.own.push_back(at);

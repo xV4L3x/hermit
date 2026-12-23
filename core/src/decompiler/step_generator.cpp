@@ -25,7 +25,6 @@ struct GiveUp {};
 
 bool isLong(const std::string& mn) { return mn.size() > 4 && mn.compare(mn.size() - 4, 4, "Long") == 0; }
 std::string shortName(const std::string& mn) { return isLong(mn) ? mn.substr(0, mn.size() - 4) : mn; }
-bool isMove(const std::string& mn) { return mn == "Mov" || mn == "MovLong"; }
 
 std::optional<int64_t> loadedInteger(const Instruction& i) {
     if (i.mnemonic == "LoadConstZero") return 0;

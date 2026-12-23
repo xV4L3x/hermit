@@ -15,6 +15,8 @@
 
 namespace hbc {
 
+inline bool isMove(const std::string& mn) { return mn == "Mov" || mn == "MovLong"; }
+
 inline bool isPlainClosure(const std::string& mn) {
     return mn == "CreateClosure" || mn == "CreateClosureLongIndex";
 }

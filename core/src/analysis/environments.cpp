@@ -117,7 +117,7 @@ void applyEnv(const Instruction& instr, EnvState& st) {
     } else if ((isClosureCreation(mn) || isClassCreation(mn)) && ops.size() > capturedEnvOperand(mn)) {
         auto it = st.find(ops[capturedEnvOperand(mn)].u32);
         if (it != st.end() && !it->second.ofClosure) { v = it->second; v->markClosure(true); }
-    } else if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+    } else if (isMove(mn) && ops.size() >= 2) {
         auto it = st.find(ops[1].u32);
         if (it != st.end()) v = it->second;
     }

@@ -160,7 +160,7 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
     const std::string& mn = instr.mnemonic;
     auto r = [&](size_t i) { return i < ops.size() ? findValue(st, ops[i]) : nullptr; };
 
-    if (mn == "Mov" || mn == "MovLong") return copyOf(r(1));
+    if (isMove(mn)) return copyOf(r(1));
     if (mn == "GetGlobalObject") return make(VKind::GlobalObject);
     if (mn == "LoadConstZero") return makeNum(0);
     if (mn == "LoadConstUInt8" && ops.size() >= 2) return makeNum(ops[1].u32);
@@ -397,7 +397,7 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                     const V* v = findValue(st, ops[k]);
                     if (!v || v->kind != VKind::Closure) continue;
                     const bool benign = (isCall && k == 1) ||
-                                        ((mn == "Mov" || mn == "MovLong") && k == 1) ||
+                                        (isMove(mn) && k == 1) ||
                                         (mn.find("ToEnvironment") != std::string::npos && k == 2);
                     if (!benign) run.escapes.push_back(v->index);
                 }

@@ -401,7 +401,7 @@ MetroModules computeModules(const HBCFile& self) {
                 }
                 if (!v.idsKnown) v.ids.clear();
             }
-        } else if ((mn == "Mov" || mn == "MovLong") && ops.size() >= 2) {
+        } else if (isMove(mn) && ops.size() >= 2) {
             if (const RegValue* src = get(ops[1])) v = *src;
         }
 

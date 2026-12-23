@@ -69,21 +69,18 @@ static bool isValidIdentifier(const std::string& s) {
     return isIdentifierName(s) && !RESERVED.count(s);
 }
 
-// Name of a referenced function (CreateClosure* / CallDirect*). Anonymous
-// functions and names that aren't valid JS identifiers (Metro/Babel labels
-// like "?anon_0_foo" or "get Networking", seen on ridemovi.hbc) become func_N.
-static std::string functionRefName(const std::vector<FunctionInfo>& functions, uint32_t idx);
-
-static std::string funcRefName(const DecompileContext& ctx, uint32_t idx) {
-    return functionRefName(ctx.functions, idx);
+// The parser names a function without a name anonymous_func_N.
+static bool isAnonymous(const FunctionInfo& fi) {
+    return fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0;
 }
 
+// Name of a function, in its header and where it is referenced. Anonymous
+// functions and names that aren't valid JS identifiers (Metro/Babel labels
+// like "?anon_0_foo" or "get Networking", seen on ridemovi.hbc) become func_N.
 static std::string functionRefName(const std::vector<FunctionInfo>& functions, uint32_t idx) {
     if (idx >= functions.size()) return "func_" + std::to_string(idx);
-    const std::string& name = functions[idx].name;
-    if (name.rfind("anonymous_func_", 0) == 0 || !isValidIdentifier(name))
-        return "func_" + std::to_string(idx);
-    return name;
+    const FunctionInfo& fi = functions[idx];
+    return isAnonymous(fi) || !isValidIdentifier(fi.name) ? "func_" + std::to_string(idx) : fi.name;
 }
 
 // The code unit of the unpaired surrogate at s[i] (3 bytes, WTF-8), or 0.
@@ -519,7 +516,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     if (mn == "ThrowIfEmpty" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
 
     // ---- Mov ----
-    if ((mn == "Mov" || mn == "MovLong") && op.size() >= 2)
+    if (isMove(mn) && op.size() >= 2)
         return reg(0) + " = " + reg(1) + ";";
 
     // ---- Constants ----
@@ -625,10 +622,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     }
 
     // ---- Property access by string (GetById*/PutById*) ----
-    static const std::unordered_set<std::string> GET_BY_ID = {
-        "GetByIdShort", "GetById", "GetByIdLong", "TryGetById", "TryGetByIdLong",
-    };
-    if (GET_BY_ID.count(mn) && op.size() >= 4)
+    if (isGetById(mn) && op.size() >= 4)
         return reg(0) + " = " + propAccess(reg(1), strAt(ctx, op[3].u32)) + ";";
 
     static const std::unordered_set<std::string> PUT_BY_ID = {
@@ -701,7 +695,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         const uint32_t made = op[createdFunctionOperand(mn)].u32;
         const std::string text = ctx.closureText ? ctx.closureText(instr, made) : "";
         // The class goes last in the VM too, when it is the same register.
-        return reg(0) + " = " + (text.empty() ? funcRefName(ctx, made) : text) + ";" +
+        return reg(0) + " = " + (text.empty() ? functionRefName(ctx.functions, made) : text) + ";" +
                (op[0].u32 == op[1].u32 ? "" : " " + regName(ctx, op[1].u32) + " = " + reg(0) + ".prototype;");
     }
 
@@ -761,7 +755,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         if (mn == "CallWithNewTarget" && ctx.inDerivedConstructor) return reg(0) + " = super(" + list + ");";
         if (mn == "CallWithNewTarget")
             return reg(0) + " = Reflect.construct(" + reg(1) + ", [" + list + "], " + reg(2) + ");";
-        const std::string callee = mn.rfind("CallDirect", 0) == 0 ? funcRefName(ctx, op[2].u32) : reg(1);
+        const std::string callee = mn.rfind("CallDirect", 0) == 0 ? functionRefName(ctx.functions, op[2].u32) : reg(1);
         return reg(0) + " = " + (known ? call(callee, args) : callee + "(" + list + ")") + ";";
     }
     if (mn == "GetBuiltinClosure" && op.size() >= 2) {
@@ -770,13 +764,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
     }
 
     // ---- Closures ----
-    static const std::unordered_set<std::string> CREATE_CLOSURE = {
-        "CreateClosure", "CreateClosureLongIndex",
-        "CreateGeneratorClosure", "CreateGeneratorClosureLongIndex",
-        "CreateAsyncClosure", "CreateAsyncClosureLongIndex",
-        "CreateGenerator", "CreateGeneratorLongIndex",
-    };
-    if (CREATE_CLOSURE.count(mn) && op.size() >= 3 && ctx.closureText) {
+    if (isClosureOrGenerator(mn) && op.size() >= 3 && ctx.closureText) {
         const std::string text = ctx.closureText(instr, op[2].u32);
         // CreateGenerator makes the generator object itself, with this call's
         // `this` and arguments.
@@ -790,8 +778,8 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         if (makesGenerator) return reg(0) + " = (" + text + ").apply(this, arguments);";
         if (!text.empty()) return reg(0) + " = " + text + ";";
     }
-    if (CREATE_CLOSURE.count(mn) && op.size() >= 3)
-        return reg(0) + " = " + funcRefName(ctx, op[2].u32) + ";";
+    if (isClosureOrGenerator(mn) && op.size() >= 3)
+        return reg(0) + " = " + functionRefName(ctx.functions, op[2].u32) + ";";
 
     if (mn == "CreateThis" && op.size() >= 2)
         return reg(0) + " = Object.create(" + reg(1) + ");";
@@ -2266,8 +2254,7 @@ private:
             if (emitted_[b] > before) continue;
             for (const Instruction* i : nodes_[b].ins)
                 for (const auto& op : i->operands)
-                    if ((op.type == Operand::Type::Reg8 || op.type == Operand::Type::Reg32) &&
-                        op.u32 == reg) return true;
+                    if (isRegisterOperand(op) && op.u32 == reg) return true;
         }
         return false;
     }
@@ -2522,9 +2509,7 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
     uint32_t maxReg = fi.frameSize;
     for (const auto& instr : instrs)
         for (const auto& op : instr.operands)
-            if ((op.type == Operand::Type::Reg8 || op.type == Operand::Type::Reg32) &&
-                op.u32 + 1 > maxReg)
-                maxReg = op.u32 + 1;
+            if (isRegisterOperand(op) && op.u32 + 1 > maxReg) maxReg = op.u32 + 1;
 
     std::vector<std::string> regNames(maxReg);
     for (uint32_t i = 0; i < maxReg; i++) regNames[i] = "r" + std::to_string(i);
@@ -2565,23 +2550,8 @@ std::vector<std::string> buildRegNames(const FunctionInfo& fi, const std::vector
     return regNames;
 }
 
-// Name for a function in its own header: anonymous or non-identifier names become func_N.
-std::string headerName(const FunctionInfo& fi, uint32_t functionIndex) {
-    if (fi.name.rfind("anonymous_func_", 0) == 0 || !isValidIdentifier(fi.name))
-        return "func_" + std::to_string(functionIndex);
-    return fi.name;
-}
-
-} // namespace
-
-namespace {
-
 const char* const kFactoryParamNames[] = {"this", "global", "require", "importDefault",
                                           "importAll", "module", "exports", "dependencyMap"};
-
-} // namespace
-
-namespace {
 
 // decompile(nested): the function tree under one root, each closure written as a
 // function expression where it is created, so that captured variables are shared
@@ -2750,7 +2720,7 @@ std::string functionExpression(const FunctionInfo& fi, const std::string& params
     // `new` refuses an async function by itself.
     const bool constructs = !fi.prohibitConstruct || keyword != "function";
     const std::string arrow = "(" + params + ") => " + rest.substr(params.size() + 3);
-    if (fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0) {
+    if (isAnonymous(fi)) {
         // Not a plain `r1 = function...`, which would be named "r1".
         if (constructs) return "(0, " + keyword + rest + ")";
         if (!ownThis) return "(0, " + arrow + ")";
@@ -2772,7 +2742,7 @@ std::string classExpression(const FunctionInfo& fi, const std::string& heritage,
     std::string constructor = "\n  constructor";
     for (char c : rest) { constructor += c; if (c == '\n') constructor += "  "; }
     const std::string text = heritage + " {" + constructor + "\n}";
-    if (fi.name.empty() || fi.name.rfind("anonymous_func_", 0) == 0) return "(0, class" + text + ")";
+    if (isAnonymous(fi)) return "(0, class" + text + ")";
     // Class code is strict, where more names are reserved.
     static const std::unordered_set<std::string> RESERVED = {
         "eval", "arguments", "let", "static", "yield", "await", "implements", "interface", "package",
@@ -3262,7 +3232,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const auto module = self.factory_module(shownIndex);
     const int32_t moduleId = module ? static_cast<int32_t>(*module) : -1;
 
-    const std::string name = headerName(shown, shownIndex);
+    const std::string name = functionRefName(funcs, shownIndex);
 
     std::ostringstream out;
     out << "// func[" << shownIndex << "] " << commentText(shown.name) << " \xe2\x80\x94 decompiled by hermit\n";
