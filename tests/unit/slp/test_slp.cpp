@@ -11,8 +11,6 @@
 
 #include "util/slp.h"
 
-#include <cstdint>
-#include <cstring>
 #include <initializer_list>
 #include <string>
 

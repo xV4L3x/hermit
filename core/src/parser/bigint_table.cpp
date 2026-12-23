@@ -1,6 +1,5 @@
 #include "parser/bigint_table.h"
 
-#include <algorithm>
 #include <cstring>
 
 namespace hbc {

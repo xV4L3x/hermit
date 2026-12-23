@@ -630,7 +630,7 @@ struct InvalidMagicError : std::runtime_error {
     InvalidMagicError() : std::runtime_error("Not a valid HBC file (bad magic)") {}
 };
 
-// Version not in SUPPORTED_VERSIONS.
+// Version that hermit does not read (see validateHeader in parser.cpp).
 struct UnsupportedVersionError : std::runtime_error {
     explicit UnsupportedVersionError(uint32_t v)
         : std::runtime_error("Unsupported HBC version: " + std::to_string(v)) {}

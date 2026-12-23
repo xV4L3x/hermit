@@ -44,9 +44,8 @@ bool readsRegister(const Instruction& instr, uint32_t reg, int64_t thisReg) {
 
 // True if some path starting after instruction `from` of `block` reads `reg`
 // before overwriting it.
-bool mayBeRead(const CFGData& cfg, const std::map<uint32_t, const BasicBlock*>& blocks,
-               const BasicBlock& block, size_t from, uint32_t reg, int64_t thisReg) {
-    (void)cfg;
+bool mayBeRead(const std::map<uint32_t, const BasicBlock*>& blocks, const BasicBlock& block, size_t from,
+               uint32_t reg, int64_t thisReg) {
     std::set<uint32_t> seen;
     std::vector<std::pair<const BasicBlock*, size_t>> work{{&block, from}};
     while (!work.empty()) {
@@ -97,7 +96,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                 static_cast<int64_t>(in.operands[0].u32) != thisReg) return;
             dead.push_back(&in);
         }
-        if (dead.size() > 1 && mayBeRead(cfg, blocks, bb, end, static_cast<uint32_t>(thisReg), thisReg)) return;
+        if (dead.size() > 1 && mayBeRead(blocks, bb, end, static_cast<uint32_t>(thisReg), thisReg)) return;
         for (const Instruction* d : dead) annots[d->offset].drop = true;
     };
 
@@ -117,7 +116,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
         for (const auto& h : handlers)
             for (uint32_t bound : {h.start, h.end})
                 if (bound > method.source->offset && bound <= call.offset) return false;
-        return call.operands[0].u32 == reg || !mayBeRead(cfg, blocks, bb, at + 1, reg, thisReg);
+        return call.operands[0].u32 == reg || !mayBeRead(blocks, bb, at + 1, reg, thisReg);
     };
 
     for (const auto& bb : cfg.blocks) {
@@ -157,7 +156,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                         const Value created = values[self];
                         const uint32_t reg = created.source->operands[0].u32;
                         if (reg != ops[0].u32 && valueOf(reg) == self &&
-                            !mayBeRead(cfg, blocks, bb, i + 1, ops[0].u32, thisReg)) {
+                            !mayBeRead(blocks, bb, i + 1, ops[0].u32, thisReg)) {
                             annots[instr.offset].newInto = reg;
                             dropThis(bb, created, &instr, i + 1, reg);
                         }
@@ -188,7 +187,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
                 if (made.kind == Value::Constructed && made.base == self) {
                     annots[instr.offset].selectsNew = true;
                     if (ops[1].u32 == ops[0].u32 ||
-                        !mayBeRead(cfg, blocks, bb, i + 1, ops[1].u32, thisReg))
+                        !mayBeRead(blocks, bb, i + 1, ops[1].u32, thisReg))
                         dropThis(bb, values[self], made.source, i, ops[1].u32);
                 }
             } else if (mn == "LoadConstUndefined") {
@@ -756,7 +755,7 @@ private:
     std::vector<uint32_t> liveHolders(uint32_t value, size_t at, uint32_t dest) const {
         std::vector<uint32_t> out;
         for (const auto& [reg, v] : held_)
-            if (v == value && reg != dest && mayBeRead(cfg_, blocks_, *bb_, at + 1, reg, thisReg_))
+            if (v == value && reg != dest && mayBeRead(blocks_, *bb_, at + 1, reg, thisReg_))
                 out.push_back(reg);
         return out;
     }

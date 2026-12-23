@@ -3,9 +3,6 @@
 
 #include "hbc/hbc.h"
 #include "analysis/analysis.h"
-#include "hbc/format_v94.h"
-#include "hbc/format_v95.h"
-#include "hbc/format_v96.h"
 #include "hbc/format_v98.h"
 #include "hbc/format_version.h"
 
@@ -101,19 +98,18 @@ static const HBCFileHeader* validateHeader(const void* data, size_t size) {
 
     uint32_t ver{};
     std::memcpy(&ver, static_cast<const uint8_t*>(data) + 8, sizeof(ver));
-    const HBCFileHeader* hdr;
     switch (ver) {
         // v98/v99's tail header words are shifted; the shared struct still reads
         // the common fields (<= 0x58), and the format module reads the shifted
         // ones. v99 has the same 128-byte header layout as v98.
         case 99:
-        case 98: hdr = reinterpret_cast<const HBCFileHeader*>(data); break;
-        case 96: hdr = reinterpret_cast<const HBCFileHeader_v96*>(data); break;
-        case 95: hdr = reinterpret_cast<const HBCFileHeader_v95*>(data); break;
-        case 94: hdr = reinterpret_cast<const HBCFileHeader_v94*>(data); break;
+        case 98:
+        case 96:
+        case 95:
+        case 94: break;
         default: throw UnsupportedVersionError{ver};
     }
-    
+    const auto* hdr = reinterpret_cast<const HBCFileHeader*>(data);
     validateStringSectionLayout(*hdr, size);
     return hdr;
 }

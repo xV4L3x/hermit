@@ -1,33 +1,14 @@
 // On-disk HBC structures. Layout is identical across v94, v95 and v96, so a
-// single set of structs covers all supported versions; per-version differences
-// live only in the opcode tables (see format/opcodes_vNN.cpp).
+// single set of structs covers them; they differ only in the opcode tables (see
+// format/opcodes_vNN.cpp). v98 and later have their own structs in format_v98.h.
 #pragma once
 
-#include <array>
 #include <cstdint>
 
 namespace hbc {
 
 // Little-endian bytes on disk: C6 1F BC 03 C1 03 19 1F.
 constexpr uint64_t HBC_MAGIC = 0x1F1903C103BC1FC6ULL;
-
-// v94/95/96 share this file's struct layout; v98 (Static Hermes, RN 0.84+) has
-// its own structs in format_v98.h and its own parser branches.
-constexpr std::array<uint32_t, 4> SUPPORTED_VERSIONS = {94, 95, 96, 98};
-
-// Header byte at offset 0x6C. Usage: BytecodeOptions{h.options}.bits.hasAsync
-// (bit order assumes GCC/Clang on little-endian).
-union BytecodeOptions {
-    struct Bits {
-        uint8_t staticBuiltins               : 1;
-        uint8_t cjsModulesStaticallyResolved : 1;
-        uint8_t hasAsync                     : 1;
-        uint8_t _reserved                    : 5;
-    } bits;
-    uint8_t raw;
-    explicit BytecodeOptions(uint8_t r) : raw(r) {}
-};
-static_assert(sizeof(BytecodeOptions) == 1);
 
 #pragma pack(push, 1)
 struct HBCFileHeader {            // First 128 bytes of every HBC file.
@@ -53,7 +34,7 @@ struct HBCFileHeader {            // First 128 bytes of every HBC file.
     uint32_t cjsModuleCount;      // 0x60
     uint32_t functionSourceCount; // 0x64  preserved function sources
     uint32_t debugInfoOffset;     // 0x68  absolute offset of the debug info section
-    uint8_t  options;             // 0x6C  see BytecodeOptions
+    uint8_t  options;             // 0x6C  bit 0 staticBuiltins, 1 cjsModulesStaticallyResolved, 2 hasAsync
     uint8_t  padding[19];         // 0x6D
 };
 static_assert(sizeof(HBCFileHeader) == 128);

@@ -5,7 +5,6 @@
 #include "disasm/disasm.h"
 #include "util/slp.h"
 #include "format/opcode_categories.h"
-#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>

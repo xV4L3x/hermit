@@ -13,7 +13,6 @@
 #include "test_util.h"
 
 #include <cstdint>
-#include <fstream>
 #include <string>
 #include <vector>
 

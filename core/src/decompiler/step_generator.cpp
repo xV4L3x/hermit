@@ -8,7 +8,6 @@
 #include "util/slp.h"
 
 #include <algorithm>
-#include <functional>
 #include <map>
 #include <set>
 #include <string>
