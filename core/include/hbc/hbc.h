@@ -499,7 +499,7 @@ public:
 
     ValidationMode validation_mode() const;
 
-    uint32_t version() const;  // 94, 95 or 96
+    uint32_t version() const;  // 94, 95, 96, 98 or 99
 
     // Header, referencing the mapped file.
     const HBCFileHeader& header() const;

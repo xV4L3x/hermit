@@ -29,7 +29,7 @@ BS = "\x7f"      # backspace
 
 
 def _shared_with(proj, idx):
-    """Replicates the scan in `cli.repl._edit_string` (informational, not
+    """Replicates the scan in `EditCommand._edit_string` (informational, not
     a rejection)."""
     entries = proj.hbc.string_entries()
     e = entries[idx]

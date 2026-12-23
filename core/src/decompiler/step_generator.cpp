@@ -692,9 +692,9 @@ private:
         for (const auto& bb : cfg_.blocks) {
             if (!fi_.exceptionHandlers.empty() && bb.startOffset == fi_.exceptionHandlers.front().target)
                 handler_ = bb.id;
-            // The state is the first variable read; the next case is set before it,
-            // the handler after it. The ones never read may be missing.
         }
+        // The state is the first variable read; the next case is set before it,
+        // the handler after it. The ones never read may be missing.
         std::optional<uint32_t> first;
         for (const auto& i : cfg_.blocks.at(cfg_.entryId).instructions)
             if (auto s = slotAt_.find(i.offset); s != slotAt_.end() && !first) first = s->second;

@@ -54,9 +54,8 @@ void parseExceptionHandlers(
 
         // Per-function debug offsets, read by the format module: v94-96 store
         // three uint32 { source locations, scope descriptor, textified callees },
-        // v98 the older two-uint32 form { source locations, lexical data }. The EH
-        // table above is always a multiple of 4 bytes, so `pos` is already aligned
-        // (the serializer's pad(4) is a no-op here).
+        // v98+ only the first one. The EH table above is always a multiple of 4
+        // bytes, so `pos` is already aligned (the serializer's pad(4) is a no-op here).
         if (fi.hasDebugInfo && pos + fmt->debugOffsetsSize() <= fileSize) {
             const DebugOffsetsFields d = fmt->readDebugOffsets(fileData + pos);
             fi.debugOffset            = d.debugOffset;

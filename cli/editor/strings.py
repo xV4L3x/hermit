@@ -94,7 +94,7 @@ def encode_string_commit(state: "StringEditState") -> dict:
 
 def encode_string_relocation_commit(state: "StringEditState") -> bytes | None:
     """Relocation path: the encoded bytes, or None if the value is unchanged.
-    Choosing between patch and relocation is up to `cli/repl.py._edit_string`,
+    Choosing between patch and relocation is up to `EditCommand._edit_string`,
     which knows `is_shared` and always relocates an Identifier."""
     if state.value == state.original:
         return None

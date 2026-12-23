@@ -55,7 +55,7 @@ class ArrayEditState(TextBufferMixin):
 
     An element can keep its tag (`patches`: same-size splices) or change it
     via the picker. `changed_indices` is EVERY index touched; `orig_values` is
-    the never-mutated pre-session snapshot, used by `cli.repl._edit_array` to
+    the never-mutated pre-session snapshot, used by `EditCommand._edit_array` to
     choose between `apply_array_patch` and a relocation, which re-appends the
     WHOLE site from `values` (the current state, not just the last edit).
 
@@ -111,7 +111,7 @@ class ArrayEditState(TextBufferMixin):
 
     @property
     def is_resize(self) -> bool:
-        """True for an add/remove session (decides the dispatch in `cli.repl._edit_array`)."""
+        """True for an add/remove session (decides the dispatch in `EditCommand._edit_array`)."""
         return self.pending_add or self.pending_remove
 
     def cur_value(self):

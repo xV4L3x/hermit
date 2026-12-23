@@ -88,7 +88,7 @@ def parse_def(path):
         (re.compile(r'\bDEFINE_JUMP_3\(\s*(\w+)\s*\)'), 3),
     ]
     expanded  = []
-    jump_names: set = set()   # nomi opcode (Short e Long) generati da DEFINE_JUMP_*
+    jump_names: set = set()   # opcode names (Short and Long) made by DEFINE_JUMP_*
     for line in filtered:
         # Skip #define lines (macro definitions, not invocations):
         # "#define DEFINE_JUMP_1(name) ..." becomes a single line after joining;

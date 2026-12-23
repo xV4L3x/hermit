@@ -446,7 +446,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (!step) step = foldYieldStars(self, functionIndex);
     const auto& instrs = step ? step->instrs : original;
     // Generator resume edges (SaveGenerator block -> its resume point) let the
-    // structurer reconstruct `function*`/`yield` (B23); a non-generator has no
+    // structurer reconstruct `function*`/`yield`; a non-generator has no
     // SaveGenerator, so this adds no edges there.
     const auto cfgData = step ? step->cfg
                               : buildCFG(instrs, fi.bytecodeSizeInBytes, self.version(),

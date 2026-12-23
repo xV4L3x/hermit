@@ -113,7 +113,7 @@ each binary and reading offset `0x08`:
 `HERMES_V1_VERSION_NAME` unless `RCT_HERMES_V1_ENABLED=0` (iOS);
 `hermesV1Enabled=false` in `gradle.properties` on Android. So apps built with
 RN ≤ 0.83, or 0.84–0.86 with V1 opted out, ship **96**; new apps built with the
-defaults ship **98**, which hermit does not support yet. The
+defaults ship **98**. The
 demo app `hermit-vault/` uses RN 0.86.3 with V1 disabled to stay on 96.
 
 ## How to get a `hermesc` for a target version
