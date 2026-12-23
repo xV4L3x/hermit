@@ -508,11 +508,18 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
         if (any) run.flow.push_back(std::move(iv));
         apply(instr, st, std::move(result));
     });
-    // The constant fields of the literals.
+    // The constant fields of the literals. Before v98 a field that isn't constant is
+    // null in the buffer, and an ordinary store follows: that null doesn't count, like
+    // the `void 0` that agree() ignores.
+    std::set<std::pair<ObjKey, std::string>> stored;
+    for (const auto& field : run.objectFields) stored.insert({field.object, field.name});
     for (const auto& [offset, literal] : literals)
-        for (size_t k = 0; k < literal.keys.size(); ++k)
-            if (literal.keys[k])
-                run.objectFields.push_back({ObjKey{f, offset}, *literal.keys[k], literal.values[k], std::nullopt});
+        for (size_t k = 0; k < literal.keys.size(); ++k) {
+            const auto& key = literal.keys[k];
+            const auto& value = literal.values[k];
+            if (!key || (value && value->kind == VKind::Null && stored.count({ObjKey{f, offset}, *key}))) continue;
+            run.objectFields.push_back({ObjKey{f, offset}, *key, value, std::nullopt});
+        }
     std::sort(run.flow.begin(), run.flow.end(),
               [](const InstrValues& a, const InstrValues& b) { return a.offset < b.offset; });
     return run;
