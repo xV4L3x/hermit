@@ -99,55 +99,70 @@ std::vector<LiteralStringHit> stringsInLiteral(
     return hits;
 }
 
+// Finds the string references of an instruction: StringID operands, and string
+// elements of the array/object literal buffers a New*WithBuffer points at.
+class StringRefs {
+public:
+    explicit StringRefs(const HBCFile& self)
+        : self_(self), stringCount_(self.strings().size()), shapeTable_(shapeTableBytes(self)),
+          tag6IsUndefined_(formatForVersion(self.version())->literalTag6IsUndefined()) {}
+
+    // Calls fn(stringIndex, site) for each one. `site` is made by a function, so
+    // that a caller looking for one string doesn't build the others.
+    template <typename Fn>
+    void forEach(const FunctionInfo& func, const Instruction& instr, Fn&& fn) {
+        for (const auto& op : instr.operands)
+            if (op.type == Operand::Type::StringID && op.u32 < stringCount_)
+                fn(op.u32, [&] { return XRefSite{func.index, instr.offset, instr.mnemonic}; });
+
+        LiteralSite lit;
+        if (!literalSiteFrom(self_, shapeTable_, func, instr, lit)) return;
+        auto addHits = [&](const std::string& buffer, uint32_t offset, XRefKind kind) {
+            for (const auto& h : hitsOf(buffer, offset, lit.count))
+                fn(h.stringIndex, [&] {
+                    return XRefSite{func.index, instr.offset, instr.mnemonic,
+                                    kind, h.firstElement, h.elementCount};
+                });
+        };
+        if (lit.isObject) {
+            addHits(self_.obj_key_buffer(),   lit.keyBufferIdx, XRefKind::ObjectKey);
+            addHits(self_.obj_value_buffer(), lit.bufferIdx,    XRefKind::ObjectValue);
+        } else {
+            addHits(self_.array_buffer(),     lit.bufferIdx,    XRefKind::ArrayElement);
+        }
+    }
+
+private:
+    // Sites commonly share a buffer segment (identical literals in several
+    // functions): decode each (buffer, offset, count) once.
+    const std::vector<LiteralStringHit>& hitsOf(const std::string& buffer, uint32_t offset,
+                                                uint32_t count) {
+        const auto key = std::make_tuple(&buffer, offset, count);
+        auto it = segments_.find(key);
+        if (it == segments_.end())
+            it = segments_.emplace(key, stringsInLiteral(buffer, offset, count, stringCount_,
+                                                         tag6IsUndefined_)).first;
+        return it->second;
+    }
+
+    const HBCFile&    self_;
+    const size_t      stringCount_;
+    const std::string shapeTable_;
+    const bool        tag6IsUndefined_;
+    std::map<std::tuple<const std::string*, uint32_t, uint32_t>, std::vector<LiteralStringHit>> segments_;
+};
+
 } // namespace
 
-// Reference sites of every string: StringID operands, and string elements of
-// the array/object literal buffers a New*WithBuffer instruction points at.
-// Grouped by string; only strings with at least one reference are returned, in
-// index order. Within a string, sites follow the instruction order.
+// Reference sites of every string, grouped by string; only strings with at least
+// one reference are returned, in index order. Within a string, sites follow the
+// instruction order.
 std::vector<StringXRef> computeStringXrefs(const HBCFile& self) {
     const auto& strs = self.strings();
     std::vector<std::vector<XRefSite>> sitesByString(strs.size());
-
-    // Sites commonly share a buffer segment (identical literals in several
-    // functions): decode each (buffer, offset, count) once.
-    using SegmentKey = std::tuple<const std::string*, uint32_t, uint32_t>;
-    std::map<SegmentKey, std::vector<LiteralStringHit>> segments;
-    auto hitsOf = [&](const std::string& buffer, uint32_t offset, uint32_t count)
-        -> const std::vector<LiteralStringHit>& {
-        auto key = SegmentKey{&buffer, offset, count};
-        auto it = segments.find(key);
-        if (it == segments.end())
-            it = segments.emplace(key, stringsInLiteral(
-                buffer, offset, count, strs.size(),
-                formatForVersion(self.version())->literalTag6IsUndefined())).first;
-        return it->second;
-    };
-    auto addLiteralSites = [&](const LiteralSite& lit, XRefKind kind,
-                               const std::vector<LiteralStringHit>& hits) {
-        for (const auto& h : hits)
-            sitesByString[h.stringIndex].push_back(
-                {lit.functionIndex, lit.instructionOffset, lit.mnemonic,
-                 kind, h.firstElement, h.elementCount});
-    };
-
-    const std::string shapeTable = shapeTableBytes(self);
+    StringRefs refs(self);
     forEachInstruction(self, [&](const FunctionInfo& func, const Instruction& instr) {
-        for (const auto& op : instr.operands)
-            if (op.type == Operand::Type::StringID && op.u32 < strs.size())
-                sitesByString[op.u32].push_back({func.index, instr.offset, instr.mnemonic});
-
-        LiteralSite lit;
-        if (!literalSiteFrom(self, shapeTable, func, instr, lit)) return;
-        if (lit.isObject) {
-            addLiteralSites(lit, XRefKind::ObjectKey,
-                            hitsOf(self.obj_key_buffer(), lit.keyBufferIdx, lit.count));
-            addLiteralSites(lit, XRefKind::ObjectValue,
-                            hitsOf(self.obj_value_buffer(), lit.bufferIdx, lit.count));
-        } else {
-            addLiteralSites(lit, XRefKind::ArrayElement,
-                            hitsOf(self.array_buffer(), lit.bufferIdx, lit.count));
-        }
+        refs.forEach(func, instr, [&](uint32_t s, auto&& site) { sitesByString[s].push_back(site()); });
     });
 
     std::vector<StringXRef> result;
@@ -168,50 +183,16 @@ StringXRef computeStringXref(const HBCFile& self, uint32_t stringIndex) {
     result.stringValue = stringIndex < strs.size() ? strs[stringIndex] : std::string();
     if (stringIndex >= strs.size()) return result;
 
-    const std::string shapeTable = shapeTableBytes(self);
-    // Decode each literal buffer segment once (freed when the query returns).
-    std::map<std::tuple<const std::string*, uint32_t, uint32_t>, std::vector<LiteralStringHit>> segments;
-    auto hitsOf = [&](const std::string& buffer, uint32_t offset, uint32_t count)
-        -> const std::vector<LiteralStringHit>& {
-        auto key = std::make_tuple(&buffer, offset, count);
-        auto it = segments.find(key);
-        if (it == segments.end())
-            it = segments.emplace(key, stringsInLiteral(
-                buffer, offset, count, strs.size(),
-                formatForVersion(self.version())->literalTag6IsUndefined())).first;
-        return it->second;
-    };
-
-    const auto& funcs = self.functions();
+    StringRefs refs(self);
     const auto& kinds = self.stringKinds();
     const uint8_t* raw = self.raw_data();
     const uint32_t rawSize = static_cast<uint32_t>(self.raw_size());
-    for (uint32_t fidx = 0; fidx < funcs.size(); ++fidx) {
-        const FunctionInfo& func = funcs[fidx];
-        const std::vector<Instruction> instrs = disassemble(
-            raw + func.offset, func.bytecodeSizeInBytes, self.version(),
-            strs, kinds, raw, rawSize);
-        for (const auto& instr : instrs) {
-            for (const auto& op : instr.operands)
-                if (op.type == Operand::Type::StringID && op.u32 == stringIndex)
-                    result.sites.push_back({fidx, instr.offset, instr.mnemonic});
-
-            LiteralSite lit;
-            if (!literalSiteFrom(self, shapeTable, func, instr, lit)) continue;
-            auto addHits = [&](const std::string& buf, uint32_t off, XRefKind kind) {
-                for (const auto& h : hitsOf(buf, off, lit.count))
-                    if (h.stringIndex == stringIndex)
-                        result.sites.push_back({fidx, lit.instructionOffset, lit.mnemonic,
-                                                kind, h.firstElement, h.elementCount});
-            };
-            if (lit.isObject) {
-                addHits(self.obj_key_buffer(),   lit.keyBufferIdx, XRefKind::ObjectKey);
-                addHits(self.obj_value_buffer(), lit.bufferIdx,    XRefKind::ObjectValue);
-            } else {
-                addHits(self.array_buffer(),     lit.bufferIdx,    XRefKind::ArrayElement);
-            }
-        }
-    }
+    for (const FunctionInfo& func : self.functions())
+        for (const auto& instr : disassemble(raw + func.offset, func.bytecodeSizeInBytes,
+                                             self.version(), strs, kinds, raw, rawSize))
+            refs.forEach(func, instr, [&](uint32_t s, auto&& site) {
+                if (s == stringIndex) result.sites.push_back(site());
+            });
     return result;
 }
 
@@ -222,14 +203,6 @@ StringXRef computeStringXref(const HBCFile& self, uint32_t stringIndex) {
 std::vector<CallSite> computeCallGraph(const HBCFile& self) {
     static const std::unordered_set<std::string> DIRECT_CALL = {
         "CallDirect", "CallDirectLongIndex"
-    };
-    static const std::unordered_set<std::string> STATIC_REF = {
-        "CreateClosure",              "CreateClosureLongIndex",
-        "CreateGeneratorClosure",     "CreateGeneratorClosureLongIndex",
-        "CreateAsyncClosure",         "CreateAsyncClosureLongIndex",
-        "CreateGenerator",            "CreateGeneratorLongIndex",
-        "CreateBaseClass",            "CreateBaseClassLongIndex",
-        "CreateDerivedClass",         "CreateDerivedClassLongIndex"
     };
     static const std::unordered_set<std::string> INDIRECT = {
         "Call", "Call1", "Call2", "Call3", "Call4", "CallLong",
@@ -243,7 +216,7 @@ std::vector<CallSite> computeCallGraph(const HBCFile& self) {
 
     forEachInstruction(self, [&](const FunctionInfo& func, const Instruction& instr) {
         const bool isDirect = DIRECT_CALL.count(instr.mnemonic) > 0;
-        if ((isDirect || STATIC_REF.count(instr.mnemonic)) && instr.operands.size() >= 3) {
+        if ((isDirect || createsFunction(instr.mnemonic)) && instr.operands.size() >= 3) {
             const uint32_t calleeIdx = instr.operands[createdFunctionOperand(instr.mnemonic)].u32;
             if (calleeIdx < functionCount)
                 result.push_back({func.index, calleeIdx, instr.offset, isDirect, instr.mnemonic});
