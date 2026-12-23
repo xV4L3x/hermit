@@ -207,7 +207,8 @@ std::vector<CallSite> computeCallGraph(const HBCFile& self) {
     static const std::unordered_set<std::string> INDIRECT = {
         "Call", "Call1", "Call2", "Call3", "Call4", "CallLong",
         "CallBuiltin", "CallBuiltinLong",
-        "Construct", "ConstructLong"
+        "Construct", "ConstructLong",
+        "CallWithNewTarget", "CallWithNewTargetLong", "CallRequire"  // v98+
     };
 
     const size_t functionCount = self.functions().size();
