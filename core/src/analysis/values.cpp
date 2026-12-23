@@ -11,7 +11,7 @@
 // Metro rules (inside a module only):
 //   LoadParam i in the factory                 -> FactoryParam(i)
 //   dependencyMap[k]                            -> DepIndex(k)
-//   require(DepIndex(k))                        -> Module(dependencyMap[k])
+//   require(DepIndex(k)), CallRequire id        -> Module(dependencyMap[k]), Module(id)
 //   M(Module(X)), M's module.exports being Babel's _interopRequireDefault
 //                                               -> ImportDefault(X)
 //   PutById(module, "exports", v)                -> the group's module.exports
@@ -25,6 +25,7 @@
 
 #include "analysis/analysis.h"
 #include "analysis/dataflow.h"
+#include "hbc/format_version.h"
 #include "util/slp.h"
 #include "format/opcode_categories.h"
 
@@ -34,6 +35,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 
 namespace hbc {
@@ -141,6 +143,7 @@ struct Ctx {
     const std::map<ParamKey, V>&       params;     // agreed parameter values
     const std::unordered_map<uint32_t, EnvAccess>& envAt;  // offset -> resolved access
     const std::function<bool(uint32_t)>& isInteropHelper;  // module id -> bool
+    std::string_view                   shapeTable;  // of the file, empty before v98
 };
 
 // nullptr if unknown. Valid until `st` changes.
@@ -212,12 +215,28 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
         return std::nullopt;
     }
 
+    // v98+: a constant index is part of the instruction.
+    if (mn == "GetByIndex" && ops.size() >= 3) {
+        const auto obj = r(1);
+        if (obj && obj->kind == VKind::FactoryParam && obj->index == 7)
+            return make(VKind::DepIndex, ops[2].u32);
+        return std::nullopt;
+    }
+
     if (isEnvLoad(mn)) {
         auto a = c.envAt.find(instr.offset);
         if (a == c.envAt.end() || !a->second.resolved) return std::nullopt;
         auto s = c.slots.find({a->second.env, a->second.slot});
         if (s == c.slots.end()) return std::nullopt;
         return s->second;
+    }
+
+    // v98+, only if the bundle was compiled for it: require(id) with a cache.
+    if (mn == "CallRequire" && ops.size() >= 3 && c.module) {
+        const auto callee = r(1);
+        if (callee && callee->kind == VKind::FactoryParam && callee->index == 2)
+            return make(VKind::Module, ops[2].u32);
+        return std::nullopt;
     }
 
     // Call2 dst, callee, this, arg: require(dependencyMap[k]) and the Babel
@@ -295,10 +314,65 @@ std::optional<ObjKey> objectKey(const std::optional<V>& v) {
     return ObjKey{static_cast<uint32_t>(v->number), v->index};
 }
 
+// Stores with the name in the instruction: object, value, ..., name.
 bool isPutById(const std::string& mn) {
     return mn == "PutById" || mn == "PutByIdLong" || mn == "PutNewOwnById" ||
            mn == "PutNewOwnByIdShort" || mn == "PutNewOwnByIdLong" ||
-           mn == "PutNewOwnNEById" || mn == "PutNewOwnNEByIdLong";
+           mn == "PutNewOwnNEById" || mn == "PutNewOwnNEByIdLong" ||
+           mn == "PutByIdLoose" || mn == "PutByIdLooseLong" ||
+           mn == "PutByIdStrict" || mn == "PutByIdStrictLong" ||
+           mn == "DefineOwnById" || mn == "DefineOwnByIdLong";
+}
+
+// Stores with the name in a register: object, name, value ...
+bool isPutByVal(const std::string& mn) {
+    return mn == "PutByVal" || mn == "PutByValLoose" || mn == "PutByValStrict";
+}
+// ... and object, value, name.
+bool isPutOwnByVal(const std::string& mn) { return mn == "PutOwnByVal" || mn == "DefineOwnByVal"; }
+
+bool isNewObjectWithBuffer(const std::string& mn) {
+    return mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong";
+}
+
+// The constant part of an object literal, in slot order. Keys that aren't
+// strings are nullopt, like unknown values.
+struct ObjectLiteral {
+    std::vector<std::optional<std::string>> keys;
+    std::vector<std::optional<V>>           values;
+};
+
+std::optional<ObjectLiteral> objectLiteral(const HBCFile& file, std::string_view shapeTable,
+                                           uint32_t function, const Instruction& instr) {
+    LiteralSite site;
+    if (!isNewObjectWithBuffer(instr.mnemonic) ||
+        !literalSiteFrom(file, shapeTable, file.functions()[function], instr, site)) return std::nullopt;
+    const bool tag6IsUndefined = formatForVersion(file.version())->literalTag6IsUndefined();
+    const auto keys = decodeSLP(file.obj_key_buffer(), site.keyBufferIdx, site.count, tag6IsUndefined);
+    const auto vals = decodeSLP(file.obj_value_buffer(), site.bufferIdx, site.count, tag6IsUndefined);
+    if (!keys || !vals || keys->size() != vals->size()) return std::nullopt;
+    const auto& strings = file.strings();
+    auto stringOf = [&](const SLPElement& e) -> std::optional<std::string> {
+        if (!isSLPStringTag(e.tag) || e.stringIndex >= strings.size()) return std::nullopt;
+        return strings[e.stringIndex];
+    };
+    ObjectLiteral out;
+    for (const auto& key : *keys) out.keys.push_back(stringOf(key));
+    for (const auto& e : *vals) {
+        std::optional<V> v;
+        switch (e.tag) {
+            case SLPTag::Null:      v = make(VKind::Null); break;
+            case SLPTag::Undefined: v = make(VKind::Undefined); break;
+            case SLPTag::True:      v = make(VKind::Boolean); v->number = 1; break;
+            case SLPTag::False:     v = make(VKind::Boolean); break;
+            case SLPTag::Number:    v = makeNum(e.number); break;
+            case SLPTag::Integer:   v = makeNum(e.integer); break;
+            default:
+                if (auto s = stringOf(e)) v = makeStr(VKind::String, *s);
+        }
+        out.values.push_back(std::move(v));
+    }
+    return out;
 }
 
 FunctionRun runFunction(uint32_t f, const Ctx& c) {
@@ -310,6 +384,11 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
             for (const auto& instr : bb.instructions) apply(instr, st, resultOf(instr, st, c));
         },
         intersectEqual<RegState>);
+
+    std::map<uint32_t, ObjectLiteral> literals;  // offset of the instruction -> literal
+    for (const auto& instr : c.file.disasm(f))
+        if (auto literal = objectLiteral(c.file, c.shapeTable, f, instr))
+            literals.emplace(instr.offset, std::move(*literal));
 
     replayBlocks(cfg, in, [&](const Instruction& instr, RegState& st) {
         const auto& ops = instr.operands;
@@ -342,11 +421,10 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
             storeObj = regValue(st, ops[0]);
             storeVal = regValue(st, ops[1]);
             if (ops.back().u32 < c.strings.size()) storeName = c.strings[ops.back().u32];
-        } else if ((mn == "PutByVal" || mn == "PutOwnByVal") && ops.size() >= 3) {
+        } else if ((isPutByVal(mn) || isPutOwnByVal(mn)) && ops.size() >= 3) {
             isStore = true;
             storeObj = regValue(st, ops[0]);
-            // PutOwnByVal takes the value before the key.
-            const bool own = mn == "PutOwnByVal";
+            const bool own = isPutOwnByVal(mn);
             storeVal = regValue(st, ops[own ? 1 : 2]);
             const auto key = regValue(st, ops[own ? 2 : 1]);
             if (key && key->kind == VKind::String) storeName = key->name;
@@ -360,8 +438,20 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                 run.objectFields.push_back({*k, *storeName, storeVal, std::nullopt});
             }
         }
-        // Object literal accessor: PutOwnGetterSetterByVal obj, key, getter, setter, enum
-        if (mn == "PutOwnGetterSetterByVal" && ops.size() >= 4) {
+        // v98+: the value of a literal's field that isn't constant, by position.
+        if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && ops.size() >= 3) {
+            const auto k = objectKey(regValue(st, ops[0]));
+            const auto literal = k && k->first == f ? literals.find(k->second) : literals.end();
+            const uint32_t slot = ops[2].u32;
+            if (literal != literals.end() && slot < literal->second.keys.size()) {
+                // What the buffer has there is only a placeholder.
+                auto& key = literal->second.keys[slot];
+                if (key) run.objectFields.push_back({*k, *key, regValue(st, ops[1]), std::nullopt});
+                key.reset();
+            }
+        }
+        // Object literal accessor: Put/DefineOwnGetterSetterByVal obj, key, getter, setter, enum
+        if ((mn == "PutOwnGetterSetterByVal" || mn == "DefineOwnGetterSetterByVal") && ops.size() >= 4) {
             const auto obj = regValue(st, ops[0]), key = regValue(st, ops[1]),
                        get = regValue(st, ops[2]);
             if (auto k = objectKey(obj); k && key && key->kind == VKind::String)
@@ -414,36 +504,15 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
                 }
             }
         }
-        // Constant fields of NewObjectWithBuffer literals.
-        if ((mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") && ops.size() >= 5) {
-            const auto keys = decodeSLP(c.file.obj_key_buffer(), ops[3].u32, ops[2].u32);
-            const auto vals = decodeSLP(c.file.obj_value_buffer(), ops[4].u32, ops[2].u32);
-            if (keys && vals && keys->size() == vals->size())
-                for (size_t k = 0; k < keys->size(); ++k) {
-                    const auto& key = (*keys)[k];
-                    if (!isSLPStringTag(key.tag) || key.stringIndex >= c.strings.size()) continue;
-                    const auto& e = (*vals)[k];
-                    std::optional<V> v;
-                    switch (e.tag) {
-                        case SLPTag::Null:    v = make(VKind::Null); break;
-                        case SLPTag::Undefined: v = make(VKind::Undefined); break;
-                        case SLPTag::True:    { V b = make(VKind::Boolean); b.number = 1; v = b; break; }
-                        case SLPTag::False:   v = make(VKind::Boolean); break;
-                        case SLPTag::Number:  v = makeNum(e.number); break;
-                        case SLPTag::Integer: v = makeNum(e.integer); break;
-                        default:
-                            if (isSLPStringTag(e.tag) && e.stringIndex < c.strings.size())
-                                v = makeStr(VKind::String, c.strings[e.stringIndex]);
-                    }
-                    run.objectFields.push_back({ObjKey{c.function, instr.offset},
-                                                c.strings[key.stringIndex], v, std::nullopt});
-                }
-        }
-
         std::optional<V> result = iv.result;
         if (any) run.flow.push_back(std::move(iv));
         apply(instr, st, std::move(result));
     });
+    // The constant fields of the literals.
+    for (const auto& [offset, literal] : literals)
+        for (size_t k = 0; k < literal.keys.size(); ++k)
+            if (literal.keys[k])
+                run.objectFields.push_back({ObjKey{f, offset}, *literal.keys[k], literal.values[k], std::nullopt});
     std::sort(run.flow.begin(), run.flow.end(),
               [](const InstrValues& a, const InstrValues& b) { return a.offset < b.offset; });
     return run;
@@ -461,6 +530,10 @@ bool looksLikeInteropRequireDefault(const HBCFile& file, uint32_t f) {
     bool esModule = false, defaultKey = false, newObject = false;
     for (const auto& i : instrs) {
         if (i.mnemonic == "NewObject") newObject = true;
+        if (const auto literal = objectLiteral(file, shapeTableBytes(file), f, i)) {  // v98+
+            newObject = true;
+            for (const auto& key : literal->keys) defaultKey |= key == std::optional<std::string>("default");
+        }
         for (const auto& op : i.operands)
             if (op.type == Operand::Type::StringID && op.u32 < strings.size()) {
                 if (strings[op.u32] == "__esModule" && isGetById(i.mnemonic)) esModule = true;
@@ -691,6 +764,7 @@ ValueGroup computeValueGroup(
     };
 
     const auto& strings = self.strings();
+    const std::string_view shapeTable = shapeTableBytes(self);
 
     // One pass over the group with the given slot table: the flow of every
     // function, plus the slot values the stores agree on.
@@ -710,7 +784,7 @@ ValueGroup computeValueGroup(
             static const std::unordered_map<uint32_t, EnvAccess> none;
             auto e = envAt.find(f);
             const Ctx c{self, f, strings, module, module && module->functionIndex == f, slots,
-                        params, e == envAt.end() ? none : e->second, isInteropHelper};
+                        params, e == envAt.end() ? none : e->second, isInteropHelper, shapeTable};
             FunctionRun run = runFunction(f, c);
             for (auto& [key, v] : run.stores) {
                 auto it = agreed.find(key);

@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,14 +28,12 @@ void forEachInstruction(const HBCFile& f, Fn&& fn) {
 
 } // namespace
 
-namespace {
-
 // Raw bytes of the "object shape table" section (v98 object literals reference
 // their keys through it); empty on v94-96, where it does not exist.
-std::string shapeTableBytes(const HBCFile& self) {
+std::string_view shapeTableBytes(const HBCFile& self) {
     for (const auto& s : self.section_map())
         if (s.name == std::string("object shape table"))
-            return std::string(reinterpret_cast<const char*>(self.raw_data() + s.offset), s.size);
+            return std::string_view(reinterpret_cast<const char*>(self.raw_data() + s.offset), s.size);
     return {};
 }
 
@@ -43,7 +42,7 @@ std::string shapeTableBytes(const HBCFile& self) {
 // the format module resolves (keyBufferOffset, count, valueBufferIdx) from the
 // operands and the shape table. An object's bufferIdx is its value buffer (the
 // editable one). False for any other instruction or an unusable operand list.
-bool literalSiteFrom(const HBCFile& self, const std::string& shapeTable,
+bool literalSiteFrom(const HBCFile& self, std::string_view shapeTable,
                      const FunctionInfo& func, const Instruction& instr, LiteralSite& site) {
     const bool isArr = instr.mnemonic == "NewArrayWithBuffer" ||
                        instr.mnemonic == "NewArrayWithBufferLong";
@@ -72,6 +71,8 @@ bool literalSiteFrom(const HBCFile& self, const std::string& shapeTable,
         static_cast<uint32_t>(shapeTable.size()),
         site.keyBufferIdx, site.count, site.bufferIdx);
 }
+
+namespace {
 
 // The strings referenced by one literal buffer segment: for each distinct
 // string, its first element and how many elements hold it.
@@ -147,7 +148,7 @@ private:
 
     const HBCFile&    self_;
     const size_t      stringCount_;
-    const std::string shapeTable_;
+    const std::string_view shapeTable_;
     const bool        tag6IsUndefined_;
     std::map<std::tuple<const std::string*, uint32_t, uint32_t>, std::vector<LiteralStringHit>> segments_;
 };
@@ -238,6 +239,8 @@ struct RegValue {
     uint32_t              num = 0;  // Closure: function index; Int: value
     std::vector<std::optional<uint32_t>> ids;  // Array: integer (or null) elements
     bool                  idsKnown = true;  // Array: false if another element type / not decodable
+
+    bool operator==(const RegValue&) const = default;
 };
 
 // Metro registers its runtime as `__d`/`__r`, prefixed by __METRO_GLOBAL_PREFIX__
@@ -260,79 +263,41 @@ bool isMetroGlobal(const std::string& name, const char* suffix) {
 //   ...
 //   TryGetById      rR, rG, "__r"
 //   Call2           rX, rR, this, rI2   entry point, rI2 loaded possibly far earlier
-// Operands are matched by register value, not by position: a linear abstract
-// interpretation of the global function tracks what each register holds
-// (closure, integer, integer array, global __d/__r). Any other instruction
-// clobbers the register it writes; the state is reset at every branch target and
-// exception handler, so values never flow across control-flow joins.
+// Operands are matched by register value, not by position: a dataflow over the
+// global function tracks what each register holds (closure, integer, integer
+// array, global __d/__r). Any other instruction clobbers the register it writes,
+// and nothing is known in an exception handler. A constant may be loaded once,
+// before some branches, and serve several calls: v98 does it often.
 MetroModules computeModules(const HBCFile& self) {
     MetroModules result;
     const auto& funcs   = self.functions();
     const auto& strings = self.strings();
     const auto& arrBuf  = self.array_buffer();
-    const auto& instrs  = self.disasm(self.header().globalCodeIndex);
+    const CFGData& cfg  = self.cfg(self.header().globalCodeIndex);
 
-    // Branch targets and handler starts: values are not propagated across them.
-    std::unordered_set<uint32_t> joins;
-    for (const auto& instr : instrs) {
-        for (const auto& op : instr.operands)
-            if (op.type == Operand::Type::Addr8 || op.type == Operand::Type::Addr32)
-                joins.insert(static_cast<uint32_t>(static_cast<int32_t>(instr.offset) + op.i32));
-        for (uint32_t t : instr.switchTargets) joins.insert(t);
-    }
-
-    std::unordered_map<uint32_t, RegValue> regs;
-    auto get = [&](const Operand& op) -> const RegValue* {
+    using RegState = std::map<uint32_t, RegValue>;
+    auto get = [](const RegState& regs, const Operand& op) -> const RegValue* {
         if (!isRegisterOperand(op)) return nullptr;
         auto it = regs.find(op.u32);
         return it == regs.end() ? nullptr : &it->second;
     };
-    auto is = [&](const RegValue* v, RegValue::Kind k) { return v && v->kind == k; };
+    auto is = [](const RegValue* v, RegValue::Kind k) { return v && v->kind == k; };
 
-    for (const auto& instr : instrs) {
+    auto apply = [&](const Instruction& instr, RegState& regs) {
         const std::string& mn  = instr.mnemonic;
         const auto&        ops = instr.operands;
-        if (joins.count(instr.offset) || mn == "Catch") regs.clear();
-
-        // Calls of __d / __r. Call4: dst, callee, this, a1, a2, a3.
-        if ((mn == "Call4" && ops.size() == 6) || (mn == "Call2" && ops.size() == 4) ||
-            (mn == "Call3" && ops.size() == 5)) {
-            const RegValue* callee = get(ops[1]);
-            if (is(callee, RegValue::Kind::Global)) {
-                if (mn == "Call4" && isMetroGlobal(callee->name, "__d")) {
-                    const RegValue* f  = get(ops[3]);
-                    const RegValue* id = get(ops[4]);
-                    const RegValue* dm = get(ops[5]);
-                    if (is(f, RegValue::Kind::Closure) && is(id, RegValue::Kind::Int)) {
-                        MetroModule mod;
-                        mod.functionIndex = f->num;
-                        mod.moduleId      = id->num;
-                        mod.defineOffset  = instr.offset;
-                        if (is(dm, RegValue::Kind::Array) && dm->idsKnown) {
-                            mod.dependencies = dm->ids;
-                        } else {
-                            mod.dependenciesKnown = false;
-                        }
-                        result.modules.push_back(std::move(mod));
-                    }
-                } else if (isMetroGlobal(callee->name, "__r")) {
-                    const RegValue* id = get(ops[3]);
-                    if (is(id, RegValue::Kind::Int)) result.entries.push_back(id->num);
-                }
-            }
-        }
-
+        if (mn == "Catch") regs.clear();
         // Transfer function: the modelled value of the destination is computed
         // from the operands first, then every written register is clobbered
         // and the destination gets the value (if any).
         const auto written = writtenRegisters(instr);
-        if (written.empty()) continue;
+        if (written.empty()) return;
         const uint32_t dst = written.front();
         RegValue v;  // Unknown unless modelled below
         if (mn == "GetGlobalObject") {
             v.kind = RegValue::Kind::GlobalObject;
         } else if (isGetById(mn) && ops.size() >= 4) {
-            const RegValue* obj = get(ops[1]);
+            const RegValue* obj = get(regs, ops[1]);
             // TryGetById is only emitted for global-object lookups.
             const bool onGlobal = mn.rfind("Try", 0) == 0 || is(obj, RegValue::Kind::GlobalObject);
             const uint32_t sid = ops[3].u32;
@@ -376,19 +341,53 @@ MetroModules computeModules(const HBCFile& self) {
                 if (!v.idsKnown) v.ids.clear();
             }
         } else if (isMove(mn) && ops.size() >= 2) {
-            if (const RegValue* src = get(ops[1])) v = *src;
+            if (const RegValue* src = get(regs, ops[1])) v = *src;
         }
 
         for (uint32_t r : written) regs.erase(r);
         if (v.kind != RegValue::Kind::Unknown) regs[dst] = std::move(v);
-    }
+    };
+
+    replayBlocks(cfg, forwardDataflow(cfg, RegState{}, eachInstruction(apply), intersectEqual<RegState>),
+                 [&](const Instruction& instr, RegState& regs) {
+        const std::string& mn  = instr.mnemonic;
+        const auto&        ops = instr.operands;
+        // Calls of __d / __r. Call4: dst, callee, this, a1, a2, a3.
+        if ((mn == "Call4" && ops.size() == 6) || (mn == "Call2" && ops.size() == 4) ||
+            (mn == "Call3" && ops.size() == 5)) {
+            const RegValue* callee = get(regs, ops[1]);
+            if (is(callee, RegValue::Kind::Global)) {
+                if (mn == "Call4" && isMetroGlobal(callee->name, "__d")) {
+                    const RegValue* f  = get(regs, ops[3]);
+                    const RegValue* id = get(regs, ops[4]);
+                    const RegValue* dm = get(regs, ops[5]);
+                    if (is(f, RegValue::Kind::Closure) && is(id, RegValue::Kind::Int)) {
+                        MetroModule mod;
+                        mod.functionIndex = f->num;
+                        mod.moduleId      = id->num;
+                        mod.defineOffset  = instr.offset;
+                        if (is(dm, RegValue::Kind::Array) && dm->idsKnown) {
+                            mod.dependencies = dm->ids;
+                        } else {
+                            mod.dependenciesKnown = false;
+                        }
+                        result.modules.push_back(std::move(mod));
+                    }
+                } else if (isMetroGlobal(callee->name, "__r")) {
+                    const RegValue* id = get(regs, ops[3]);
+                    if (is(id, RegValue::Kind::Int)) result.entries.push_back(id->num);
+                }
+            }
+        }
+        apply(instr, regs);
+    });
     return result;
 }
 
 // New{Array,Object}WithBuffer[Long] sites (see literalSiteFrom).
 std::vector<LiteralSite> computeLiteralSites(const HBCFile& self) {
     std::vector<LiteralSite> result;
-    const std::string shapeTable = shapeTableBytes(self);
+    const std::string_view shapeTable = shapeTableBytes(self);
     forEachInstruction(self, [&](const FunctionInfo& func, const Instruction& instr) {
         LiteralSite site;
         if (literalSiteFrom(self, shapeTable, func, instr, site)) result.push_back(std::move(site));
