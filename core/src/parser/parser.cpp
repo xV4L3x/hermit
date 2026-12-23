@@ -77,6 +77,8 @@ struct HBCFile::Impl {
     mutable std::optional<std::vector<LiteralSite>>  literalSites;
     mutable std::optional<std::string> arrayBuffer, objKeyBuffer, objValueBuffer;
 
+    const ValueGroup* valueGroup(const HBCFile& self, int64_t group);
+
     ~Impl() {
         if (fd != -1) {
             if (data != MAP_FAILED) munmap(data, size);
@@ -187,16 +189,35 @@ const std::vector<std::string>& HBCFile::strings_wtf8() const {
     return impl_->wtf8Strings ? *impl_->wtf8Strings : strings();
 }
 
+namespace {
+const Section* findSection(const std::vector<Section>& map, const char* name) {
+    for (const auto& s : map)
+        if (s.name == name) return &s;
+    return nullptr;
+}
+
+// Verbatim bytes of a section; empty if the section is absent (size 0).
+std::string sliceSectionByName(const HBCFile& f, const char* name) {
+    const auto map = f.section_map();
+    const Section* s = findSection(map, name);
+    if (!s) return {};
+    return std::string(reinterpret_cast<const char*>(f.raw_data() + s->offset), s->size);
+}
+
+uint32_t offsetOfSection(const HBCFile& f, const char* name) {
+    const auto map = f.section_map();
+    const Section* s = findSection(map, name);
+    return s ? s->offset : 0;
+}
+} // namespace
+
 const std::vector<FunctionInfo>& HBCFile::functions() const {
     if (!impl_->functions) {
         auto funcs = parseFunctionTable(raw_data(), header(), strings());
         const uint32_t fileSize = static_cast<uint32_t>(raw_size());
         parseExceptionHandlers(raw_data(), fileSize, version(), funcs);
 
-        uint32_t srcTableOffset = 0;
-        for (const auto& s : section_map())
-            if (s.name == "function source table") { srcTableOffset = s.offset; break; }
-        parseFunctionSourceTable(raw_data(), fileSize, srcTableOffset,
+        parseFunctionSourceTable(raw_data(), fileSize, offsetOfSection(*this, "function source table"),
                                  formatForVersion(version())->functionSourceCount(header()),
                                  strings(), funcs);
 
@@ -280,8 +301,7 @@ std::optional<uint32_t> HBCFile::factory_module(uint32_t functionIndex) const {
 }
 
 const std::vector<uint32_t>& HBCFile::metro_entry_modules() const {
-    if (!impl_->modules)
-        impl_->modules = computeModules(*this);
+    recover_modules();
     return impl_->modules->entries;
 }
 
@@ -333,26 +353,20 @@ std::vector<EnvSlotUse> HBCFile::env_slot_uses(const EnvKey& env, uint32_t slot)
 
 // Value analysis of one group, memoized. nullptr while that group is being
 // computed (a cycle through the interop-helper check): callers treat it as unknown.
-static const ValueGroup* valueGroup(const HBCFile& self, int64_t group,
-                                    std::optional<std::vector<int64_t>>& groupsMemo,
-                                    std::map<int64_t, std::unique_ptr<ValueGroup>>& memo,
-                                    std::set<int64_t>& inProgress) {
-    if (!groupsMemo) groupsMemo = computeFunctionGroups(self);
-    auto it = memo.find(group);
-    if (it != memo.end()) return it->second.get();
-    if (inProgress.count(group)) return nullptr;
-    inProgress.insert(group);
+const ValueGroup* HBCFile::Impl::valueGroup(const HBCFile& self, int64_t group) {
+    auto it = valueGroups.find(group);
+    if (it != valueGroups.end()) return it->second.get();
+    if (valueGroupsInProgress.count(group)) return nullptr;
+    valueGroupsInProgress.insert(group);
     auto result = std::make_unique<ValueGroup>(computeValueGroup(
-        self, group, *groupsMemo,
-        [&](int64_t g) { return valueGroup(self, g, groupsMemo, memo, inProgress); }));
-    inProgress.erase(group);
-    return (memo[group] = std::move(result)).get();
+        self, group, self.function_modules(), [&](int64_t g) { return valueGroup(self, g); }));
+    valueGroupsInProgress.erase(group);
+    return (valueGroups[group] = std::move(result)).get();
 }
 
 std::optional<uint32_t> HBCFile::function_module(uint32_t functionIndex) const {
     checkFunctionIndex(*this, functionIndex, "function_module");
-    if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
-    const int64_t g = (*impl_->functionGroups)[functionIndex];
+    const int64_t g = function_modules()[functionIndex];
     return g < 0 ? std::nullopt : std::optional<uint32_t>(static_cast<uint32_t>(g));
 }
 
@@ -364,10 +378,7 @@ const std::vector<int64_t>& HBCFile::function_modules() const {
 const std::vector<InstrValues>& HBCFile::value_flow(uint32_t functionIndex) const {
     static const std::vector<InstrValues> none;
     checkFunctionIndex(*this, functionIndex, "value_flow");
-    if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
-    const ValueGroup* g = valueGroup(*this, (*impl_->functionGroups)[functionIndex],
-                                     impl_->functionGroups, impl_->valueGroups,
-                                     impl_->valueGroupsInProgress);
+    const ValueGroup* g = impl_->valueGroup(*this, function_modules()[functionIndex]);
     if (!g) return none;
     auto it = g->flow.find(functionIndex);
     return it == g->flow.end() ? none : it->second;
@@ -378,18 +389,12 @@ ModuleExports HBCFile::module_exports(uint32_t moduleId) const {
     for (const auto& m : recover_modules())
         if (m.moduleId == moduleId) { known = true; break; }
     if (!known) return {};
-    if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
-    const ValueGroup* g = valueGroup(*this, moduleId, impl_->functionGroups, impl_->valueGroups,
-                                     impl_->valueGroupsInProgress);
+    const ValueGroup* g = impl_->valueGroup(*this, moduleId);
     return g ? g->exports : ModuleExports{};
 }
 
 AbstractValue HBCFile::resolve_value(const AbstractValue& v) const {
-    if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
-    return resolveThroughExports(v, [&](int64_t g) {
-        return valueGroup(*this, g, impl_->functionGroups, impl_->valueGroups,
-                          impl_->valueGroupsInProgress);
-    });
+    return resolveThroughExports(v, [&](int64_t g) { return impl_->valueGroup(*this, g); });
 }
 
 const std::vector<ResolvedCall>& HBCFile::resolved_calls(uint32_t functionIndex) const {
@@ -462,10 +467,7 @@ std::vector<CallerSite> HBCFile::function_callers(uint32_t functionIndex) const 
 
 std::optional<AbstractValue> HBCFile::env_slot_value(const EnvKey& env, uint32_t slot) const {
     checkFunctionIndex(*this, env.function, "env_slot_value");
-    if (!impl_->functionGroups) impl_->functionGroups = computeFunctionGroups(*this);
-    const ValueGroup* g = valueGroup(*this, (*impl_->functionGroups)[env.function],
-                                     impl_->functionGroups, impl_->valueGroups,
-                                     impl_->valueGroupsInProgress);
+    const ValueGroup* g = impl_->valueGroup(*this, function_modules()[env.function]);
     if (!g) return std::nullopt;
     auto it = g->slots.find({env, slot});
     if (it == g->slots.end()) return std::nullopt;
@@ -474,29 +476,20 @@ std::optional<AbstractValue> HBCFile::env_slot_value(const EnvKey& env, uint32_t
 
 std::vector<CJSModuleInfo> HBCFile::cjs_modules() const {
     if (!impl_->cjsModules) {
-        uint32_t sectionOffset = 0;
-        for (const auto& s : section_map())
-            if (s.name == "cjs module table") { sectionOffset = s.offset; break; }
-
         const bool staticallyResolved = (header().options >> 1) & 1;
         impl_->cjsModules = parseCJSModuleTable(
-            raw_data(), sectionOffset, formatForVersion(version())->cjsModuleCount(header()),
+            raw_data(), offsetOfSection(*this, "cjs module table"),
+            formatForVersion(version())->cjsModuleCount(header()),
             staticallyResolved, strings());
     }
     return *impl_->cjsModules;
 }
 
 const std::vector<BigIntInfo>& HBCFile::bigints() const {
-    if (!impl_->bigInts) {
-        uint32_t tableOffset = 0, storageOffset = 0;
-        for (const auto& sec : section_map()) {
-            if (sec.name == "bigint table")   tableOffset   = sec.offset;
-            if (sec.name == "bigint storage") storageOffset = sec.offset;
-        }
+    if (!impl_->bigInts)
         impl_->bigInts = parseBigIntTable(
-            raw_data(), tableOffset, header().bigIntCount,
-            storageOffset, header().bigIntStorageSize);
-    }
+            raw_data(), offsetOfSection(*this, "bigint table"), header().bigIntCount,
+            offsetOfSection(*this, "bigint storage"), header().bigIntStorageSize);
     return *impl_->bigInts;
 }
 
@@ -515,28 +508,6 @@ const std::vector<LiteralSite>& HBCFile::literal_sites() const {
         impl_->literalSites = computeLiteralSites(*this);
     return *impl_->literalSites;
 }
-
-namespace {
-const Section* findSection(const std::vector<Section>& map, const char* name) {
-    for (const auto& s : map)
-        if (s.name == name) return &s;
-    return nullptr;
-}
-
-// Verbatim bytes of a section; empty if the section is absent (size 0).
-std::string sliceSectionByName(const HBCFile& f, const char* name) {
-    const auto map = f.section_map();
-    const Section* s = findSection(map, name);
-    if (!s) return {};
-    return std::string(reinterpret_cast<const char*>(f.raw_data() + s->offset), s->size);
-}
-
-uint32_t offsetOfSection(const HBCFile& f, const char* name) {
-    const auto map = f.section_map();
-    const Section* s = findSection(map, name);
-    return s ? s->offset : 0;
-}
-} // namespace
 
 const std::string& HBCFile::array_buffer() const {
     // v98 merges the array and object-value buffers into one literal value buffer.
@@ -572,18 +543,11 @@ uint32_t HBCFile::obj_value_buffer_offset() const { return offsetOfSection(*this
 // stored in the header, so they are detected from the CreateGenerator / Await
 // opcodes the first time the function is disassembled.
 const std::vector<Instruction>& HBCFile::disasm(uint32_t functionIndex) const {
-    const auto& funcs = functions();
-
-    if (functionIndex >= funcs.size()) {
-        throw std::out_of_range(
-            "disasm: function index " + std::to_string(functionIndex) +
-            " out of range (functionCount=" + std::to_string(funcs.size()) + ")");
-    }
-
+    checkFunctionIndex(*this, functionIndex, "disasm");
     if (auto it = impl_->disasmCache.find(functionIndex); it != impl_->disasmCache.end())
         return it->second;
 
-    const FunctionInfo& fi = funcs[functionIndex];
+    const FunctionInfo& fi = functions()[functionIndex];
     auto result = disassemble(
         raw_data() + fi.offset, fi.bytecodeSizeInBytes,
         version(), strings(), stringKinds(),
@@ -603,15 +567,10 @@ const std::vector<Instruction>& HBCFile::disasm(uint32_t functionIndex) const {
 }
 
 const CFGData& HBCFile::cfg(uint32_t functionIndex) const {
-    const auto& funcs = functions();
-    if (functionIndex >= funcs.size()) {
-        throw std::out_of_range(
-            "cfg: function index " + std::to_string(functionIndex) +
-            " out of range (functionCount=" + std::to_string(funcs.size()) + ")");
-    }
+    checkFunctionIndex(*this, functionIndex, "cfg");
     if (auto it = impl_->cfgCache.find(functionIndex); it != impl_->cfgCache.end())
         return it->second;
-    const FunctionInfo& fi = funcs[functionIndex];
+    const FunctionInfo& fi = functions()[functionIndex];
     const auto& instrs = disasm(functionIndex);
     auto data = buildCFG(instrs, fi.bytecodeSizeInBytes, version(), fi.exceptionHandlers);
     return impl_->cfgCache.emplace(functionIndex, std::move(data)).first->second;

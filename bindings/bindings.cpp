@@ -15,6 +15,12 @@ py::bytes toBytes(const std::vector<uint8_t>& b) {
     return py::bytes(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
+const hbc::FormatVersion& requireFormat(uint32_t version) {
+    const hbc::FormatVersion* f = hbc::formatForVersion(version);
+    if (!f) throw std::invalid_argument("unsupported HBC version: " + std::to_string(version));
+    return *f;
+}
+
 // "0x" + lowercase hex, for __repr__ of byte offsets.
 std::string hex(uint32_t v) {
     char buf[11];
@@ -149,24 +155,12 @@ PYBIND11_MODULE(_libhbc, m) {
     m.def("opcode_table", &hbc::opcode_table,
           "Complete opcode table (list[OpcodeDesc]) for an HBC version");
     m.def("literal_tag6_is_undefined",
-          [](uint32_t version) {
-              const hbc::FormatVersion* f = hbc::formatForVersion(version);
-              if (!f)
-                  throw std::invalid_argument("unsupported HBC version: " +
-                                              std::to_string(version));
-              return f->literalTag6IsUndefined();
-          },
+          [](uint32_t version) { return requireFormat(version).literalTag6IsUndefined(); },
           py::arg("version"),
           "True if tag 6 of a literal buffer is `undefined` (v98+) rather than a "
           "one-byte string index (v94-96). ValueError on an unsupported version.");
     m.def("object_literal_uses_shape_table",
-          [](uint32_t version) {
-              const hbc::FormatVersion* f = hbc::formatForVersion(version);
-              if (!f)
-                  throw std::invalid_argument("unsupported HBC version: " +
-                                              std::to_string(version));
-              return f->objectLiteralUsesShapeTable();
-          },
+          [](uint32_t version) { return requireFormat(version).objectLiteralUsesShapeTable(); },
           py::arg("version"),
           "True if object literals reference their keys/count through the object "
           "shape table (v98) rather than inline NewObjectWithBuffer operands (v94-96).");
@@ -553,7 +547,6 @@ PYBIND11_MODULE(_libhbc, m) {
         })
     ;
 
-    // Module ID recovery
     // Closure environments
     py::class_<hbc::EnvKey>(m, "EnvKey")
         .def(py::init([](uint32_t function, uint32_t offset) { return hbc::EnvKey{function, offset}; }),
@@ -682,6 +675,7 @@ PYBIND11_MODULE(_libhbc, m) {
         .def_readonly("result",   &hbc::InstrValues::result)
     ;
 
+    // Module ID recovery
     py::class_<hbc::MetroModule>(m, "MetroModule")
         .def_readonly("function_index", &hbc::MetroModule::functionIndex)
         .def_readonly("module_id",      &hbc::MetroModule::moduleId)
@@ -696,14 +690,12 @@ PYBIND11_MODULE(_libhbc, m) {
         })
     ;
 
-    // CJS Module Table (native `hermes -commonjs` mode, never present in a
-    // Metro-bundled bundle -- see MetroModule/recover_modules() for that case).
     py::class_<hbc::BigIntInfo>(m, "BigIntInfo")
         .def_readonly("index",       &hbc::BigIntInfo::index)
         .def_readonly("offset",      &hbc::BigIntInfo::offset)
         .def_readonly("length",      &hbc::BigIntInfo::length)
         .def_property_readonly("bytes", [](const hbc::BigIntInfo& b) {
-            return py::bytes(reinterpret_cast<const char*>(b.bytes.data()), b.bytes.size());
+            return toBytes(b.bytes);
         })
         .def_readonly("is_negative", &hbc::BigIntInfo::isNegative)
         .def_readonly("decimal",     &hbc::BigIntInfo::decimal)
@@ -711,6 +703,8 @@ PYBIND11_MODULE(_libhbc, m) {
         .def_readonly("error",       &hbc::BigIntInfo::error)
     ;
 
+    // CJS Module Table (native `hermes -commonjs` mode, never present in a
+    // Metro-bundled bundle -- see MetroModule/recover_modules() for that case).
     py::class_<hbc::CJSModuleInfo>(m, "CJSModuleInfo")
         .def_readonly("function_index",         &hbc::CJSModuleInfo::functionIndex)
         .def_readonly("is_statically_resolved",  &hbc::CJSModuleInfo::isStaticallyResolved)
