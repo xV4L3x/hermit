@@ -89,7 +89,7 @@ brew install xV4L3x/tap/hermit
 [release](https://github.com/xV4L3x/hermit/releases) and:
 
 ```bash
-sudo apt install ./hermit_0.3.0_amd64.deb
+sudo apt install ./hermit_0.4.0_amd64.deb
 ```
 
 **No package manager** — each release also has a self-contained
@@ -97,12 +97,12 @@ sudo apt install ./hermit_0.3.0_amd64.deb
 needing no Python or compiler:
 
 ```bash
-tar -xzf hermit-0.3.0-macos-arm64.tar.gz
-./hermit-0.3.0-macos-arm64/hermit --version
+tar -xzf hermit-0.4.0-macos-arm64.tar.gz
+./hermit-0.4.0-macos-arm64/hermit --version
 ```
 
 The macOS archive is not signed; clear the quarantine flag once with
-`xattr -dr com.apple.quarantine hermit-0.3.0-macos-arm64`. The Linux archive and
+`xattr -dr com.apple.quarantine hermit-0.4.0-macos-arm64`. The Linux archive and
 `.deb` need glibc 2.35 or newer. The `cfg` command needs `graph-easy` installed
 (any install method). Releases are produced by `.github/workflows/release.yml`
 and `.github/workflows/wheels.yml` on a `v*` tag.
@@ -137,8 +137,10 @@ cmake --build build --target _libhbc
 The tests can be left out of a build, for example for a release:
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DHERMIT_BUILD_TESTS=OFF
+cmake -B build -DHERMIT_BUILD_TESTS=OFF
 ```
+
+The build is optimised unless `-DCMAKE_BUILD_TYPE=Debug` is given.
 
 Rebuild with the same command after every change to `core/` or `bindings/`.
 

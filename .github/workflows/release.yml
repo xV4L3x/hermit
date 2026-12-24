@@ -118,6 +118,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -131,10 +133,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat > notes.md <<'NOTES'
+          # The section of this version in the changelog, then how to install.
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "::error::no section for $GITHUB_REF_NAME in CHANGELOG.md"; exit 1; }
+          cat >> notes.md <<'NOTES'
+          ## Install
+
           Prebuilt `hermit` for macOS and Linux (arm64 and x86_64).
 
-          Easiest install: `pipx install hermit-hbc` (any platform), `brew install xV4L3x/hermit/hermit`
+          Easiest install: `pipx install hermit-hbc` (any platform), `brew install xV4L3x/tap/hermit`
           (macOS/Linuxbrew), or on Debian/Ubuntu `sudo apt install ./hermit_<version>_<arch>.deb`.
           The archives below are the no-package-manager fallback.
 
