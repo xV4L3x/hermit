@@ -33,8 +33,8 @@ class Hermit < Formula
 
   desc "Reverse-engineer and patch Hermes bytecode from React Native apps"
   homepage "https://github.com/xV4L3x/hermit"
-  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "5a39c36c7a0bea97d689f342fdfe70448d344c13fcbba405ad9715f8eb2a08b1"
+  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.4.0.tar.gz"
+  sha256 "1be9375ba54da3c46dcd45677466ad2e6ce9d8c85de410f67210f5802c86a17a"
   license "MIT"
   head "https://github.com/xV4L3x/hermit.git", branch: "main"
 
@@ -98,11 +98,12 @@ class Hermit < Formula
     sitep.install "bindings/_libhbc.pyi", "bindings/py.typed"
 
     # 3. The pure-Python REPL package (no build backend needed - just the files),
-    #    and a launcher that runs it with the venv interpreter.
+    #    and a launcher that runs it with the venv interpreter. -P: never import
+    #    a `cli` package from the directory hermit is run in.
     sitep.install "cli"
     (libexec/"bin/hermit").write <<~SH
       #!/bin/sh
-      exec "#{libexec}/bin/python" -m cli.main "$@"
+      exec "#{libexec}/bin/python" -P -m cli.main "$@"
     SH
     chmod 0755, libexec/"bin/hermit"
     bin.install_symlink libexec/"bin/hermit"
