@@ -96,7 +96,7 @@ jobs:
           command -v envsubst >/dev/null || sudo apt-get install -y gettext-base
           envsubst '${VERSION} ${ARCH} ${APPDIR}' < packaging/nfpm.yaml > dist/nfpm.rendered.yaml
           nfpm pkg -f dist/nfpm.rendered.yaml -p deb -t "$deb"
-          if command -v sha256sum >/dev/null; then sha256sum "$deb"; else shasum -a 256 "$deb"; fi > "$deb.sha256"
+          (cd dist && sha256sum "$(basename "$deb")") > "$deb.sha256"
           # Smoke-test the .deb in a clean container.
           docker run --rm -v "$PWD/dist:/d" ubuntu:22.04 bash -c \
             "apt-get update -qq && apt-get install -y /d/$(basename "$deb") && hermit --version"
@@ -137,6 +137,7 @@ jobs:
           awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
           grep -q . notes.md || { echo "::error::no section for $GITHUB_REF_NAME in CHANGELOG.md"; exit 1; }
           cat >> notes.md <<'NOTES'
+
           ## Install
 
           Prebuilt `hermit` for macOS and Linux (arm64 and x86_64).
