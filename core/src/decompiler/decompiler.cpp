@@ -11,6 +11,7 @@
 #include "hbc/format_version.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cctype>
 #include <cstddef>
 #include <functional>
@@ -116,7 +117,15 @@ struct NestedScopes {
     std::string access(const EnvKey& env, uint32_t slot) {
         const EnvKey e = actual(env);
         used.insert({e, slot});
-        return name(e, slot);
+        return (loopScopes.count(e) ? std::string(1, IN_LOOP) : "") + name(e, slot);
+    }
+
+    // The variables of `env` seen so far.
+    std::vector<std::string> variables(const EnvKey& env) const {
+        std::vector<std::string> out;
+        for (auto it = used.lower_bound({env, 0}); it != used.end() && it->first == env; ++it)
+            out.push_back(name(env, it->second));
+        return out;
     }
 
     // One name per variable in the whole tree: the debug name when it is unique.
@@ -136,7 +145,7 @@ struct NestedScopes {
         const EnvKey* last = nullptr;  // `used` is sorted by environment
         bool here = false;
         for (const auto& [env, slot] : used) {
-            if (!last || !(*last == env)) here = declaringFunction(env) == function;
+            if (!last || !(*last == env)) here = !declaredInLoop.count(env) && declaringFunction(env) == function;
             last = &env;
             if (here) out += (out.empty() ? "" : ", ") + name(env, slot);
         }
@@ -167,6 +176,11 @@ struct NestedScopes {
     std::vector<uint32_t> active;  // functions being written, outermost first
     std::vector<std::pair<EnvKey, EnvKey>> standsFor;  // assumed environment, actual one
     std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
+    // Environments created in a loop of a function being written. Their variables
+    // have IN_LOOP before the name until declareInLoop() has placed them.
+    static constexpr char IN_LOOP = '\x01', CREATED = '\x02';
+    std::set<EnvKey> loopScopes;
+    std::set<EnvKey> declaredInLoop;
     std::set<EnvKey> unread;             // state of generators that keep it in registers now
 
 private:
@@ -228,13 +242,131 @@ std::string declareRegisters(const std::vector<Instruction>& instrs,
     return out.empty() ? "" : "  var " + out + ";\n";
 }
 
-// True if an environment is created in a block that can run more than once.
-bool createsScopeInLoop(const CFGData& cfg) {
-    return std::any_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const BasicBlock& bb) {
-        return std::any_of(bb.instructions.begin(), bb.instructions.end(),
-                           [](const Instruction& i) { return createsEnvironment(i.mnemonic); }) &&
-               canRepeat(cfg, bb.id);
-    });
+// Offsets of the instructions that create an environment and can run more than once.
+std::set<uint32_t> scopesInLoops(const CFGData& cfg) {
+    std::set<uint32_t> out;
+    for (const auto& bb : cfg.blocks) {
+        std::vector<uint32_t> here;
+        for (const auto& i : bb.instructions)
+            if (createsEnvironment(i.mnemonic)) here.push_back(i.offset);
+        if (!here.empty() && canRepeat(cfg, bb.id)) out.insert(here.begin(), here.end());
+    }
+    return out;
+}
+
+// Writes the variables of an environment that is new at each turn of a loop: a
+// `let` in the block that is left before the loop creates the next one. `mark`: the
+// line where the environment is created. If the function goes on using it after the
+// loop, they become properties of an object, which has a second name outside.
+// Returns what is to be declared for the whole function, or nullopt if it can't be
+// done. The code is one statement per line, indented by block.
+std::optional<std::string> declareInLoop(std::string& code, const std::string& mark,
+                                         const std::vector<std::string>& variables, const EnvKey& env) {
+    std::vector<std::string> lines;
+    std::istringstream in(code);
+    for (std::string l; std::getline(in, l);) lines.push_back(std::move(l));
+    auto indent = [&](size_t i) { return lines[i].find_first_not_of(' '); };  // npos: empty line
+    auto inside = [&](size_t i, size_t depth) { return indent(i) == std::string::npos || indent(i) >= depth; };
+    auto startsWithAny = [&](size_t i, std::initializer_list<const char*> texts) {
+        return std::any_of(texts.begin(), texts.end(), [&](const char* t) { return lines[i].compare(indent(i), strlen(t), t) == 0; });
+    };
+    // Position of the variable in the line, from `p` on.
+    auto findUse = [&](const std::string& l, const std::string& v, size_t p) {
+        const std::string marked = NestedScopes::IN_LOOP + v;
+        for (p = l.find(marked, p); p != std::string::npos; p = l.find(marked, p + 1)) {
+            const size_t end = p + marked.size();
+            if (end == l.size() || !(isAsciiLetter(l[end]) || isAsciiDigit(l[end]) || l[end] == '_' || l[end] == '$')) break;
+        }
+        return p;
+    };
+
+    std::set<size_t> marks, uses;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (indent(i) != std::string::npos && lines[i].compare(indent(i), std::string::npos, mark) == 0) marks.insert(i);
+        for (const auto& v : variables)
+            if (findUse(lines[i], v, 0) != std::string::npos) uses.insert(i);
+    }
+    if (marks.empty()) return uses.empty() ? std::optional<std::string>("") : std::nullopt;
+
+    // The smallest block around each mark that holds every use, up to the body of the
+    // loop. `first`: where the declaration goes.
+    struct Block { size_t first, last; };
+    std::vector<Block> blocks;
+    for (size_t m : marks) {
+        Block b{m, m};
+        for (size_t depth = indent(m);; depth = indent(b.first - 1)) {
+            const size_t from = b.first;
+            while (b.first > 0 && inside(b.first - 1, depth)) b.first--;
+            while (b.last + 1 < lines.size() && inside(b.last + 1, depth)) b.last++;
+            if (b.first == 0) return std::nullopt;  // not in a loop that was recognised
+            const bool isCase = startsWithAny(b.first - 1, {"case ", "default:"});  // not a scope
+            auto holdsAll = [&](size_t first) {
+                return !isCase && (uses.empty() || (*uses.begin() >= first && *uses.rbegin() <= b.last));
+            };
+            auto other = marks.lower_bound(b.first);
+            if (other != marks.end() && *other == m) ++other;
+            const bool alone = other == marks.end() || *other > b.last;
+            if (from == m && alone && holdsAll(m)) { b.first = m; break; }
+            // Any other block may be a loop.
+            const bool once = isCase || startsWithAny(b.first - 1, {"if (", "} else", "try {", "} catch", "} finally", "switch ("}) ||
+                              (lines[b.first - 1][indent(b.first - 1)] == 'L' && lines[b.first - 1].size() > 3 &&
+                               lines[b.first - 1].compare(lines[b.first - 1].size() - 3, 3, ": {") == 0);
+            if (holdsAll(b.first) || !once) break;
+        }
+        blocks.push_back(b);
+    }
+    auto inBlock = [&](size_t i) {
+        return std::any_of(blocks.begin(), blocks.end(), [&](const Block& b) { return i >= b.first && i <= b.last; });
+    };
+    bool usedAfter = false;
+    for (size_t u : uses) {
+        if (inBlock(u)) continue;
+        usedAfter = true;
+        // A closure made there would have to keep the object of that moment.
+        for (size_t i = u, depth = indent(u); i-- > 0 && depth > 0;) {
+            if (inside(i, depth)) continue;
+            depth = indent(i);
+            size_t text = depth;
+            if (lines[i][depth] == 'L') text = lines[i].find(": ", depth) == std::string::npos ? depth : lines[i].find(": ", depth) + 2;
+            static const char* const CONTROL[] = {"if (", "} else", "try {", "} catch", "} finally", "switch (", "case ",
+                                                  "default:", "while (", "do {", "for (", "{"};
+            if (std::none_of(std::begin(CONTROL), std::end(CONTROL), [&](const char* t) { return lines[i].compare(text, strlen(t), t) == 0; }))
+                return std::nullopt;
+        }
+    }
+
+    const std::string f = "f" + std::to_string(env.function);
+    const std::string object = f + "_scope" + std::to_string(env.offset), last = object + "_last";
+    std::string declaration;
+    for (const auto& v : variables) declaration += (declaration.empty() ? "let " : ", ") + v;
+    if (usedAfter) declaration = "let " + object + ";";
+    else if (!declaration.empty()) declaration += ";";
+    auto property = [&](const std::string& v) {
+        for (const std::string& prefix : {f + "_env" + std::to_string(env.offset) + "_", f + "_"})
+            if (v.rfind(prefix, 0) == 0) return v.substr(prefix.size());
+        return v;
+    };
+
+    std::set<size_t> before;
+    for (const Block& b : blocks) before.insert(b.first);
+    code.clear();
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (before.count(i) && !declaration.empty()) {
+            size_t k = i;
+            while (indent(k) == std::string::npos) k++;
+            code += std::string(indent(k), ' ') + declaration + "\n";
+        }
+        if (marks.count(i)) {
+            if (usedAfter) code += std::string(indent(i), ' ') + object + " = " + last + " = {};\n";
+            continue;
+        }
+        if (usedAfter && uses.count(i))
+            for (const auto& v : variables)
+                for (size_t p = findUse(lines[i], v, 0); p != std::string::npos; p = findUse(lines[i], v, p))
+                    lines[i].replace(p, v.size() + 1, (inBlock(i) ? object : last) + "." + property(v));
+        code += lines[i] + "\n";
+    }
+    return usedAfter ? last : "";
 }
 
 // Whether an arrow function would find another `this`, `arguments` or `new.target`.
@@ -773,7 +905,11 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     const FunctionCode shared{self, functionIndex, fi, original, cfgData, step.has_value(), handlersAt,
                               thisReg, format, envSlotNames, nest, heritage};
+    const std::set<uint32_t> loopScopes = nest ? scopesInLoops(cfgData) : std::set<uint32_t>{};
+    for (uint32_t offset : loopScopes) nest->loopScopes.insert(nest->actual({functionIndex, offset}));
     annotateFunction(shared, annots);
+    auto scopeMark = [](uint32_t offset) { return NestedScopes::CREATED + std::to_string(offset) + ";"; };
+    for (uint32_t offset : loopScopes) annots[offset].newScope = scopeMark(offset);
 
     std::vector<std::string> paramNames;
     // A function can read more parameters than its header counts (the step
@@ -830,10 +966,30 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     if (nest) nest->active.push_back(functionIndex);
     bool resumedWithFlag = false;
-    const std::string code =
+    std::string code =
         structureCFG(cfgData, handlers, srcLocs, ctx,
                      {isGenerator, lowered && lowered->async, lowered && lowered->setupYield}, &resumedWithFlag);
     if (nest) nest->active.pop_back();
+    bool sharedScope = false;
+    std::string lastScopes;  // see declareInLoop
+    for (uint32_t offset : loopScopes) {
+        const EnvKey env = nest->actual({functionIndex, offset});
+        std::optional<std::string> placed;
+        if (code.find("// unstructured region") == std::string::npos)
+            placed = declareInLoop(code, scopeMark(offset), nest->variables(env), env);
+        if (placed && !placed->empty()) lastScopes += ", " + *placed;
+        if (placed) nest->declaredInLoop.insert(env);
+        else nest->declaredInLoop.erase(env);
+        sharedScope |= !placed;
+        nest->loopScopes.erase(env);
+        for (const auto& v : nest->variables(env))
+            for (size_t p = code.find(NestedScopes::IN_LOOP + v); p != std::string::npos; p = code.find(NestedScopes::IN_LOOP + v, p))
+                code.erase(p, 1);
+        for (size_t p = code.find(scopeMark(offset)); p != std::string::npos; p = code.find(scopeMark(offset))) {
+            const size_t start = code.rfind('\n', p) + 1;  // npos + 1 == 0
+            code.erase(start, code.find('\n', p) + 1 - start);
+        }
+    }
     if (lowered && resumedWithFlag) return "";
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
@@ -850,9 +1006,10 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
             if (simpleParams) body += "  \"use strict\";\n";
             else { strictOpen = "(function() { \"use strict\"; return "; strictClose = "; })()"; }
         }
-        declared = nest->declaredBy(functionIndex);
+        declared = nest->declaredBy(functionIndex) + lastScopes;
+        if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
         body += declareRegisters(instrs, regNames, thisReg);
-        if (createsScopeInLoop(cfgData))
+        if (sharedScope)
             body += "  // note: a captured scope is created once per iteration, shown here as shared\n";
     }
     if (!declared.empty()) body += "  let " + declared + ";\n";

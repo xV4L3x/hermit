@@ -51,6 +51,7 @@ struct InstrAnnot {
     std::string slotName;   // Load/Store*Environment: the resolved slot's name
     std::string loadValue;  // LoadFromEnvironment: the name of the loaded value
     std::string globalName; // TryGetById: written as this name, an error if there is none
+    std::string newScope;   // Create*Environment: the line that marks where it runs
     bool dropThis   = false;  // `this` is undefined -> f(args)
     bool methodCall = false;  // Call1-4: `this` is the callee's base -> base.m(args)
     std::optional<uint32_t> methodId;    // string id: the callee is `this`.<methodId>

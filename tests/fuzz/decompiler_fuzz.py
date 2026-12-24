@@ -251,6 +251,8 @@ class Generator:
             return f"{self.target(names)} = {self.suspend(names)};"
         if rnd.random() < .06:
             return self.read_then_change(names, i)
+        if depth < 3 and rnd.random() < .08:
+            return self.loop_scope(names, depth, i)
         if self.classes and depth < 3 and rnd.random() < .12:
             return self.class_(names, depth, i)
         k = rnd.random()
@@ -292,6 +294,32 @@ class Generator:
         if k < .96:
             return f"o2[{self.expr(names)}] = {self.expr(names)};"
         return "log.push(J(this === undefined), J(o.m(1)));"
+
+    def loop_scope(self, names, depth, i):
+        """Functions made in a loop that keep variables of their own turn."""
+        rnd = self.rnd
+        k, v, w, made = f"k{i}", f"v{i}", f"w{i}", f"m{i}"
+        inner = names + [k, v]
+        loop = rnd.choice([f"for (let {k} = 0; {k} < {rnd.randint(1, 3)}; {k}++)", f"for (let {k} in {{a: 1, b: 2, c: 3}})",
+                           f"for (const {k} of [1, 'z', 3])", f"for (var {k} = 0; {k} < 3; {k}++)"])
+        makes = rnd.sample([f"{made}.push(() => {v});", f"{made}.push(() => [{k}, {self.expr(names)}]);",
+                            f"{made}.push(() => {{ {v} = {self.expr(names)}; return {v}; }});",
+                            f"{made}.push(function () {{ return () => [{v}, {k}]; }}());"], rnd.randint(1, 3))
+        leave = rnd.choice(["", "", "break;", "continue;"])
+        if leave:
+            leave = f"if ({self.expr(inner)}) {leave}"
+        keep = f"{{ let {w} = {self.expr(inner)}; {made}.push(() => {w}); }}" if rnd.random() < .4 else ""
+        if rnd.random() < .3 and not self.in_generator:  # as Babel writes it
+            loop = f"for (var {k} = 0; {k} < 3; {k}++)"
+            last = f"if ({self.expr(inner)}) return 1;"
+            body = (f"tick(); var {v} = {self.expr(names + [k])}; {' '.join(makes)} {keep} {last} log.push(J({v}));")
+            text = f"var loop{i} = function ({k}) {{ {body} }}; {loop} {{ if (loop{i}({k})) break; }}"
+        else:
+            body = [f"tick(); let {v} = {self.expr(names + [k])};", *makes, keep, leave]
+            if depth < 2:
+                body.insert(rnd.randint(1, len(body)), self.statement(names + [v], depth + 2))
+            text = f"{loop} {{ {' '.join(body)} }}"
+        return f"var {made} = []; {text} log.push(J({made}.map(q => q()).map(q => typeof q === 'function' ? q() : q)));"
 
     def read_then_change(self, names, i):
         """A global or a property used after having been read and then replaced."""
@@ -626,11 +654,11 @@ def incomplete(code):
         return "unstructured"
     # Never run: up to where the function that contains it ends.
     code = re.sub(r"(?m)^( *)// unreachable code.*\n(?:\1.*\n)*", "", code)
-    m = re.search(r"not resolved|envSlot_|/\* [A-Z]\w*", code)
+    m = re.search(r"not resolved|shown here as shared|envSlot_|/\* [A-Z]\w*", code)
     return m.group(0).lstrip("/* ") if m else None
 
 
-def run(exe, opt, sources, path):
+def run(exe, opt, sources, path, flags=()):
     """{index: output} of `sources` ({index: code}). A batch that fails is rerun
     one program at a time, so that only the guilty one is lost."""
     results = {}
@@ -642,7 +670,7 @@ def run(exe, opt, sources, path):
                         + "\n".join(f"check({i}, t{i});" for i in batch), encoding="utf-8")
         try:
             # Not lazily: compiled that way, `arguments` in an arrow is wrong in v98+.
-            r = subprocess.run([exe, f"-{opt}", "-w", "-eager", str(path)], capture_output=True,
+            r = subprocess.run([exe, f"-{opt}", "-w", "-eager", *flags, str(path)], capture_output=True,
                                encoding="utf-8", errors="replace", timeout=TIMEOUT)
             error = None if r.returncode == 0 else f"VM ERROR {r.stderr[:300]}"
         except subprocess.TimeoutExpired:
@@ -659,7 +687,21 @@ def run(exe, opt, sources, path):
     return results
 
 
+# A `let` is new at each turn of a loop only with this, for the VMs that have it.
+BLOCK_SCOPING = ["-Xes6-block-scoping"]
+
+
 def fuzz(version, opt, seed, indices):
+    """Half of the programs are compiled with block scoping."""
+    if version < 98:
+        return fuzz_with([], version, opt, seed, indices)
+    a = fuzz_with([], version, opt, seed, [i for i in indices if i % 2 == 0])
+    b = fuzz_with(BLOCK_SCOPING, version, opt, seed, [i for i in indices if i % 2])
+    return {k: a[k] if k in ("version", "opt") else a[k] | b[k] if isinstance(a[k], dict) and k != "left_out"
+            else a[k] + b[k] for k in a}
+
+
+def fuzz_with(flags, version, opt, seed, indices):
     exe = find_hermes(version)
     sources = {i: Generator(seed, i, version >= 98).function() for i in indices}
     with tempfile.TemporaryDirectory() as tmp:
@@ -667,7 +709,7 @@ def fuzz(version, opt, seed, indices):
         js, hbc = tmp / "in.js", tmp / "in.hbc"
         js.write_text("\n".join(sources.values()) + "\n"
                       + "\n".join(f"globalThis.t{i} = t{i};" for i in sources), encoding="utf-8")
-        subprocess.run([exe, f"-{opt}", "-w", "-emit-binary", "-out", str(hbc), str(js)], check=True)
+        subprocess.run([exe, f"-{opt}", "-w", *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
         f = _libhbc.HBCFile.open(str(hbc))
         decompiled = {}
         for n, function in enumerate(f.functions()):
@@ -675,12 +717,13 @@ def fuzz(version, opt, seed, indices):
             if m and int(m[1]) not in decompiled:  # a generator's body has the same name
                 decompiled[int(m[1])] = f.decompile(n, nested=True)
         left_out = {i: why for i, code in decompiled.items() if (why := incomplete(code))}
-        expected = run(exe, opt, {i: s for i, s in sources.items() if i not in left_out}, tmp / "original.js")
+        expected = run(exe, opt, {i: s for i, s in sources.items() if i not in left_out}, tmp / "original.js", flags)
         no_reference = [i for i, out in expected.items() if out.startswith("VM ")]
         for i in no_reference:
             del expected[i]
         # Always -O0: the optimizer of Hermes 94/95 miscompiles some decompiled code.
-        actual = run(exe, "O0", {i: decompiled[i] for i in expected if i in decompiled}, tmp / "decompiled.js")
+        actual = run(exe, "O0", {i: decompiled[i] for i in expected if i in decompiled}, tmp / "decompiled.js",
+                     BLOCK_SCOPING if version >= 98 else [])
     wrong = [(i, out, actual.get(i, "MISSING")) for i, out in sorted(expected.items()) if actual.get(i) != out]
     return {"version": version, "opt": opt, "equal": len(expected) - len(wrong), "wrong": wrong,
             "left_out": Counter(left_out.values()), "no_reference": len(no_reference),

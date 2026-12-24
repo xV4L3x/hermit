@@ -785,18 +785,80 @@ def test_let_before_its_declaration(version, opt, tmp_path):
       log.push(h(), z); set(); log.push(z);
       return log;
     }"""
-    exe, flags = _hermes(version), ["-Xes6-block-scoping", "-Xenable-tdz"]
+    flags = ["-Xes6-block-scoping", "-Xenable-tdz"]
+    out, code = _run_both(version, opt, source, ["f(0)", "f(1)", "f(9)"], tmp_path, flags, flags)
+    assert "uninitialized" in out[0] and out[0] == out[1], code
+
+
+def _run_both(version, opt, source, calls, tmp_path, flags, run_flags):
+    """Output of the original, compiled with `flags`, and of the decompiled code."""
+    exe = _hermes(version)
     js, hbc = tmp_path / "a.js", tmp_path / "a.hbc"
     js.write_text(source + "\nglobalThis.f = f;\n")
     subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
     f = _libhbc.HBCFile.open(str(hbc))
     code = f.decompile(next(i for i, fn in enumerate(f.functions()) if fn.name == "f"), nested=True)
-    calls = "\nglobalThis.f = f; print(JSON.stringify([f(0), f(1), f(9)]));"
     out = []
-    for text in (source, code):
-        js.write_text(text + calls)
-        out.append(subprocess.run([exe, "-O0", *flags, str(js)], capture_output=True, text=True, timeout=5).stdout)
-    assert "uninitialized" in out[0] and out[0] == out[1], code
+    for text, how in ((source, flags), (code, run_flags)):
+        js.write_text(text + f"\nglobalThis.f = f; print(JSON.stringify([{', '.join(calls)}]));")
+        out.append(subprocess.run([exe, "-O0", *how, str(js)], capture_output=True, text=True, timeout=5).stdout)
+    assert out[0]
+    return out, code
+
+
+# Functions made in a loop that keep the variables of their own turn.
+LOOP_SCOPES = {
+    "let": "for (let i = 0; i < 3; i++) { let v = i * 2; made.push(() => [i, v++]); }",
+    "changed_by_the_closure": "for (let i = 0; i < 3; i++) { made.push(() => i++); }",
+    "for_in": "for (const k in {x: 1, y: 2}) { let v = k + a; made.push(() => k + v); }",
+    "for_of": "for (const k of [1, 'z']) { if (a) continue; made.push(() => k); }",
+    "nested": "for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { let v = i + j; made.push(() => [i, j, v++]); }",
+    "nested_functions": "for (let i = 0; i < 3; i++) { made.push(function () { return (() => i++)(); }); }",
+    "switch_and_try": (
+        "for (let i = 0; i < 4; i++) { let v; try { switch (i) { case 0: v = 'a'; break; case 1: throw 5;"
+        " default: v = i; } } catch (e) { v = 'c' + e; } made.push(() => v); }"),
+    "used_after_the_loop": (
+        "for (let i = 0; i < 3; i++) { let v = i; made.push(() => v++); if (i > a) { made[0]();"
+        " return [v, made.map(q => q()), v]; } }"),
+    "babel_loop": (
+        "var one = function (i) { var v = i * 2; made.push(function () { return v++; }); if (i > a) return 1; };"
+        " for (var i = 0; i < 4; i++) { if (one(i)) break; }"),
+    "called_in_place": "for (var i = 0; i < 3; i++) (function (v) { made.push(function () { return v++; }); })(i);",
+}
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("flags", [[], ["-Xes6-block-scoping"]], ids=["default", "block-scoping"])
+@pytest.mark.parametrize("sample", LOOP_SCOPES)
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_loop_scopes(version, sample, flags, opt, tmp_path):
+    source = f"""function f(a) {{
+      var made = [];
+      {LOOP_SCOPES[sample]}
+      return [made.map(q => q()), made.map(q => q())];
+    }}"""
+    out, code = _run_both(version, opt, source, ["f(0)", "f(1)"], tmp_path, flags, ["-Xes6-block-scoping"])
+    assert out[0] == out[1] and "shown here as shared" not in code, code
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS[3:])
+def test_loop_scopes_in_a_generator(version, opt, tmp_path):
+    """The scope of each turn is reached through the ones the generator keeps in slots."""
+    source = """function f(a) {
+      function* g() {
+        var b = a, made = [];
+        for (const k of [1, 2]) { let v = k; made.push(() => [k, v++, b]); yield v; b++; }
+        for (let i in {x: 1, y: 2}) { made.push({get p() { return [i, b]; }}); b = yield i; }
+        return made.map(q => typeof q === 'function' ? q() : q.p);
+      }
+      var it = g(), out = [], r;
+      do { r = it.next(out.length); out.push(r.value); } while (!r.done);
+      return out;
+    }"""
+    flags = ["-Xes6-block-scoping"]
+    out, code = _run_both(version, opt, source, ["f(3)"], tmp_path, flags, flags)
+    assert out[0] == out[1] and "envSlot_" not in code, code
 
 
 @pytest.mark.parametrize("version", VERSIONS[3:])

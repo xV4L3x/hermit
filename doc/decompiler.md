@@ -114,6 +114,13 @@ the functions that Babel makes of a class, and that is what hermit shows.
   is incomplete and must not be run. Read its disassembly instead.
 - In a generator, `[r1, r2] = yield v` also takes whether the caller used
   `.return()`. It appears where the source had a `finally`, whose code runs then.
+- Variables captured by a function made in a loop are new at each turn. They are
+  declared with `let` in the body of the loop, also when they come from a function
+  that the compiler inlined there (the `_loop` of Babel). If the code after the loop
+  uses them, they are properties of an object instead (`f1_scope80.slot0`,
+  `f1_scope80_last.slot0`). If there is no loop to put them in, a note says that they
+  are shown as shared. **To run the output on a Hermes v98 or v99 VM, pass
+  `-Xes6-block-scoping`**: without it Hermes makes one variable for the whole loop.
 - `Symbol.for("uninitialized")` stands for what the VM keeps in a variable before
   its declaration runs, or in `this` before `super()`. The checks on it are the ones
   in the bytecode; those that can't fail are left out.
@@ -174,9 +181,6 @@ written. The type of the error doesn't.
   with the iterator calls. The behaviour is the same.
 - **A tagged template in a `finally`** gets one strings object per copy of the
   `finally`, where the source has a single one.
-- **Closures made in a loop** share the variables of the loop body when the bundle was
-  compiled with `-Xes6-block-scoping`, where each turn should have its own. A note in
-  the output says where.
 - **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
   has a `call` property of its own.
 - Destructuring and object rest are spelled out rather than written as

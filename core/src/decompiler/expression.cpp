@@ -433,6 +433,7 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         "StartGenerator", "CompleteGenerator", "ResumeGenerator",
         "SaveGenerator", "SaveGeneratorLong",
     };
+    if (annot && !annot->newScope.empty()) return annot->newScope;
     if (SUPPRESSED.count(mn) || (annot && annot->drop)) return "";
 
     auto paramText = [&](uint32_t jsIndex) {

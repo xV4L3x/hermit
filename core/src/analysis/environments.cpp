@@ -252,45 +252,70 @@ EnvModel computeEnvironments(const HBCFile& self) {
     auto processFunction = [&](uint32_t f) {
         for (const auto& own : facts[f].ownEnvs) {
             const EnvKey key{f, own.offset};
-            EnvironmentInfo info;
-            info.env     = key;
-            info.isInner = own.isInner;
-            if (!own.isInner) {
-                info.parentKnown = capturedKnown[f];
-                if (info.parentKnown && capturedEnv[f]) {
-                    info.hasParent = true;
-                    info.parent    = *capturedEnv[f];
+            parentKnown[key] = !own.isInner && capturedKnown[f];
+            parentOf[key]    = own.isInner ? std::nullopt : capturedEnv[f];
+        }
+        // An environment can be found through another one that is kept in a slot, or
+        // be the child of one: repeat until stable.
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto& own : facts[f].ownEnvs) {
+                const EnvKey key{f, own.offset};
+                if (!own.isInner || parentKnown[key]) continue;
+                if (const auto p = resolve(f, own.parent)) {
+                    parentOf[key] = p;
+                    parentKnown[key] = changed = true;
                 }
-            } else if (auto p = resolve(f, own.parent)) {
-                info.parentKnown = info.hasParent = true;
-                info.parent      = *p;
             }
-            parentKnown[key] = info.parentKnown;
-            parentOf[key]    = info.hasParent ? std::optional<EnvKey>(info.parent) : std::nullopt;
-            model.environments[f].push_back(info);
-        }
-        // A stored value matters only where an environment is stored too. Undefined
-        // initialisers are not tracked, so only environment stores are compared.
-        for (const auto& a : facts[f].accesses) {
-            if (!a.isStore || !a.stored || a.stored->kind == EnvRef::Kind::Loaded) continue;
-            const auto slotEnv = resolve(f, a.env), stored = resolve(f, a.stored);
-            if (!slotEnv || !stored) continue;
-            auto [it, isNew] = envInSlot.try_emplace({*slotEnv, a.slot}, stored);
-            if (!isNew && it->second != stored) it->second = std::nullopt;
-            // Only its creator's: a v98+ generator also keeps a shortcut to the
-            // scopes around it, which live on their own.
-            if (stored->function == f && !(*slotEnv == *stored)) model.keptIn.try_emplace(*stored, *slotEnv);
-        }
-        // A load can go through another loaded environment: repeat until stable.
-        for (size_t known = SIZE_MAX; known != loadedEnv.size();) {
-            known = loadedEnv.size();
+            // A stored value matters only where an environment is stored too. Undefined
+            // initialisers are not tracked, so only environment stores are compared.
+            bool conflict = false;
             for (const auto& a : facts[f].accesses) {
-                if (a.isStore) continue;
+                if (!a.isStore || !a.stored) continue;
+                const auto slotEnv = resolve(f, a.env), stored = resolve(f, a.stored);
+                if (!slotEnv || !stored) continue;
+                auto [it, isNew] = envInSlot.try_emplace({*slotEnv, a.slot}, stored);
+                if (!isNew && it->second && it->second != stored) {
+                    it->second = std::nullopt;
+                    conflict = true;
+                }
+            }
+            if (conflict) {  // start again without that slot
+                loadedEnv.erase(loadedEnv.lower_bound({f, 0}), loadedEnv.upper_bound({f, UINT32_MAX}));
+                for (const auto& own : facts[f].ownEnvs)
+                    if (own.isInner) parentKnown[{f, own.offset}] = false;
+                changed = true;
+                continue;
+            }
+            for (const auto& a : facts[f].accesses) {
+                if (a.isStore || loadedEnv.count({f, a.offset})) continue;
                 const auto slotEnv = resolve(f, a.env);
                 if (!slotEnv) continue;
                 auto it = envInSlot.find({*slotEnv, a.slot});
-                if (it != envInSlot.end() && it->second) loadedEnv[{f, a.offset}] = *it->second;
+                if (it == envInSlot.end() || !it->second) continue;
+                loadedEnv[{f, a.offset}] = *it->second;
+                changed = true;
             }
+        }
+        // Only its creator's: a v98+ generator also keeps a shortcut to the
+        // scopes around it, which live on their own.
+        for (const auto& a : facts[f].accesses) {
+            if (!a.isStore || !a.stored || a.stored->kind == EnvRef::Kind::Loaded) continue;
+            const auto slotEnv = resolve(f, a.env), stored = resolve(f, a.stored);
+            if (slotEnv && stored && stored->function == f && !(*slotEnv == *stored))
+                model.keptIn.try_emplace(*stored, *slotEnv);
+        }
+        for (const auto& own : facts[f].ownEnvs) {
+            const EnvKey key{f, own.offset};
+            EnvironmentInfo info;
+            info.env         = key;
+            info.isInner     = own.isInner;
+            info.parentKnown = parentKnown[key];
+            if (info.parentKnown && parentOf[key]) {
+                info.hasParent = true;
+                info.parent    = *parentOf[key];
+            }
+            model.environments[f].push_back(info);
         }
         for (const auto& c : facts[f].closures)
             if (auto e = resolve(f, c.env)) model.closureEnv[{f, c.offset}] = *e;
