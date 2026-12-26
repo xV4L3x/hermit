@@ -11,7 +11,7 @@
 #
 # Finalising at a release (after pushing the tag):
 #   1. Point `url` at the new tag and set its sha256:
-#        curl -sL https://github.com/xV4L3x/hermit/archive/refs/tags/v0.4.0.tar.gz | shasum -a 256
+#        curl -sL https://github.com/xV4L3x/hermit/archive/refs/tags/v0.5.0.tar.gz | shasum -a 256
 #   2. Regenerate the resource blocks for the server's runtime deps. They are the
 #      `cli` runtime deps WITHOUT prompt_toolkit (the server never loads the REPL)
 #      PLUS the mcp tree, pinned to mcp=={mcp}. With a scratch venv:
@@ -25,8 +25,8 @@ class HermitMcp < Formula
 
   desc "MCP server to inspect and patch Hermes bytecode from an MCP client"
   homepage "https://github.com/xV4L3x/hermit"
-  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.4.0.tar.gz"
-  sha256 "SET_AT_RELEASE_SEE_HEADER_STEP_1"
+  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.5.0.tar.gz"
+  sha256 "4314ad15748d8c6c100d9e722b1ae42bb44abea5e02b888f322d0842510fb97f"
   license "MIT"
   head "https://github.com/xV4L3x/hermit.git", branch: "main"
 

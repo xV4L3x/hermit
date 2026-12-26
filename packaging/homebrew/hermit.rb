@@ -33,8 +33,8 @@ class Hermit < Formula
 
   desc "Reverse-engineer and patch Hermes bytecode from React Native apps"
   homepage "https://github.com/xV4L3x/hermit"
-  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.4.0.tar.gz"
-  sha256 "1be9375ba54da3c46dcd45677466ad2e6ce9d8c85de410f67210f5802c86a17a"
+  url "https://github.com/xV4L3x/hermit/archive/refs/tags/v0.5.0.tar.gz"
+  sha256 "4314ad15748d8c6c100d9e722b1ae42bb44abea5e02b888f322d0842510fb97f"
   license "MIT"
   head "https://github.com/xV4L3x/hermit.git", branch: "main"
 
