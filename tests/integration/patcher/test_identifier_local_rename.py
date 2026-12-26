@@ -25,7 +25,7 @@ from cli.project import IDENTIFIER_OPCODES, HermitProject
 from cli.repl import HermitREPL
 from test_editor_add_identifier import proj, sample  # noqa: F401 (fixtures)
 from test_identifier_add import SAMPLE
-from testutil import CX, DOWN, ENTER, ESC, HERMES, drive_strings
+from testutil import CX, DOWN, ENTER, ESC, HERMES, drive_strings, identifier_state
 
 ID = _libhbc.StringKind.Identifier
 BS = "\x7f"
@@ -171,14 +171,8 @@ def test_rename_site_refuses_shared_bytecode():
 # --- editor: O -> pick a site ----------------------------------------------------
 
 
-def _state(p, idx):
-    xrefs = [x for x in p.hbc.string_xrefs() if x.string_index == idx]
-    return StringEditState(idx, p.hbc.strings(), p.hbc.string_kinds(),
-                           p.hbc.string_entries(), xrefs, p.hbc.functions())
-
-
 def test_editor_pick_one_site(proj):
-    st = _state(proj, list(proj.hbc.strings()).index("alpha"))
+    st = identifier_state(proj, list(proj.hbc.strings()).index("alpha"))
     sites = st.operand_sites
     assert len(sites) == 2                       # read + main; the literal key is not listed
     assert st.site_count == 3
@@ -190,7 +184,7 @@ def test_editor_pick_one_site(proj):
 
 
 def test_editor_pick_esc_goes_back_to_prompt(proj):
-    st = _state(proj, list(proj.hbc.strings()).index("alpha"))
+    st = identifier_state(proj, list(proj.hbc.strings()).index("alpha"))
     drive_strings(st, BS * 5 + "zeta" + CX + "o" + ESC)
     assert st.mode == "exit_ask"
     assert st.local_site is None

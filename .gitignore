@@ -20,3 +20,6 @@ seeder/real-apps/
 
 # Local Hermes reference clone + built per-version VMs (large, not committed)
 references/
+
+# Machine-specific notes for Claude, never committed
+CLAUDE.local.md

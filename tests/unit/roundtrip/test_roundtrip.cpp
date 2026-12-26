@@ -1,7 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include "hbc/hbc.h"
 #include <cstring>
-#include <fstream>
 
 static const std::string HELLO = std::string(HBC_CORPUS_DIR) + "/hello.hbc";
 

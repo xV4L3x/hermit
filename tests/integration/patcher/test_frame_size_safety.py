@@ -13,10 +13,12 @@ exact value. `set_function_body`/`add_function` now raise `frameSize` to the
 safe minimum instead of trusting it, and report the bump via `warnings()`.
 """
 
+import subprocess
+
 import pytest
 
 import _libhbc
-from testutil import CORPUS, HERMES, run_hermes
+from testutil import CORPUS, HERMES, hermes_compiler, run_hermes
 
 
 def _opcode_table():
@@ -146,3 +148,55 @@ class TestAddFunction:
         m.serialize()
         assert m.warnings() == []
         assert idx == f.header().function_count
+
+
+# CallerExtraRegistersAtEnd: one more slot (SHLocals) from v98 on.
+@pytest.mark.parametrize("version, extra", [(94, 6), (95, 6), (96, 6), (98, 7), (99, 7)])
+class TestEveryVersion:
+
+    @staticmethod
+    def _compile(version, source, tmp_path):
+        hermes = hermes_compiler(version)
+        if hermes is None:
+            pytest.skip(f"no hermes for HBC {version}")
+        js, hbc = tmp_path / "a.js", tmp_path / "a.hbc"
+        js.write_text(source)
+        subprocess.run([hermes, "-O", "-emit-binary", "-out", str(hbc), str(js)], check=True)
+        return hermes, _libhbc.HBCFile.open(str(hbc))
+
+    def test_window_of_an_added_call(self, version, extra, tmp_path):
+        _, f = self._compile(version, "print(1);", tmp_path)
+        op = {d.mnemonic: d.opcode for d in _libhbc.opcode_table(version)}
+        m = _libhbc.Module.from_hbcfile(f)
+        idx = m.add_function([(op["LoadConstUndefined"], [0], -1, -1, -1),
+                              (op["Call1"], [0, 0, 0], -1, -1, -1),
+                              (op["Ret"], [0], -1, -1, -1)], 1)
+        out = tmp_path / "patched.hbc"
+        out.write_bytes(bytes(m.serialize()))
+        assert _libhbc.HBCFile.open(str(out)).functions()[idx].frameSize == 1 + extra + 1
+
+    def test_window_agrees_with_the_compiler(self, version, extra, tmp_path):
+        """A function whose only call is a Call1 needs no more than hermesc gives it."""
+        _, f = self._compile(version, "globalThis.t = function (f) { 'use strict'; return f(); };", tmp_path)
+        t = next(x for x in f.functions() if any(i.mnemonic == "Call1" for i in f.disasm(x.index)))
+        used = 1 + max(o.u32 for i in f.disasm(t.index) for o in i.operands
+                       if o.type in (_libhbc.OperandType.Reg8, _libhbc.OperandType.Reg32))
+        assert t.frameSize == used + extra + 1
+
+    def test_inserted_call_runs(self, version, extra, tmp_path):
+        """The call goes into a function that had none, and its registers survive it."""
+        hermes, f = self._compile(
+            version, "globalThis.t = function (f, a) { 'use strict'; return a; };"
+                     "print(t(function () { print('called'); }, 'kept'));", tmp_path)
+        op = {d.mnemonic: d.opcode for d in _libhbc.opcode_table(version)}
+        t = next(x for x in f.functions() if x.paramCount == 3)
+        m = _libhbc.Module.from_hbcfile(f)
+        m.set_function_body(t.index, [(op["LoadParam"], [0, 2], -1, -1, -1),
+                                      (op["LoadParam"], [1, 1], -1, -1, -1),
+                                      (op["LoadConstUndefined"], [2], -1, -1, -1),
+                                      (op["Call1"], [1, 1, 2], -1, -1, -1),
+                                      (op["Ret"], [0], -1, -1, -1)], t.frameSize)
+        out = tmp_path / "patched.hbc"
+        out.write_bytes(bytes(m.serialize()))
+        r = subprocess.run([hermes, str(out)], capture_output=True, text=True, timeout=30)
+        assert (r.returncode, r.stdout) == (0, "called\nkept\n"), r.stderr

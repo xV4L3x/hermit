@@ -28,10 +28,8 @@
 > and are faithfully preserved on round-trip (copied byte-for-byte or
 > recomputed from scratch so the file stays valid), but their *content* has
 > never been decoded into a data structure, because no sample observed so
-> far exercises the non-trivial case. Each such section links to the
-> corresponding bonus-phase entry in
-> [`../phases/phase-bonus/README.md`](../phases/phase-bonus/README.md) with
-> the concrete next step to unblock it.
+> far exercises the non-trivial case. The "Open points summary" at the end
+> lists the next step for each one.
 
 ---
 
@@ -334,19 +332,12 @@ order those identifiers appear in the String Table. Hermes computes this
 hash once at compile time and the VM uses it to speed up property lookups
 without re-hashing the string at runtime.
 
-> **NOTE — hash algorithm not yet reverse-engineered.** hermit's parser
-> captures this table verbatim (`idHash_`) for round-trip purposes but does
-> not currently recompute or verify individual hash values. This blocks
-> bonus item **B3** ("Identifier strings: add, modify, delete" in
-> [`../phases/phase-bonus/README.md`](../phases/phase-bonus/README.md)):
-> adding or renaming an `Identifier` requires reproducing the exact hash the
-> Hermes compiler would have produced, or the VM's property cache may behave
-> incorrectly. The leading hypothesis is the Jenkins-hash family from
-> `hermes/Support/JenkinsHash.h` in the v96 source, to be confirmed by
-> recomputing the hash of every `Identifier` in a real file (`ridemovi.hbc`)
-> and comparing byte-for-byte against the stored `idHash_` before writing
-> any encoder. It is also unconfirmed whether the hash is computed over the
-> 8-bit bytes, the UTF-16 code units, or differs by `isUTF16` (§5.3).
+The hash is the Jenkins one-at-a-time hash without its final mixing step,
+starting from 0, over the code units of the string: the bytes of an ASCII entry,
+the 16-bit units of a UTF-16 one (`isUTF16`, §5.3). hermit computes it in
+`identifier_hash()` (`core/src/format/identifier_hash.cpp`) when it adds or
+renames an `Identifier`; `tests/integration/patcher/test_identifier_add.py`
+checks it against the stored table.
 
 ### 5.3 String Table (`stringCount` × 4 B, `SmallStringTableEntry`)
 
@@ -1139,9 +1130,9 @@ encoding order; a trailing `*` marks a String Table index (§1).
 
 | Item | Section here | Bonus entry | Blocking step |
 |---|---|---|---|
-| Identifier hash algorithm | §5.2 | B3 | recompute candidate hash (Jenkins family) over a real corpus, compare byte-for-byte |
+| Identifier hash algorithm | §5.2 | B3 | **resolved** — recomputed over real files, equal to the stored table |
 | RegExp precompiled bytecode | §8 | B20 | out of scope (regex *source* already recovered via String Table, no decompilation need) |
-| CJS Module Table entry layout | §9.2 | B16 | **resolved** — confirmed from source + compiled samples; a decoder is not yet wired into hermit's parser |
+| CJS Module Table entry layout | §9.2 | B16 | **resolved** — confirmed from source + compiled samples; decoded by `HBCFile::cjs_modules()` |
 | `segmentID` / multi-segment layout | §9.3 | B16 | **resolved** — confirmed to change nothing else in the layout |
 | Multi-file debug info (`FileRegion`) | §11.1 | B17 | compile several `.js` sources directly with `hermes`, bypassing Metro |
 | Scope Descriptor `flags` non-zero cases | §11.3 | B18 | find/construct a JS pattern that sets `InnerScope`/`Dynamic` |

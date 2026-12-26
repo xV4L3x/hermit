@@ -11,7 +11,7 @@
 // Metro rules (inside a module only):
 //   LoadParam i in the factory                 -> FactoryParam(i)
 //   dependencyMap[k]                            -> DepIndex(k)
-//   require(DepIndex(k))                        -> Module(dependencyMap[k])
+//   require(DepIndex(k)), CallRequire id        -> Module(dependencyMap[k]), Module(id)
 //   M(Module(X)), M's module.exports being Babel's _interopRequireDefault
 //                                               -> ImportDefault(X)
 //   PutById(module, "exports", v)                -> the group's module.exports
@@ -25,6 +25,7 @@
 
 #include "analysis/analysis.h"
 #include "analysis/dataflow.h"
+#include "hbc/format_version.h"
 #include "util/slp.h"
 #include "format/opcode_categories.h"
 
@@ -34,7 +35,7 @@
 #include <map>
 #include <set>
 #include <sstream>
-#include <tuple>
+#include <string_view>
 #include <unordered_map>
 
 namespace hbc {
@@ -56,10 +57,10 @@ namespace {
 
 bool isIdentifier(const std::string& s) {
     if (s.empty()) return false;
-    auto ok0 = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$'; };
+    auto ok0 = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'; };
     if (!ok0(s[0])) return false;
     for (char c : s)
-        if (!(ok0(c) || std::isdigit(static_cast<unsigned char>(c)))) return false;
+        if (!(ok0(c) || (c >= '0' && c <= '9'))) return false;
     return true;
 }
 
@@ -142,22 +143,27 @@ struct Ctx {
     const std::map<ParamKey, V>&       params;     // agreed parameter values
     const std::unordered_map<uint32_t, EnvAccess>& envAt;  // offset -> resolved access
     const std::function<bool(uint32_t)>& isInteropHelper;  // module id -> bool
+    std::string_view                   shapeTable;  // of the file, empty before v98
 };
 
-std::optional<V> regValue(const RegState& st, const Operand& op) {
-    if (!isRegisterOperand(op)) return std::nullopt;
+// nullptr if unknown. Valid until `st` changes.
+const V* findValue(const RegState& st, const Operand& op) {
+    if (!isRegisterOperand(op)) return nullptr;
     auto it = st.find(op.u32);
-    if (it == st.end()) return std::nullopt;
-    return it->second;
+    return it == st.end() ? nullptr : &it->second;
 }
+
+std::optional<V> copyOf(const V* v) { return v ? std::optional<V>(*v) : std::nullopt; }
+
+std::optional<V> regValue(const RegState& st, const Operand& op) { return copyOf(findValue(st, op)); }
 
 // Value of the destination of `instr`, from the state before it.
 std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ctx& c) {
     const auto& ops = instr.operands;
     const std::string& mn = instr.mnemonic;
-    auto r = [&](size_t i) { return i < ops.size() ? regValue(st, ops[i]) : std::nullopt; };
+    auto r = [&](size_t i) { return i < ops.size() ? findValue(st, ops[i]) : nullptr; };
 
-    if (mn == "Mov" || mn == "MovLong") return r(1);
+    if (isMove(mn)) return copyOf(r(1));
     if (mn == "GetGlobalObject") return make(VKind::GlobalObject);
     if (mn == "LoadConstZero") return makeNum(0);
     if (mn == "LoadConstUInt8" && ops.size() >= 2) return makeNum(ops[1].u32);
@@ -180,7 +186,8 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
         return std::nullopt;
     }
 
-    if (isClosureCreation(mn) && ops.size() >= 3) return make(VKind::Closure, ops[2].u32);
+    if ((isClosureCreation(mn) || isClassCreation(mn)) && ops.size() > createdFunctionOperand(mn))
+        return make(VKind::Closure, ops[createdFunctionOperand(mn)].u32);
     if (mn == "NewObject" || mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") {
         V v = make(VKind::Object, instr.offset);
         v.number = c.function;
@@ -208,12 +215,28 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
         return std::nullopt;
     }
 
+    // v98+: a constant index is part of the instruction.
+    if (mn == "GetByIndex" && ops.size() >= 3) {
+        const auto obj = r(1);
+        if (obj && obj->kind == VKind::FactoryParam && obj->index == 7)
+            return make(VKind::DepIndex, ops[2].u32);
+        return std::nullopt;
+    }
+
     if (isEnvLoad(mn)) {
         auto a = c.envAt.find(instr.offset);
         if (a == c.envAt.end() || !a->second.resolved) return std::nullopt;
         auto s = c.slots.find({a->second.env, a->second.slot});
         if (s == c.slots.end()) return std::nullopt;
         return s->second;
+    }
+
+    // v98+, only if the bundle was compiled for it: require(id) with a cache.
+    if (mn == "CallRequire" && ops.size() >= 3 && c.module) {
+        const auto callee = r(1);
+        if (callee && callee->kind == VKind::FactoryParam && callee->index == 2)
+            return make(VKind::Module, ops[2].u32);
+        return std::nullopt;
     }
 
     // Call2 dst, callee, this, arg: require(dependencyMap[k]) and the Babel
@@ -235,11 +258,11 @@ std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ct
     return std::nullopt;
 }
 
-void apply(const Instruction& instr, RegState& st, const Ctx& c) {
-    const auto v = resultOf(instr, st, c);
+// `v` is resultOf(instr) before it.
+void apply(const Instruction& instr, RegState& st, std::optional<V> v) {
     const auto written = writtenRegisters(instr);
     for (uint32_t w : written) st.erase(w);
-    if (v && !written.empty()) st[written.front()] = *v;
+    if (v && !written.empty()) st[written.front()] = std::move(*v);
 }
 
 using ObjKey = std::pair<uint32_t, uint32_t>;  // (function, allocation offset)
@@ -291,10 +314,65 @@ std::optional<ObjKey> objectKey(const std::optional<V>& v) {
     return ObjKey{static_cast<uint32_t>(v->number), v->index};
 }
 
+// Stores with the name in the instruction: object, value, ..., name.
 bool isPutById(const std::string& mn) {
     return mn == "PutById" || mn == "PutByIdLong" || mn == "PutNewOwnById" ||
            mn == "PutNewOwnByIdShort" || mn == "PutNewOwnByIdLong" ||
-           mn == "PutNewOwnNEById" || mn == "PutNewOwnNEByIdLong";
+           mn == "PutNewOwnNEById" || mn == "PutNewOwnNEByIdLong" ||
+           mn == "PutByIdLoose" || mn == "PutByIdLooseLong" ||
+           mn == "PutByIdStrict" || mn == "PutByIdStrictLong" ||
+           mn == "DefineOwnById" || mn == "DefineOwnByIdLong";
+}
+
+// Stores with the name in a register: object, name, value ...
+bool isPutByVal(const std::string& mn) {
+    return mn == "PutByVal" || mn == "PutByValLoose" || mn == "PutByValStrict";
+}
+// ... and object, value, name.
+bool isPutOwnByVal(const std::string& mn) { return mn == "PutOwnByVal" || mn == "DefineOwnByVal"; }
+
+bool isNewObjectWithBuffer(const std::string& mn) {
+    return mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong";
+}
+
+// The constant part of an object literal, in slot order. Keys that aren't
+// strings are nullopt, like unknown values.
+struct ObjectLiteral {
+    std::vector<std::optional<std::string>> keys;
+    std::vector<std::optional<V>>           values;
+};
+
+std::optional<ObjectLiteral> objectLiteral(const HBCFile& file, std::string_view shapeTable,
+                                           uint32_t function, const Instruction& instr) {
+    LiteralSite site;
+    if (!isNewObjectWithBuffer(instr.mnemonic) ||
+        !literalSiteFrom(file, shapeTable, file.functions()[function], instr, site)) return std::nullopt;
+    const bool tag6IsUndefined = formatForVersion(file.version())->literalTag6IsUndefined();
+    const auto keys = decodeSLP(file.obj_key_buffer(), site.keyBufferIdx, site.count, tag6IsUndefined);
+    const auto vals = decodeSLP(file.obj_value_buffer(), site.bufferIdx, site.count, tag6IsUndefined);
+    if (!keys || !vals || keys->size() != vals->size()) return std::nullopt;
+    const auto& strings = file.strings();
+    auto stringOf = [&](const SLPElement& e) -> std::optional<std::string> {
+        if (!isSLPStringTag(e.tag) || e.stringIndex >= strings.size()) return std::nullopt;
+        return strings[e.stringIndex];
+    };
+    ObjectLiteral out;
+    for (const auto& key : *keys) out.keys.push_back(stringOf(key));
+    for (const auto& e : *vals) {
+        std::optional<V> v;
+        switch (e.tag) {
+            case SLPTag::Null:      v = make(VKind::Null); break;
+            case SLPTag::Undefined: v = make(VKind::Undefined); break;
+            case SLPTag::True:      v = make(VKind::Boolean); v->number = 1; break;
+            case SLPTag::False:     v = make(VKind::Boolean); break;
+            case SLPTag::Number:    v = makeNum(e.number); break;
+            case SLPTag::Integer:   v = makeNum(e.integer); break;
+            default:
+                if (auto s = stringOf(e)) v = makeStr(VKind::String, *s);
+        }
+        out.values.push_back(std::move(v));
+    }
+    return out;
 }
 
 FunctionRun runFunction(uint32_t f, const Ctx& c) {
@@ -303,143 +381,145 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
     const auto in = forwardDataflow(
         cfg, RegState{},
         [&](const BasicBlock& bb, RegState& st) {
-            for (const auto& instr : bb.instructions) apply(instr, st, c);
+            for (const auto& instr : bb.instructions) apply(instr, st, resultOf(instr, st, c));
         },
-        [](RegState& into, const RegState& from) { return intersectEqual(into, from); });
+        intersectEqual<RegState>);
 
-    for (const auto& bb : cfg.blocks) {
-        if (bb.id >= in.size() || !in[bb.id]) continue;
-        RegState st = *in[bb.id];
-        for (const auto& instr : bb.instructions) {
-            const auto& ops = instr.operands;
-            const std::string& mn = instr.mnemonic;
+    std::map<uint32_t, ObjectLiteral> literals;  // offset of the instruction -> literal
+    for (const auto& instr : c.file.disasm(f))
+        if (auto literal = objectLiteral(c.file, c.shapeTable, f, instr))
+            literals.emplace(instr.offset, std::move(*literal));
 
-            InstrValues iv;
-            iv.offset = instr.offset;
-            bool any = false;
-            iv.operands.reserve(ops.size());
-            for (const auto& op : ops) {
-                auto v = regValue(st, op);
-                any |= v.has_value();
-                iv.operands.push_back(std::move(v));
-            }
-            iv.result = resultOf(instr, st, c);
-            any |= iv.result.has_value();
+    replayBlocks(cfg, in, [&](const Instruction& instr, RegState& st) {
+        const auto& ops = instr.operands;
+        const std::string& mn = instr.mnemonic;
 
-            if (isEnvStore(mn)) {
-                auto a = c.envAt.find(instr.offset);
-                if (a != c.envAt.end() && a->second.resolved && ops.size() >= 3)
-                    run.stores.push_back({{a->second.env, a->second.slot}, regValue(st, ops[2])});
-            }
-            // Property stores: module.exports = v, exports.X = v,
-            // module.exports.X = v, object literal fields.
-            std::optional<V> storeObj, storeVal;
-            std::optional<std::string> storeName;
-            bool isStore = false;
-            if (isPutById(mn) && ops.size() >= 3) {
-                isStore = true;
-                storeObj = regValue(st, ops[0]);
-                storeVal = regValue(st, ops[1]);
-                if (ops.back().u32 < c.strings.size()) storeName = c.strings[ops.back().u32];
-            } else if ((mn == "PutByVal" || mn == "PutOwnByVal") && ops.size() >= 3) {
-                isStore = true;
-                storeObj = regValue(st, ops[0]);
-                storeVal = regValue(st, ops[2]);
-                const auto key = regValue(st, ops[1]);
-                if (key && key->kind == VKind::String) storeName = key->name;
-            }
-            if (isStore) {
-                if (isFactoryParam(storeObj, 5) && storeName == std::optional<std::string>("exports")) {
-                    run.moduleExportStores.push_back(storeVal);
-                } else if (const int t = exportTarget(storeObj); t >= 0) {
-                    run.exportEvents.push_back({t, storeName, storeVal, std::nullopt});
-                } else if (auto k = objectKey(storeObj); k && storeName) {
-                    run.objectFields.push_back({*k, *storeName, storeVal, std::nullopt});
-                }
-            }
-            // Object literal accessor: PutOwnGetterSetterByVal obj, key, getter, setter, enum
-            if (mn == "PutOwnGetterSetterByVal" && ops.size() >= 4) {
-                const auto obj = regValue(st, ops[0]), key = regValue(st, ops[1]),
-                           get = regValue(st, ops[2]);
-                if (auto k = objectKey(obj); k && key && key->kind == VKind::String)
-                    run.objectFields.push_back(
-                        {*k, key->name, std::nullopt,
-                         get && get->kind == VKind::Closure ? std::optional<uint32_t>(get->index)
-                                                            : std::nullopt});
-            }
-            // Object.defineProperty(target, name, descriptor)
-            if (mn == "Call4" && ops.size() >= 6) {
-                const auto callee = regValue(st, ops[1]);
-                if (callee && callee->kind == VKind::Prop && callee->name == "defineProperty" &&
-                    callee->base && callee->base->kind == VKind::Global &&
-                    callee->base->name == "Object") {
-                    const auto target = regValue(st, ops[3]);
-                    if (const int t = exportTarget(target); t >= 0) {
-                        const auto name = regValue(st, ops[4]);
-                        ExportEvent ev{t, std::nullopt, std::nullopt, regValue(st, ops[5])};
-                        if (name && name->kind == VKind::String) ev.name = name->name;
-                        run.exportEvents.push_back(std::move(ev));
-                    }
-                }
-            }
-            // Closure uses: calls (with their arguments) and escapes.
-            {
-                const bool isCall = mn.rfind("Call", 0) == 0 || mn.rfind("Construct", 0) == 0;
-                const auto written = writtenRegisters(instr);
-                const bool writesOp0 = !written.empty() && !ops.empty() &&
-                                       isRegisterOperand(ops[0]) && written.front() == ops[0].u32;
-                for (size_t k = 0; k < ops.size(); ++k) {
-                    if (k == 0 && writesOp0) continue;
-                    const auto v = regValue(st, ops[k]);
-                    if (!v || v->kind != VKind::Closure) continue;
-                    const bool benign = (isCall && k == 1) ||
-                                        ((mn == "Mov" || mn == "MovLong") && k == 1) ||
-                                        (mn.find("ToEnvironment") != std::string::npos && k == 2);
-                    if (!benign) run.escapes.push_back(v->index);
-                }
-                if (isCall && ops.size() >= 2) {
-                    const auto callee = regValue(st, ops[1]);
-                    if (callee && callee->kind == VKind::Closure) {
-                        const bool fixedArgs = mn == "Call1" || mn == "Call2" || mn == "Call3" ||
-                                               mn == "Call4";
-                        std::optional<std::vector<std::optional<V>>> args;
-                        if (fixedArgs) {
-                            args.emplace();
-                            for (size_t k = 2; k < ops.size(); ++k) args->push_back(regValue(st, ops[k]));
-                        }
-                        run.calls.emplace_back(callee->index, std::move(args));
-                    }
-                }
-            }
-            // Constant fields of NewObjectWithBuffer literals.
-            if ((mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") && ops.size() >= 5) {
-                const auto keys = decodeSLP(c.file.obj_key_buffer(), ops[3].u32, ops[2].u32);
-                const auto vals = decodeSLP(c.file.obj_value_buffer(), ops[4].u32, ops[2].u32);
-                if (keys && vals && keys->size() == vals->size())
-                    for (size_t k = 0; k < keys->size(); ++k) {
-                        const auto& key = (*keys)[k];
-                        if (!isSLPStringTag(key.tag) || key.stringIndex >= c.strings.size()) continue;
-                        const auto& e = (*vals)[k];
-                        std::optional<V> v;
-                        switch (e.tag) {
-                            case SLPTag::Null:    v = make(VKind::Null); break;
-                            case SLPTag::True:    { V b = make(VKind::Boolean); b.number = 1; v = b; break; }
-                            case SLPTag::False:   v = make(VKind::Boolean); break;
-                            case SLPTag::Number:  v = makeNum(e.number); break;
-                            case SLPTag::Integer: v = makeNum(e.integer); break;
-                            default:
-                                if (isSLPStringTag(e.tag) && e.stringIndex < c.strings.size())
-                                    v = makeStr(VKind::String, c.strings[e.stringIndex]);
-                        }
-                        run.objectFields.push_back({ObjKey{c.function, instr.offset},
-                                                    c.strings[key.stringIndex], v, std::nullopt});
-                    }
-            }
-
-            if (any) run.flow.push_back(std::move(iv));
-            apply(instr, st, c);
+        InstrValues iv;
+        iv.offset = instr.offset;
+        bool any = false;
+        iv.operands.reserve(ops.size());
+        for (const auto& op : ops) {
+            auto v = regValue(st, op);
+            any |= v.has_value();
+            iv.operands.push_back(std::move(v));
         }
-    }
+        iv.result = resultOf(instr, st, c);
+        any |= iv.result.has_value();
+
+        if (isEnvStore(mn)) {
+            auto a = c.envAt.find(instr.offset);
+            if (a != c.envAt.end() && a->second.resolved && ops.size() >= 3)
+                run.stores.push_back({{a->second.env, a->second.slot}, regValue(st, ops[2])});
+        }
+        // Property stores: module.exports = v, exports.X = v,
+        // module.exports.X = v, object literal fields.
+        std::optional<V> storeObj, storeVal;
+        std::optional<std::string> storeName;
+        bool isStore = false;
+        if (isPutById(mn) && ops.size() >= 3) {
+            isStore = true;
+            storeObj = regValue(st, ops[0]);
+            storeVal = regValue(st, ops[1]);
+            if (ops.back().u32 < c.strings.size()) storeName = c.strings[ops.back().u32];
+        } else if ((isPutByVal(mn) || isPutOwnByVal(mn)) && ops.size() >= 3) {
+            isStore = true;
+            storeObj = regValue(st, ops[0]);
+            const bool own = isPutOwnByVal(mn);
+            storeVal = regValue(st, ops[own ? 1 : 2]);
+            const auto key = regValue(st, ops[own ? 2 : 1]);
+            if (key && key->kind == VKind::String) storeName = key->name;
+        }
+        if (isStore) {
+            if (isFactoryParam(storeObj, 5) && storeName == std::optional<std::string>("exports")) {
+                run.moduleExportStores.push_back(storeVal);
+            } else if (const int t = exportTarget(storeObj); t >= 0) {
+                run.exportEvents.push_back({t, storeName, storeVal, std::nullopt});
+            } else if (auto k = objectKey(storeObj); k && storeName) {
+                run.objectFields.push_back({*k, *storeName, storeVal, std::nullopt});
+            }
+        }
+        // v98+: the value of a literal's field that isn't constant, by position.
+        if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && ops.size() >= 3) {
+            const auto k = objectKey(regValue(st, ops[0]));
+            const auto literal = k && k->first == f ? literals.find(k->second) : literals.end();
+            const uint32_t slot = ops[2].u32;
+            if (literal != literals.end() && slot < literal->second.keys.size()) {
+                // What the buffer has there is only a placeholder.
+                auto& key = literal->second.keys[slot];
+                if (key) run.objectFields.push_back({*k, *key, regValue(st, ops[1]), std::nullopt});
+                key.reset();
+            }
+        }
+        // Object literal accessor: Put/DefineOwnGetterSetterByVal obj, key, getter, setter, enum
+        if ((mn == "PutOwnGetterSetterByVal" || mn == "DefineOwnGetterSetterByVal") && ops.size() >= 4) {
+            const auto obj = regValue(st, ops[0]), key = regValue(st, ops[1]),
+                       get = regValue(st, ops[2]);
+            if (auto k = objectKey(obj); k && key && key->kind == VKind::String)
+                run.objectFields.push_back(
+                    {*k, key->name, std::nullopt,
+                     get && get->kind == VKind::Closure ? std::optional<uint32_t>(get->index)
+                                                        : std::nullopt});
+        }
+        // Object.defineProperty(target, name, descriptor)
+        if (mn == "Call4" && ops.size() >= 6) {
+            const auto callee = regValue(st, ops[1]);
+            if (callee && callee->kind == VKind::Prop && callee->name == "defineProperty" &&
+                callee->base && callee->base->kind == VKind::Global &&
+                callee->base->name == "Object") {
+                const auto target = regValue(st, ops[3]);
+                if (const int t = exportTarget(target); t >= 0) {
+                    const auto name = regValue(st, ops[4]);
+                    ExportEvent ev{t, std::nullopt, std::nullopt, regValue(st, ops[5])};
+                    if (name && name->kind == VKind::String) ev.name = name->name;
+                    run.exportEvents.push_back(std::move(ev));
+                }
+            }
+        }
+        // Closure uses: calls (with their arguments) and escapes.
+        {
+            const bool isCall = mn.rfind("Call", 0) == 0 || mn.rfind("Construct", 0) == 0;
+            const auto written = writtenRegisters(instr);
+            const bool writesOp0 = !written.empty() && !ops.empty() &&
+                                   isRegisterOperand(ops[0]) && written.front() == ops[0].u32;
+            for (size_t k = 0; k < ops.size(); ++k) {
+                if (k == 0 && writesOp0) continue;
+                const V* v = findValue(st, ops[k]);
+                if (!v || v->kind != VKind::Closure) continue;
+                const bool benign = (isCall && k == 1) ||
+                                    (isMove(mn) && k == 1) ||
+                                    (mn.find("ToEnvironment") != std::string::npos && k == 2);
+                if (!benign) run.escapes.push_back(v->index);
+            }
+            if (isCall && ops.size() >= 2) {
+                const auto callee = regValue(st, ops[1]);
+                if (callee && callee->kind == VKind::Closure) {
+                    const bool fixedArgs = mn == "Call1" || mn == "Call2" || mn == "Call3" ||
+                                           mn == "Call4";
+                    std::optional<std::vector<std::optional<V>>> args;
+                    if (fixedArgs) {
+                        args.emplace();
+                        for (size_t k = 2; k < ops.size(); ++k) args->push_back(regValue(st, ops[k]));
+                    }
+                    run.calls.emplace_back(callee->index, std::move(args));
+                }
+            }
+        }
+        std::optional<V> result = iv.result;
+        if (any) run.flow.push_back(std::move(iv));
+        apply(instr, st, std::move(result));
+    });
+    // The constant fields of the literals. Before v98 a field that isn't constant is
+    // null in the buffer, and an ordinary store follows: that null doesn't count, like
+    // the `void 0` that agree() ignores.
+    std::set<std::pair<ObjKey, std::string>> stored;
+    for (const auto& field : run.objectFields) stored.insert({field.object, field.name});
+    for (const auto& [offset, literal] : literals)
+        for (size_t k = 0; k < literal.keys.size(); ++k) {
+            const auto& key = literal.keys[k];
+            const auto& value = literal.values[k];
+            if (!key || (value && value->kind == VKind::Null && stored.count({ObjKey{f, offset}, *key}))) continue;
+            run.objectFields.push_back({ObjKey{f, offset}, *key, value, std::nullopt});
+        }
     std::sort(run.flow.begin(), run.flow.end(),
               [](const InstrValues& a, const InstrValues& b) { return a.offset < b.offset; });
     return run;
@@ -457,6 +537,10 @@ bool looksLikeInteropRequireDefault(const HBCFile& file, uint32_t f) {
     bool esModule = false, defaultKey = false, newObject = false;
     for (const auto& i : instrs) {
         if (i.mnemonic == "NewObject") newObject = true;
+        if (const auto literal = objectLiteral(file, shapeTableBytes(file), f, i)) {  // v98+
+            newObject = true;
+            for (const auto& key : literal->keys) defaultKey |= key == std::optional<std::string>("default");
+        }
         for (const auto& op : i.operands)
             if (op.type == Operand::Type::StringID && op.u32 < strings.size()) {
                 if (strings[op.u32] == "__esModule" && isGetById(i.mnemonic)) esModule = true;
@@ -661,12 +745,9 @@ ValueGroup computeValueGroup(
 {
     ValueGroup out;
     const MetroModule* module = nullptr;
-    std::vector<MetroModule> mods;
-    if (groupId >= 0) {
-        mods = self.recover_modules();
-        for (const auto& m : mods)
+    if (groupId >= 0)
+        for (const auto& m : self.recover_modules())
             if (m.moduleId == static_cast<uint32_t>(groupId)) module = &m;
-    }
 
     std::vector<uint32_t> funcs;
     for (uint32_t f = 0; f < groupOf.size(); ++f)
@@ -690,6 +771,7 @@ ValueGroup computeValueGroup(
     };
 
     const auto& strings = self.strings();
+    const std::string_view shapeTable = shapeTableBytes(self);
 
     // One pass over the group with the given slot table: the flow of every
     // function, plus the slot values the stores agree on.
@@ -709,7 +791,7 @@ ValueGroup computeValueGroup(
             static const std::unordered_map<uint32_t, EnvAccess> none;
             auto e = envAt.find(f);
             const Ctx c{self, f, strings, module, module && module->functionIndex == f, slots,
-                        params, e == envAt.end() ? none : e->second, isInteropHelper};
+                        params, e == envAt.end() ? none : e->second, isInteropHelper, shapeTable};
             FunctionRun run = runFunction(f, c);
             for (auto& [key, v] : run.stores) {
                 auto it = agreed.find(key);

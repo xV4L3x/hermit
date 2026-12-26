@@ -13,8 +13,6 @@ introduced each version - see `doc/hbc-format/bytecode-versions.md`). A missing
 compiler skips its version.
 """
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -23,23 +21,13 @@ import pytest
 import _libhbc
 from cli.literals import encode_slp_sequence, decode_slp, reencode_value_bytes
 from cli.project import HermitProject
+from testutil import hermes_compiler
 
 SAMPLES = Path(__file__).resolve().parents[3] / "seeder" / "samples"
-_LOCAL = Path.home() / ".local" / "share" / "hermit" / "hermes"
-
-
-def _compiler(version):
-    if version == 96:
-        return shutil.which("hermes")
-    env = os.environ.get(f"HERMES{version}")
-    if env and Path(env).exists():
-        return env
-    p = _LOCAL / f"hermes{version}"
-    return str(p) if p.exists() else None
 
 
 VERSIONS = [
-    pytest.param(v, marks=pytest.mark.skipif(_compiler(v) is None,
+    pytest.param(v, marks=pytest.mark.skipif(hermes_compiler(v) is None,
                                              reason=f"no hermes for HBC {v}"))
     for v in (94, 95, 96, 98, 99)
 ]
@@ -47,7 +35,7 @@ VERSIONS = [
 
 def _compile(version, sample, tmp_path):
     out = tmp_path / f"{Path(sample).stem}_v{version}.hbc"
-    r = subprocess.run([_compiler(version), "-emit-binary", "-g0", "-out", str(out),
+    r = subprocess.run([hermes_compiler(version), "-emit-binary", "-g0", "-out", str(out),
                         str(SAMPLES / sample)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert _libhbc.HBCFile.open(str(out)).version() == version
@@ -55,7 +43,7 @@ def _compile(version, sample, tmp_path):
 
 
 def _run(version, path):
-    r = subprocess.run([_compiler(version), str(path)], capture_output=True, text=True,
+    r = subprocess.run([hermes_compiler(version), str(path)], capture_output=True, text=True,
                        timeout=30)
     assert r.returncode == 0, r.stderr
     return r.stdout.splitlines()

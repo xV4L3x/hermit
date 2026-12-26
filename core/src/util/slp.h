@@ -18,6 +18,7 @@ namespace hbc {
 enum class SLPTag : uint8_t {
     Null = 0, True = 1, False = 2, Number = 3,
     LongString = 4, ShortString = 5, ByteString = 6, Integer = 7,
+    Undefined = 8,  // not a wire value: tag 6 means this from HBC v98 on
 };
 
 struct SLPElement {
@@ -33,7 +34,8 @@ inline bool isSLPStringTag(SLPTag t) {
 
 // Decodes `count` elements of `buf` starting at byte offset `start`. nullopt if
 // the buffer ends first (truncated, or a wrong offset). Never reads out of bounds.
+// `tag6IsUndefined`: FormatVersion::literalTag6IsUndefined() of the file.
 std::optional<std::vector<SLPElement>> decodeSLP(
-    const std::string& buf, uint32_t start, uint32_t count);
+    const std::string& buf, uint32_t start, uint32_t count, bool tag6IsUndefined = false);
 
 } // namespace hbc

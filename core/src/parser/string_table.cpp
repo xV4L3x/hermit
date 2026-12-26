@@ -49,8 +49,9 @@ uint32_t combineSurrogates(uint16_t hi, uint16_t lo) {
 // surrogate pair (high D800..DBFF followed by low DC00..DFFF) is one
 // supplementary character (emoji in real RN bundles) and becomes one 4-byte
 // UTF-8 sequence. An unpaired surrogate becomes U+FFFD, as in Hermes'
-// convertUTF16ToUTF8WithReplacements (used by RuntimeModule::getStringFromStringID).
-std::string utf16LeToUtf8(const uint8_t* src, uint32_t numCodeUnits) {
+// convertUTF16ToUTF8WithReplacements (used by RuntimeModule::getStringFromStringID),
+// or stays with `keepSurrogates`.
+std::string utf16LeToUtf8(const uint8_t* src, uint32_t numCodeUnits, bool keepSurrogates) {
     std::string result;
     result.reserve(numCodeUnits);
 
@@ -67,7 +68,7 @@ std::string utf16LeToUtf8(const uint8_t* src, uint32_t numCodeUnits) {
                 continue;
             }
         }
-        appendUtf8(result, (cu >= 0xD800 && cu <= 0xDFFF) ? 0xFFFD : cu);
+        appendUtf8(result, (cu >= 0xD800 && cu <= 0xDFFF && !keepSurrogates) ? 0xFFFD : cu);
     }
     return result;
 }
@@ -171,7 +172,7 @@ std::vector<StringEntry> resolveEntries(const uint8_t* data, const HBCFileHeader
 // is little-endian like the host, and `data` is page-aligned (mmap) with
 // 4-aligned section offsets.
 std::vector<std::string> parseStringTable(const uint8_t* data, const HBCFileHeader& hdr,
-                                          size_t fileSize, ValidationMode mode) {
+                                          size_t fileSize, ValidationMode mode, bool keepSurrogates) {
     const auto entries = resolveEntries(data, hdr, fileSize, mode);
 
     std::vector<std::string> result;
@@ -180,7 +181,7 @@ std::vector<std::string> parseStringTable(const uint8_t* data, const HBCFileHead
         if (se.verdict == StringVerdict::BadOverflowIndex || se.verdict == StringVerdict::OutsideFile) {
             result.emplace_back();  // nothing to read
         } else if (se.isUTF16) {
-            result.push_back(utf16LeToUtf8(data + se.storageOffset, se.charLength));
+            result.push_back(utf16LeToUtf8(data + se.storageOffset, se.charLength, keepSurrogates));
         } else {
             result.push_back(asciiToString(data + se.storageOffset, se.charLength));
         }

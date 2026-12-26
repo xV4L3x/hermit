@@ -3,7 +3,7 @@ hermit HBC core library
 """
 from __future__ import annotations
 import typing
-__all__: list[str] = ['AbstractValue', 'BasicBlock', 'BigIntInfo', 'CFGData', 'CFGEdge', 'CJSModuleInfo', 'CallSite', 'CallerSite', 'DebugInfoHeader', 'EdgeKind', 'EnvAccess', 'EnvKey', 'EnvSlotUse', 'EnvironmentInfo', 'ExceptionHandlerInfo', 'FileTooSmallError', 'FunctionInfo', 'HBCFile', 'HBCFileHeader', 'InstrValues', 'Instruction', 'InvalidMagicError', 'InvalidStringEntryError', 'LiteralSite', 'MetroModule', 'Module', 'ModuleExport', 'ModuleExports', 'OpcodeDesc', 'Operand', 'OperandType', 'ResolvedCall', 'ScopeVariable', 'Section', 'SourceLocation', 'StringEntry', 'StringKind', 'StringVerdict', 'StringXRef', 'TextifiedCallee', 'UnsupportedVersionError', 'ValidationMode', 'XRefKind', 'XRefSite', 'assemble_function', 'encode_instruction', 'identifier_hash', 'object_literal_uses_shape_table', 'opcode_table', 'operand_size']
+__all__: list[str] = ['AbstractValue', 'BasicBlock', 'BigIntInfo', 'CFGData', 'CFGEdge', 'CJSModuleInfo', 'CallSite', 'CallerSite', 'DebugInfoHeader', 'EdgeKind', 'EnvAccess', 'EnvKey', 'EnvSlotUse', 'EnvironmentInfo', 'ExceptionHandlerInfo', 'FileTooSmallError', 'FunctionInfo', 'HBCFile', 'HBCFileHeader', 'InstrValues', 'Instruction', 'InvalidMagicError', 'InvalidStringEntryError', 'LiteralSite', 'MetroModule', 'Module', 'ModuleExport', 'ModuleExports', 'OpcodeDesc', 'Operand', 'OperandType', 'ResolvedCall', 'ScopeVariable', 'Section', 'SourceLocation', 'StringEntry', 'StringKind', 'StringVerdict', 'StringXRef', 'TextifiedCallee', 'UnsupportedVersionError', 'ValidationMode', 'XRefKind', 'XRefSite', 'assemble_function', 'encode_instruction', 'identifier_hash', 'literal_tag6_is_undefined', 'object_literal_uses_shape_table', 'opcode_table', 'operand_size']
 class StringKind:
     """
     Members:
@@ -259,6 +259,9 @@ class Instruction:
     def operands(self) -> list[Operand]:
         ...
     @property
+    def switch_strings(self) -> list[str]:
+        ...
+    @property
     def switch_targets(self) -> list[int]:
         ...
 class OpcodeDesc:
@@ -436,8 +439,8 @@ class HBCFile:
         ...
     def debug_strings(self) -> list[str]:
         ...
-    def decompile(self, arg0: int) -> str:
-        ...
+    def decompile(self, function_index: int, nested: bool = False) -> str:
+        """Pseudo-JS of one function. nested=True writes its closures in place and declares every variable, for a self-contained result."""
     def disasm(self, arg0: int) -> list[Instruction]:
         ...
     def env_accesses(self, function_index: int) -> list[EnvAccess]:
@@ -1176,6 +1179,10 @@ def encode_instruction(version: int, opcode: int, operands: list[float]) -> byte
 def identifier_hash(data: bytes, is_utf16: bool = False) -> int:
     """
     Hermes's Identifier Hash Table hash of an encoded string (ASCII bytes, or UTF-16LE when is_utf16). ValueError on an odd UTF-16 length.
+    """
+def literal_tag6_is_undefined(version: int) -> bool:
+    """
+    True if tag 6 of a literal buffer is `undefined` (v98+) rather than a one-byte string index (v94-96). ValueError on an unsupported version.
     """
 def object_literal_uses_shape_table(version: int) -> bool:
     """

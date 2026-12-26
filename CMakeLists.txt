@@ -1,9 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
-project(hermit VERSION 0.3.0 LANGUAGES CXX)
+project(hermit VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Without a build type CMake compiles with no optimisation, about 10x slower.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
 
 # Dependencies
 # Development.Module (not the full Development) so manylinux wheels build: they

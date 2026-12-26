@@ -19,20 +19,10 @@ from cli.editor import StringEditState, _StrEditError, encode_string_commit
 from cli.repl import HermitREPL
 from test_editor_add_identifier import proj, sample  # noqa: F401 (fixtures)
 from test_identifier_add import EXPECTED
-from testutil import CX, HERMES, drive_strings
+from testutil import CX, HERMES, drive_strings, identifier_state, string_index
 
 ID = _libhbc.StringKind.Identifier
 BS = "\x7f"
-
-
-def _idx(p, value):
-    return list(p.hbc.strings()).index(value)
-
-
-def _state(p, idx):
-    xrefs = [x for x in p.hbc.string_xrefs() if x.string_index == idx]
-    return StringEditState(idx, p.hbc.strings(), p.hbc.string_kinds(),
-                           p.hbc.string_entries(), xrefs, p.hbc.functions())
 
 
 def _repl_rename(sample_path, old, new, monkeypatch):
@@ -49,7 +39,7 @@ def _repl_rename(sample_path, old, new, monkeypatch):
         return st
 
     monkeypatch.setattr(cli.editor, "run_string_editor", fake_editor)
-    r._edit_string(r.project, f"string:{_idx(r.project, old)}")
+    r._edit_string(r.project, f"string:{string_index(r.project, old)}")
     return r.project
 
 
@@ -57,7 +47,7 @@ def _repl_rename(sample_path, old, new, monkeypatch):
 
 
 def test_state_on_identifier(proj):
-    st = _state(proj, _idx(proj, "alpha"))
+    st = identifier_state(proj, string_index(proj, "alpha"))
     assert st.is_identifier is True
     assert st.adds_identifier is False
     # literal key + GetByIdShort in `read` + GetByIdShort in `main`
@@ -65,29 +55,29 @@ def test_state_on_identifier(proj):
 
 
 def test_state_merges_with(proj):
-    st = _state(proj, _idx(proj, "delta"))
+    st = identifier_state(proj, string_index(proj, "delta"))
     st.value = "gamma"
-    assert st.merges_with() == _idx(proj, "gamma")
+    assert st.merges_with() == string_index(proj, "gamma")
     st.value = "zeta"
     assert st.merges_with() is None
 
 
 def test_state_on_string_is_not_identifier(proj):
-    st = _state(proj, _idx(proj, "beta value"))
+    st = identifier_state(proj, string_index(proj, "beta value"))
     assert st.is_identifier is False
     st.value = "alpha"
     assert st.merges_with() is None
 
 
 def test_editor_rename_commits(proj):
-    st = _state(proj, _idx(proj, "alpha"))
+    st = identifier_state(proj, string_index(proj, "alpha"))
     drive_strings(st, BS * 5 + "zeta" + CX + "y")
     assert st.commit is True
     assert st.value == "zeta"
 
 
 def test_same_length_encoder_refuses_identifier(proj):
-    st = _state(proj, _idx(proj, "alpha"))
+    st = identifier_state(proj, string_index(proj, "alpha"))
     st.value = "omega"
     with pytest.raises(_StrEditError, match="hash stale"):
         encode_string_commit(st)
@@ -100,7 +90,7 @@ def test_repl_rename_rewrites_hash_same_length(sample, monkeypatch):
     """Same length ("alpha" -> "omega") still relocates: the hash changes."""
     p = _repl_rename(sample, "alpha", "omega", monkeypatch)
     assert p.is_patched is True
-    idx = _idx(p, "omega")
+    idx = string_index(p, "omega")
     assert p.hbc.string_kinds()[idx] == ID
     data = p.image_bytes
     recomputed = [
@@ -134,7 +124,7 @@ def test_repl_rename_unchanged_value_is_noop(sample, monkeypatch):
 
 def test_editor_rename_to_existing_name_commits(proj):
     """The merge warning is shown in the prompt; Y still renames."""
-    st = _state(proj, _idx(proj, "delta"))
+    st = identifier_state(proj, string_index(proj, "delta"))
     drive_strings(st, BS * 5 + "gamma" + CX + "y")
     assert st.commit is True
-    assert st.merges_with() == _idx(proj, "gamma")
+    assert st.merges_with() == string_index(proj, "gamma")

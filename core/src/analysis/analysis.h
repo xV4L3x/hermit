@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,11 @@ struct EnvModel {
     std::vector<std::vector<EnvAccess>>       accesses;
     std::vector<std::vector<EnvironmentInfo>> environments;
     std::vector<std::optional<EnvKey>>        captured;
+    // Environment -> the one whose slot keeps it alive between calls (the body
+    // scope of a v98+ generator).
+    std::map<EnvKey, EnvKey> keptIn;
+    // (function, offset of a closure instruction) -> environment it captures.
+    std::map<std::pair<uint32_t, uint32_t>, EnvKey> closureEnv;
     std::map<std::pair<EnvKey, uint32_t>, std::vector<EnvSlotUse>> slotUses;
 };
 
@@ -56,5 +62,11 @@ ValueGroup               computeValueGroup(
     const HBCFile& self, int64_t group, const std::vector<int64_t>& groupOf,
     const std::function<const ValueGroup*(int64_t)>& groupResult);
 std::vector<LiteralSite> computeLiteralSites(const HBCFile& self);
+// The literal a New{Array,Object}WithBuffer[Long] makes, false for any other
+// instruction. `shapeTable` from shapeTableBytes(), which points into the file.
+std::string_view         shapeTableBytes(const HBCFile& self);
+bool                     literalSiteFrom(const HBCFile& self, std::string_view shapeTable,
+                                         const FunctionInfo& func, const Instruction& instr,
+                                         LiteralSite& site);
 
 } // namespace hbc

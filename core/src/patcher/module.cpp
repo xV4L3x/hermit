@@ -5,6 +5,7 @@
 #include "format/opcodes.h"            // OpcodeInfo, getOpcodeTable, operandSize, JumpKind
 #include "format/opcode_categories.h"  // callArgInfo
 #include "disasm/disasm.h"      // disassemble()
+#include "parser/section_layout.h"  // alignUp()
 #include "util/sha1.h"
 
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -106,8 +106,6 @@ AssembledFunction assemble_function(uint32_t version, std::vector<AsmInstr> ir) 
 
 namespace {
 
-uint32_t align4(uint32_t x) { return (x + 3u) & ~3u; }
-
 void appendU32(std::vector<uint8_t>& v, uint32_t x) {
     const uint8_t* b = reinterpret_cast<const uint8_t*>(&x);
     v.insert(v.end(), b, b + 4);
@@ -118,13 +116,6 @@ uint32_t packSmallString(bool isUTF16, uint32_t offset, uint32_t length) {
     return (isUTF16 ? 1u : 0u) | ((offset & 0x7FFFFFu) << 1) | ((length & 0xFFu) << 24);
 }
 
-// Number of registers a CALLER must reserve at the top of its own frame, above
-// its locals, to set up an outgoing call (PreviousFrame, SavedIP, SavedCodeBlock,
-// ArgCount, NewTarget, CalleeClosureOrCB - the 6 fixed slots; `this` and the
-// explicit args sit directly above those). Hermes source:
-// include/hermes/BCGen/HBC/StackFrameLayout.h, CallerExtraRegistersAtEnd.
-constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
-
 // Safe minimum frameSize for `ir`: enough to cover every register it touches,
 // plus the call-setup window of any NEWLY INSERTED (origByteOffset == -1)
 // Call1..Call4 (see CallArgInfo's comment in opcode_categories.h for why only
@@ -132,7 +123,8 @@ constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
 // visible via register operands). A frameSize smaller than this makes the VM
 // overlap the callee's call-setup window with the caller's own live
 // registers: undefined reads or SIGSEGV, non-deterministically depending on
-// the exact value.
+// the exact value. The window is FormatVersion::callerExtraRegisters() fixed
+// slots, which depend on the version, plus `this` and the arguments.
 //
 // The overhead only ever applies to NEW Call1..Call4: a PRE-EXISTING one
 // (copied through from the original, correctly-compiled body) already has its
@@ -151,11 +143,13 @@ constexpr uint32_t kCallerExtraRegistersAtEnd = 6;
 // original - every instruction is new regardless of what its origByteOffset
 // happens to carry (the CLI reuses that field positionally for its own seed
 // bookkeeping) - so it passes false and every Call1..Call4 counts.
-uint32_t computeMinSafeFrameSize(const OpcodeInfo* table, const std::vector<AsmInstr>& ir,
+uint32_t computeMinSafeFrameSize(uint32_t version, const OpcodeInfo* table,
+                                 const std::vector<AsmInstr>& ir,
                                  bool trustPreExistingCallWindows) {
     uint32_t maxReg         = 0;
     bool     anyReg         = false;
     uint32_t maxCallOverhead = 0;
+    const uint32_t extraRegisters = formatForVersion(version)->callerExtraRegisters();
     for (const AsmInstr& a : ir) {
         const OpcodeInfo& info = table[a.opcode];
         if (!info.mnemonic)
@@ -175,7 +169,7 @@ uint32_t computeMinSafeFrameSize(const OpcodeInfo* table, const std::vector<AsmI
                        // already covered by the original frameSize
         const CallArgInfo ci = callArgInfo(info.mnemonic);
         if (ci.isCall) {
-            const uint32_t overhead = kCallerExtraRegistersAtEnd + ci.fixedArgs;
+            const uint32_t overhead = extraRegisters + ci.fixedArgs;
             if (overhead > maxCallOverhead) maxCallOverhead = overhead;
         }
     }
@@ -281,7 +275,7 @@ Module Module::from(const HBCFile& file) {
     // index order and shared bodies.
     m.bytecodeBlob_.assign(raw + blobStart, raw + blobEnd);
 
-    m.oldInfoStart_       = align4(blobEnd);
+    m.oldInfoStart_       = alignUp(blobEnd, 4);
     const uint32_t dbgOff = fmt->debugInfoOffset(h);
     m.oldDebugInfoOffset_ = dbgOff;
 
@@ -338,8 +332,8 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
     std::vector<Instruction> orig = disassemble(
         bytecodeBlob_.data() + bodyPos, fsRef.origSize, version_, {}, {});
     for (const Instruction& x : orig) {
-        if (x.mnemonic == "SwitchImm")
-            throw std::runtime_error("Module: the function contains SwitchImm - not supported");
+        if (isTableSwitch(x.mnemonic))
+            throw std::runtime_error("Module: the function contains " + x.mnemonic + " - not supported");
         if (x.mnemonic.rfind("SaveGenerator", 0) == 0)
             throw std::runtime_error("Module: the function is a generator (SaveGenerator) - not supported");
         if (x.mnemonic == "???")
@@ -357,10 +351,9 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
     // registers/call window `ir` actually uses (see computeMinSafeFrameSize).
     // Pre-existing Call1..Call4 (copied through from the original body) are
     // trusted: this is a replacement of an already-compiled function.
-    const uint32_t safeMin = computeMinSafeFrameSize(table, ir, /*trustPreExistingCallWindows=*/true);
-    uint32_t effectiveFrameSize = frameSize;
-    const bool frameSizeBumped  = safeMin > effectiveFrameSize;
-    if (frameSizeBumped) effectiveFrameSize = safeMin;
+    const uint32_t safeMin = computeMinSafeFrameSize(version_, table, ir, /*trustPreExistingCallWindows=*/true);
+    const uint32_t effectiveFrameSize = std::max(frameSize, safeMin);
+    const bool frameSizeBumped        = safeMin > frameSize;
 
     // SmallFuncHeader.frameSize is 7 bits; overflowed functions have a 32-bit field.
     if (!fsRef.overflowed && effectiveFrameSize > 127)
@@ -392,18 +385,6 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
     fsRef.requestedFrameSize = frameSize;
 }
 
-uint32_t Module::queueNewString(const char* who, const std::string& value, StringKind kind) {
-    if (value.empty())
-        throw std::invalid_argument(std::string(who) + ": empty string");
-    for (unsigned char c : value)
-        if (c >= 0x80)
-            throw std::invalid_argument(
-                std::string(who) + ": non-ASCII character - only ASCII strings can be "
-                "added (a string with other characters is stored as UTF-16, not supported)");
-    pendingStrings_.push_back({value, kind, /*isUtf16=*/false});
-    return origStringCount_ + static_cast<uint32_t>(pendingStrings_.size()) - 1;
-}
-
 uint32_t Module::queueNewStringRaw(const char* who, const std::string& bytes, bool isUtf16,
                                    StringKind kind) {
     if (bytes.empty())
@@ -412,6 +393,15 @@ uint32_t Module::queueNewStringRaw(const char* who, const std::string& bytes, bo
         throw std::invalid_argument(std::string(who) + ": odd byte size on a UTF-16 string");
     pendingStrings_.push_back({bytes, kind, isUtf16});
     return origStringCount_ + static_cast<uint32_t>(pendingStrings_.size()) - 1;
+}
+
+uint32_t Module::queueNewString(const char* who, const std::string& value, StringKind kind) {
+    for (unsigned char c : value)
+        if (c >= 0x80)
+            throw std::invalid_argument(
+                std::string(who) + ": non-ASCII character - only ASCII strings can be "
+                "added (a string with other characters is stored as UTF-16, not supported)");
+    return queueNewStringRaw(who, value, /*isUtf16=*/false, kind);
 }
 
 uint32_t Module::add_string(const std::string& value) {
@@ -733,17 +723,16 @@ uint32_t Module::add_function(std::vector<AsmInstr> ir, uint32_t frameSize) {
             throw std::runtime_error("Module::add_function: opcode " +
                                      std::to_string(a.opcode) + " unknown");
         if (info.jumpKind == JumpKind::Switch)
-            throw std::runtime_error("Module::add_function: SwitchImm not supported");
+            throw std::runtime_error("Module::add_function: " + std::string(info.mnemonic) + " not supported");
     }
 
     // Raise the caller's frameSize to a safe minimum if it's too small for the
     // registers/call window `ir` actually uses (see computeMinSafeFrameSize).
     // No original body exists for a brand-new function, so every
     // Call1..Call4 counts regardless of its origByteOffset.
-    const uint32_t safeMin = computeMinSafeFrameSize(table, ir, /*trustPreExistingCallWindows=*/false);
-    uint32_t effectiveFrameSize = frameSize;
-    const bool frameSizeBumped  = safeMin > effectiveFrameSize;
-    if (frameSizeBumped) effectiveFrameSize = safeMin;
+    const uint32_t safeMin = computeMinSafeFrameSize(version_, table, ir, /*trustPreExistingCallWindows=*/false);
+    const uint32_t effectiveFrameSize = std::max(frameSize, safeMin);
+    const bool frameSizeBumped        = safeMin > frameSize;
 
     if (effectiveFrameSize > 127)
         throw std::runtime_error("Module::add_function: frameSize " +
@@ -987,16 +976,15 @@ std::vector<uint8_t> Module::serialize() {
     lp += static_cast<uint32_t>(ss.overflowTable.size());
     lp += static_cast<uint32_t>(ss.storage.size());
     for (const MidSection& ms : newMidSections) {
-        const uint32_t a = ms.align ? ms.align : 1;
-        lp = (lp + a - 1) & ~(a - 1);
+        lp = alignUp(lp, ms.align ? ms.align : 1);
         lp += static_cast<uint32_t>(ms.bytes.size());
     }
-    const uint32_t newBlobStart = align4(lp);
+    const uint32_t newBlobStart = alignUp(lp, 4);
     const int64_t  frontDelta   =
         static_cast<int64_t>(newBlobStart) - static_cast<int64_t>(blobStart_);
 
     const uint32_t newBlobEnd   = newBlobStart + static_cast<uint32_t>(newBlob.size());
-    const uint32_t newInfoStart = align4(newBlobEnd);
+    const uint32_t newInfoStart = alignUp(newBlobEnd, 4);
     const int64_t  delta        = static_cast<int64_t>(newInfoStart) - static_cast<int64_t>(oldInfoStart_);
 
     // New debugInfoOffset. Also the infoOffset of an added function: it points
@@ -1043,12 +1031,16 @@ std::vector<uint8_t> Module::serialize() {
     // 6. Rewrite the function table (small header + overflow large header). The
     //    per-version byte layout is handled by the format module.
     const FuncState* dirty = dirtyIdx >= 0 ? &funcs_[dirtyIdx] : nullptr;
+    // The edited function and, with editAll, its whole shared group.
+    auto bodyChanged = [&](uint32_t i) {
+        return dirty && (static_cast<int64_t>(i) == dirtyIdx ||
+                         (dirty->editAll && std::find(dirty->shareGroup.begin(), dirty->shareGroup.end(), i) !=
+                                                dirty->shareGroup.end()));
+    };
     for (uint32_t i = 0; i < count; ++i) {
         FuncState& fs = funcs_[i];
 
-        const bool inGroup = dirty && dirty->editAll &&
-            std::find(dirty->shareGroup.begin(), dirty->shareGroup.end(), i) != dirty->shareGroup.end();
-        const bool changedBody = (static_cast<int64_t>(i) == dirtyIdx) || inGroup;
+        const bool changedBody = bodyChanged(i);
 
         const int64_t newOff  = newBodyOffsetOf(fs);
         const uint32_t newSz  = changedBody ? newDirtySize : fs.origSize;
@@ -1095,9 +1087,7 @@ std::vector<uint8_t> Module::serialize() {
     std::unordered_set<size_t> relocatedEH;
     for (uint32_t i = 0; i < count && dirty; ++i) {
         const FuncState& fs = funcs_[i];
-        const bool inGroup = dirty->editAll &&
-            std::find(dirty->shareGroup.begin(), dirty->shareGroup.end(), i) != dirty->shareGroup.end();
-        if ((static_cast<int64_t>(i) != dirtyIdx && !inGroup) || !fs.hasEH) continue;
+        if (!bodyChanged(i) || !fs.hasEH) continue;
 
         if (fs.origInfoOffset < oldInfoStart_)
             throw std::runtime_error("Module: function " + std::to_string(i) +
@@ -1169,8 +1159,7 @@ std::vector<uint8_t> Module::serialize() {
 
     uint32_t op = static_cast<uint32_t>(out.size());
     for (const MidSection& ms : newMidSections) {
-        const uint32_t a = ms.align ? ms.align : 1;
-        const uint32_t aligned = (op + a - 1) & ~(a - 1);
+        const uint32_t aligned = alignUp(op, ms.align ? ms.align : 1);
         out.insert(out.end(), aligned - op, 0u);
         put(ms.bytes);
         op = aligned + static_cast<uint32_t>(ms.bytes.size());

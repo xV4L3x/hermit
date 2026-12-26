@@ -1,6 +1,6 @@
 // Algorithm:
-//   1. Leaders: the first instruction, every jump target, the instruction
-//      after every jump or terminator, and every generator resume point
+//   1. Leaders: the first instruction, every jump target, every catch, the
+//      instruction after every jump or terminator, and every generator resume point
 //      (SaveGenerator target; SaveGenerator itself does not end its block).
 //   2. Blocks: the ranges [leader_i, leader_{i+1}).
 //   3. Successors, from the jumpKind of each block's last instruction.
@@ -12,6 +12,7 @@
 
 #include "cfg/cfg.h"
 #include "format/opcodes.h"
+#include "hbc/format_version.h"
 
 #include <algorithm>
 #include <functional>
@@ -32,10 +33,19 @@ static uint32_t jumpTarget(const Instruction& instr) {
     return relativeTarget(instr, instr.operands[0].i32);
 }
 
-// SwitchImm default target: operand 2 (Addr32). Case targets are in
-// instr.switchTargets, already resolved by the disassembler.
+// Default target of a table switch: operand 2, or 3 for StringSwitchImm. Case
+// targets are in instr.switchTargets, already resolved by the disassembler.
 static uint32_t switchDefaultTarget(const Instruction& instr) {
-    return relativeTarget(instr, instr.operands[2].i32);
+    return relativeTarget(instr, instr.operands[instr.mnemonic == "StringSwitchImm" ? 3 : 2].i32);
+}
+
+// A call to a builtin that always throws. From v98 on nothing else marks the end of
+// the block: a catch, for one, can come right after.
+static bool alwaysThrows(const Instruction& instr, const FormatVersion* format) {
+    if (instr.mnemonic.rfind("CallBuiltin", 0) != 0 || instr.operands.size() < 2 || !format) return false;
+    const char* name = format->builtinName(instr.operands[1].u32);
+    const std::string builtin = name ? name : "";
+    return builtin == "HermesBuiltin.throwTypeError" || builtin == "HermesBuiltin.throwReferenceError";
 }
 
 static bool isFullSwitch(const Instruction& instr) {
@@ -58,9 +68,14 @@ CFGData buildCFG(
     std::unordered_set<uint32_t> leaders;
     leaders.insert(instrs[0].offset);
 
+    const FormatVersion* format = formatForVersion(version);
+    std::unordered_set<uint32_t> targets;
+    for (const auto& eh : handlers) targets.insert(eh.target);
+
     for (uint32_t i = 0; i < instrs.size() && table; i++) {
         const Instruction& instr = instrs[i];
         const OpcodeInfo& info = table[instr.opcode];
+        if (targets.count(instr.offset)) leaders.insert(instr.offset);
         if (!info.mnemonic || info.jumpKind == JumpKind::None) continue;
 
         // SaveGenerator does not end its block (it falls through to the Ret
@@ -144,7 +159,10 @@ CFGData buildCFG(
 
             case JumpKind::None:
             case JumpKind::GeneratorSave:  // a resume point right after it splits the block
-                if (hasNext)
+                // Nothing falls into a catch. One right after a call means that the call
+                // never returns: the compiler knew, and left no mark (Hermes writes
+                // Unreachable only in builds with asserts).
+                if (hasNext && !alwaysThrows(last, format) && !targets.count(cfg.blocks[b + 1].startOffset))
                     addEdge(b, cfg.blocks[b + 1].startOffset, EdgeKind::FallThrough);
                 break;
 
@@ -200,7 +218,11 @@ CFGData buildCFG(
                 addEdge(b, jumpTarget(instr), EdgeKind::GeneratorResume);
         }
 
-    // ---- 5. Back-edges ------------------------------------------------------
+    markLoops(cfg);
+    return cfg;
+}
+
+void markLoops(CFGData& cfg) {
     enum class Color : uint8_t { White, Gray, Black };
     std::vector<Color> color(cfg.blocks.size(), Color::White);
 
@@ -208,7 +230,8 @@ CFGData buildCFG(
         color[bid] = Color::Gray;
         for (auto& edge : cfg.blocks[bid].successors) {
             if (color[edge.targetId] == Color::Gray) {
-                edge.kind = EdgeKind::BackEdge;
+                // An exception edge stays one: it isn't a jump of the block.
+                if (edge.kind != EdgeKind::ExceptionHandler) edge.kind = EdgeKind::BackEdge;
                 cfg.blocks[edge.targetId].isLoopHeader = true;
                 cfg.hasLoops = true;
             } else if (color[edge.targetId] == Color::White) {
@@ -219,8 +242,6 @@ CFGData buildCFG(
     };
 
     dfs(cfg.entryId);
-
-    return cfg;
 }
 
 } // namespace hbc

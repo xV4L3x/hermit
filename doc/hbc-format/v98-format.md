@@ -76,6 +76,20 @@ v98 shipped stores a single `{ sourceLocations }` (4 bytes), not the v94-96
 three-word `{ source locations, scope descriptor, textified callees }` (12
 bytes). (`lexicalData` was deleted within the v98 window.)
 
+### Debug info section — shorter header, another location stream
+
+`DebugInfoHeader` has 4 words instead of 7: `filenameCount`,
+`filenameStorageSize`, `fileRegionCount`, `debugDataSize`. The data is all source
+locations: scope descriptors, textified callees and the debug string table are
+gone, and with them the names of the variables.
+
+A function's stream (signed LEB128) starts with `functionIndex, line, column,
+envIdx`. Each entry is `addressDelta` (-1 ends the stream), then `lineDelta`: bit 0
+says that there is a location (if clear, the entry ends here), bit 1 that a
+statement delta follows, bit 2 that an `envIdx` delta follows, bits 3 and up are
+the line delta. Then `columnDelta` and the two optional deltas. See
+`FunctionDebugInfoDeserializer` in Hermes' `DebugInfo.h`.
+
 ### Object literals — shape table (unchanged from the first v98)
 
 `NewObjectWithBuffer (dst, shapeTableIndex, valueBufferIdx)`: the key-buffer

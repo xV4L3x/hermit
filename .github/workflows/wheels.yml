@@ -86,7 +86,7 @@ jobs:
   publish-hermit:
     name: Publish hermit-hbc to PyPI
     if: github.ref_type == 'tag'
-    needs: [hermit-wheel]
+    needs: [hermit-wheel, publish-libhbc]  # it depends on that exact libhbc
     runs-on: ubuntu-22.04
     environment: pypi-hermit
     permissions:

@@ -15,7 +15,7 @@ namespace hbc {
 // Function-info section layout:
 //   if hasExceptionHandler: uint32 count, then count x HBCExceptionHandlerInfo
 //   if hasDebugInfo (v94-96): 3 x uint32 { debugOffset, scopeDescOffset, textifiedCalleesOffset }
-//   if hasDebugInfo (v98):    2 x uint32 { sourceLocations, lexicalData }
+//   if hasDebugInfo (v98+):   1 x uint32 { sourceLocations }
 // Handler offsets are relative to the start of the function's bytecode.
 void parseExceptionHandlers(
     const uint8_t*             fileData,

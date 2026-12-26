@@ -12,7 +12,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hermit-hbc"
-version = "0.3.0"            # lockstep with cli/_version.py + CMakeLists.txt + libhbc
+version = "0.4.0"            # lockstep with cli/_version.py + CMakeLists.txt + libhbc
 description = "Hermes Reverse Engineering & Manipulation Interactive Toolkit — disassemble, decompile and structurally patch React Native Hermes bytecode"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "libhbc==0.3.0",         # native bindings; kept in lockstep with this version
+    "libhbc==0.4.0",         # native bindings; kept in lockstep with this version
     "rich>=13",
     "prompt_toolkit>=3",
     "click>=8",

@@ -222,7 +222,7 @@ private:
     uint32_t version_ = 0;
 
     std::vector<uint8_t>     header_;        // 128 bytes
-    std::vector<uint8_t>     funcHeaders_;   // 16 * count (raw SmallFuncHeader)
+    std::vector<uint8_t>     funcHeaders_;   // raw small headers, 16 or 12 (v98+) bytes each
 
     std::vector<uint8_t>     kindTable_;     // string kind table
     std::vector<uint8_t>     idHash_;        // identifier hash table (4 bytes per Identifier)
@@ -235,7 +235,7 @@ private:
     std::vector<uint8_t>     infoBlob_;      // function-info sections (overflow FunctionHeader + EH + debug)
     std::vector<uint8_t>     debugBlob_;     // debug info section
 
-    uint32_t funcTableEnd_       = 0;   // 128 + count*16 (start of the kind table)
+    uint32_t funcTableEnd_       = 0;   // start of the kind table
     uint32_t blobStart_          = 0;   // lowest function offset (NOT funcs_[0].origOffset)
     uint32_t oldInfoStart_       = 0;
     uint32_t oldDebugInfoOffset_ = 0;

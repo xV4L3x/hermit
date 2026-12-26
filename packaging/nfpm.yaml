@@ -7,9 +7,9 @@
 # VERSION, ARCH and APPDIR come from the environment. nfpm expands env vars only
 # in top-level scalar fields, NOT in contents.src globs, so the CI renders this
 # file with envsubst first (see .github/workflows/release.yml). To build by hand:
-#   VERSION=0.3.0 ARCH=amd64 APPDIR=dist/hermit-0.3.0-linux-x86_64 \
+#   VERSION=0.4.0 ARCH=amd64 APPDIR=dist/hermit-0.4.0-linux-x86_64 \
 #     envsubst '${VERSION} ${ARCH} ${APPDIR}' < packaging/nfpm.yaml > /tmp/nfpm.yaml
-#   nfpm pkg -f /tmp/nfpm.yaml -p deb -t dist/hermit_0.3.0_amd64.deb
+#   nfpm pkg -f /tmp/nfpm.yaml -p deb -t dist/hermit_0.4.0_amd64.deb
 
 name: hermit
 arch: ${ARCH}

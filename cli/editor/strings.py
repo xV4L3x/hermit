@@ -47,7 +47,7 @@ def encode_string_commit(state: "StringEditState") -> dict:
 
 def encode_string_relocation_commit(state: "StringEditState") -> bytes | None:
     """Relocation path: the encoded bytes, or None if the value is unchanged.
-    Choosing between patch and relocation is up to `cli/repl.py._edit_string`,
+    Choosing between patch and relocation is up to `EditCommand._edit_string`,
     which knows `is_shared` and always relocates an Identifier."""
     if state.value == state.original:
         return None
@@ -475,9 +475,6 @@ def run_string_editor(str_idx=0, strings=(), kinds=(), entries=(), xrefs=(),
         if state.mode == "exit_ask":
             if state.is_add:
                 prompt = f" new {_what()} - add it to the string table? "
-            elif state.is_identifier:
-                n = state.site_count
-                prompt = f" rename the identifier at all {n} site{'' if n == 1 else 's'}? "
             else:
                 prompt = " string modified - apply to the in-memory image? "
             return apply_discard_cancel_bar(prompt)

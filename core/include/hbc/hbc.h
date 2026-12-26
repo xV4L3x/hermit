@@ -122,11 +122,13 @@ struct Instruction {
     uint8_t              opcode;
     std::string          mnemonic;  // e.g. "LoadParam", "Ret"
     std::vector<Operand> operands;
-    // SwitchImm only: jump table, one target per case, ordered by case value
-    // (index i = case operands[3].u32 + i). Targets are offsets from the start
+    // Table switches only: one target per case, in table order. SwitchImm and
+    // UIntSwitchImm: index i = case operands[3].u32 + i. StringSwitchImm: index
+    // i = case switchStrings[i]. Targets are offsets from the start
     // of the function's bytecode. Empty for other opcodes, or if the
     // disassembler had no file buffer (see disassemble()).
     std::vector<uint32_t> switchTargets;
+    std::vector<std::string> switchStrings;  // StringSwitchImm only: the case labels
 };
 
 // Static description of an opcode, exposed to the Python bytecode editor to
@@ -455,6 +457,8 @@ struct Section {
 // Hermes calls them scopeDescDataOffset, textifiedCalleeOffset,
 // stringTableOffset and debugDataSize (same values, read as the start of the
 // following sub-section).
+// v98+: a 4-field header, whose data is all source locations. The last three
+// sub-sections are empty: variables have no names there.
 struct DebugInfoHeader {
     uint32_t filenameCount;
     uint32_t filenameStorageSize;
@@ -495,12 +499,15 @@ public:
 
     ValidationMode validation_mode() const;
 
-    uint32_t version() const;  // 94, 95 or 96
+    uint32_t version() const;  // 94, 95, 96, 98 or 99
 
     // Header, referencing the mapped file.
     const HBCFileHeader& header() const;
 
     const std::vector<std::string>&  strings()                      const;
+    // Same, but an unpaired surrogate stays as it is (3 bytes, WTF-8) instead of
+    // becoming U+FFFD: not valid UTF-8.
+    const std::vector<std::string>& strings_wtf8() const;
     const std::vector<FunctionInfo>& functions()                    const;
     const std::vector<StringKind>&   stringKinds()                  const;
     const std::vector<StringEntry>&  string_entries()               const;
@@ -521,7 +528,11 @@ public:
     const std::vector<StringXRef>&   string_xrefs()                 const;
     const StringXRef*                string_xref(uint32_t stringIndex) const;
     const std::vector<CallSite>&     call_graph()                   const;
+    // Whether a CallDirect* names this function.
+    bool                             called_directly(uint32_t functionIndex) const;
     const std::vector<MetroModule>&   recover_modules()              const;
+    // The module whose factory is this function, if any.
+    std::optional<uint32_t>          factory_module(uint32_t functionIndex) const;
     // Metro entry points: the module ids passed to `__r(id)` in the global
     // function, in call order (empty if the file is not a Metro bundle).
     const std::vector<uint32_t>&     metro_entry_modules()          const;
@@ -532,9 +543,15 @@ public:
     // global function, or not traceable, or the function is never created by
     // a CreateClosure*/CreateGenerator*).
     // env_slot_uses(): every load/store of one slot, across the whole file.
-    std::vector<EnvAccess>           env_accesses(uint32_t functionIndex) const;
-    std::vector<EnvironmentInfo>     environments(uint32_t functionIndex) const;
+    const std::vector<EnvAccess>&    env_accesses(uint32_t functionIndex) const;
+    const std::vector<EnvironmentInfo>& environments(uint32_t functionIndex) const;
     std::optional<EnvKey>            captured_environment(uint32_t functionIndex) const;
+    // The environment that holds `env` in one of its slots, if any (the body
+    // scope of a v98+ generator lives in the scope of the function around it).
+    std::optional<EnvKey>            environment_holder(const EnvKey& env) const;
+    // The environment captured at one creation site. It differs from the above
+    // when a function is created in several places (v98+ inlining).
+    std::optional<EnvKey>            closure_environment(uint32_t functionIndex, uint32_t offset) const;
     std::vector<EnvSlotUse>          env_slot_uses(const EnvKey& env, uint32_t slot) const;
     // Value analysis, computed per Metro module (the module's functions share
     // their environment slots) or for the functions outside every module.
@@ -542,7 +559,7 @@ public:
     // value is known, in offset order. env_slot_value(): the value every store
     // of that slot agrees on, if any. function_module(): the Metro module the
     // function belongs to (its factory or a function nested in it).
-    std::vector<InstrValues>         value_flow(uint32_t functionIndex) const;
+    const std::vector<InstrValues>&  value_flow(uint32_t functionIndex) const;
     std::optional<AbstractValue>     env_slot_value(const EnvKey& env, uint32_t slot) const;
     std::optional<uint32_t>          function_module(uint32_t functionIndex) const;
     // The module of every function at once (index-aligned to functions()): the
@@ -578,7 +595,9 @@ public:
     std::vector<uint32_t>            identifier_hashes()            const;
     std::vector<std::string>         source_files()                 const;
     std::vector<SourceLocation>      source_locations(uint32_t functionIndex) const;
-    std::string                      decompile(uint32_t functionIndex) const;
+    // `nested`: write every closure in place, as a function expression, and
+    // declare registers and captured variables, so the output is self-contained.
+    std::string                      decompile(uint32_t functionIndex, bool nested = false) const;
     DebugInfoHeader                  debug_info_header()            const;
     std::vector<ScopeVariable>       scope_variables(uint32_t functionIndex)   const;
     std::vector<TextifiedCallee>     textified_callees(uint32_t functionIndex) const;
@@ -611,7 +630,7 @@ struct InvalidMagicError : std::runtime_error {
     InvalidMagicError() : std::runtime_error("Not a valid HBC file (bad magic)") {}
 };
 
-// Version not in SUPPORTED_VERSIONS.
+// Version that hermit does not read (see validateHeader in parser.cpp).
 struct UnsupportedVersionError : std::runtime_error {
     explicit UnsupportedVersionError(uint32_t v)
         : std::runtime_error("Unsupported HBC version: " + std::to_string(v)) {}

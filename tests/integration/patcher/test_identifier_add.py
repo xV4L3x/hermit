@@ -7,38 +7,26 @@ only an assert, so the release VM has no check. The tests run on the VM of each
 version (94, 95, 96):
 
 - `identifier_hash` recomputed over every Identifier equals the stored table;
-- a `PutById` whose name is a `String` entry crashes the VM, the same name added
-  with `add_identifier` works.
+- a `PutById` redirected to a name added with `add_identifier` works. With a
+  `String` entry the VM reads an invalid symbol: undefined behaviour, not tested.
 
 Sample: `seeder/samples/identifiers.js`, compiled at test time (`-g0`).
 """
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import _libhbc
+from testutil import hermes_compiler
 
 SAMPLE = Path(__file__).resolve().parents[3] / "seeder" / "samples" / "identifiers.js"
-_LOCAL = Path.home() / ".local" / "share" / "hermit" / "hermes"
 EXPECTED = ["1", "1", "7", "7", "beta value"]
 
 
-def _compiler(version):
-    if version == 96:
-        return shutil.which("hermes")
-    env = os.environ.get(f"HERMES{version}")
-    if env and Path(env).exists():
-        return env
-    p = _LOCAL / f"hermes{version}"
-    return str(p) if p.exists() else None
-
-
 VERSIONS = [
-    pytest.param(v, marks=pytest.mark.skipif(_compiler(v) is None,
+    pytest.param(v, marks=pytest.mark.skipif(hermes_compiler(v) is None,
                                              reason=f"no hermes for HBC {v}"))
     for v in (94, 95, 96, 98)
 ]
@@ -46,14 +34,14 @@ VERSIONS = [
 
 def _compile(version, tmp_path):
     out = tmp_path / f"identifiers_v{version}.hbc"
-    r = subprocess.run([_compiler(version), "-emit-binary", "-g0", "-out", str(out),
+    r = subprocess.run([hermes_compiler(version), "-emit-binary", "-g0", "-out", str(out),
                         str(SAMPLE)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return out
 
 
 def _run(version, path):
-    return subprocess.run([_compiler(version), str(path)], capture_output=True,
+    return subprocess.run([hermes_compiler(version), str(path)], capture_output=True,
                           text=True, timeout=30)
 
 
@@ -126,18 +114,6 @@ def test_original_sample_runs(version, tmp_path):
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-def test_putbyid_on_string_kind_crashes_vm(version, tmp_path):
-    """Name of a PutById redirected to a String entry: no symbol exists for it."""
-    path = _compile(version, tmp_path)
-    f = _libhbc.HBCFile.open(str(path))
-    beta = f.strings().index("beta value")
-    assert f.string_kinds()[beta] == _libhbc.StringKind.String
-    bad = tmp_path / "bad.hbc"
-    bad.write_bytes(_redirect_put(path.read_bytes(), f, beta))
-    assert _run(version, bad).returncode != 0
-
-
-@pytest.mark.parametrize("version", VERSIONS)
 def test_add_identifier_used_by_putbyid(version, tmp_path):
     """`o.delta = 4` rewritten as `o.epsilon = 4`: the read of `o.delta` gives
     undefined, so `o.gamma + o.delta` prints NaN, and the VM does not crash."""
@@ -163,17 +139,3 @@ def test_add_identifier_used_by_putbyid(version, tmp_path):
     r = _run(version, patched)
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == ["1", "1", "NaN", "7", "beta value"]
-
-
-@pytest.mark.parametrize("version", VERSIONS)
-def test_add_string_same_name_still_crashes(version, tmp_path):
-    """The same name added as a String (add_string) is not a symbol: crash."""
-    path = _compile(version, tmp_path)
-    f = _libhbc.HBCFile.open(str(path))
-    m = _libhbc.Module.from_hbcfile(f)
-    idx = m.add_string("epsilon")
-    added = bytes(m.serialize())
-    g = _libhbc.HBCFile.from_bytes(added)
-    bad = tmp_path / "bad.hbc"
-    bad.write_bytes(_redirect_put(added, g, idx))
-    assert _run(version, bad).returncode != 0

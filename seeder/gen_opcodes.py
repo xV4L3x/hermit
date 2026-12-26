@@ -88,7 +88,7 @@ def parse_def(path):
         (re.compile(r'\bDEFINE_JUMP_3\(\s*(\w+)\s*\)'), 3),
     ]
     expanded  = []
-    jump_names: set = set()   # nomi opcode (Short e Long) generati da DEFINE_JUMP_*
+    jump_names: set = set()   # opcode names (Short and Long) made by DEFINE_JUMP_*
     for line in filtered:
         # Skip #define lines (macro definitions, not invocations):
         # "#define DEFINE_JUMP_1(name) ..." becomes a single line after joining;
@@ -141,14 +141,15 @@ def _jump_kind(name: str, args: list, jump_names: set) -> str:
         return 'JumpKind::Throw'
     if name == 'Ret':
         return 'JumpKind::Return'
-    if name == 'SwitchImm':
+    if name in ('SwitchImm', 'UIntSwitchImm', 'StringSwitchImm'):
         return 'JumpKind::Switch'
     if name in ('SaveGenerator', 'SaveGeneratorLong'):
         # Declared with DEFINE_JUMP_1, but it does not jump: execution falls
         # through to the Ret that yields, and the address is the resume point
         # (saveGenerator(..., IPADD(op1)) in lib/VM/Interpreter.cpp).
         return 'JumpKind::GeneratorSave'
-    if name in jump_names:
+    # Jumps declared with DEFINE_OPCODE_3 instead of DEFINE_JUMP_* (v98+).
+    if name in jump_names or name.startswith(('JmpBuiltinIs', 'JmpTypeOfIs')):
         # 1 operand (Addr8/Addr32 only) -> unconditional jump (Jmp, JmpLong)
         # 2+ operands -> conditional jump (condition + address)
         return 'JumpKind::Unconditional' if len(args) == 1 else 'JumpKind::Conditional'

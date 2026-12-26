@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 
-from cli.literals import SLPError, SLPTag, decode_slp
+from cli.literals import SLPError, SLPTag, decode_slp, tag6_is_undefined
 
 MAX_BODY = 40      # characters of the preview, brackets and ellipsis included
 MAX_STRING = 12    # characters of one string element before it is cut
@@ -65,6 +65,7 @@ class LiteralPreview:
                           self._hbc.obj_key_buffer(),
                           self._hbc.obj_value_buffer())
             self._strings = self._hbc.strings()
+            self._tag6_undefined = tag6_is_undefined(self._hbc)
 
     # (plain, ansi) of one decoded element
     def _element(self, e) -> tuple[str, str]:
@@ -78,6 +79,7 @@ class LiteralPreview:
         if e.tag == SLPTag.NULL:   plain = "null"
         elif e.tag == SLPTag.TRUE:  plain = "true"
         elif e.tag == SLPTag.FALSE: plain = "false"
+        elif e.tag == SLPTag.UNDEFINED: plain = "undefined"
         elif e.tag == SLPTag.NUMBER: plain = _number(e.value)
         else:                        plain = str(e.value)          # Integer
         return plain, f"{_YELLOW}{plain}{_RESET}"
@@ -143,8 +145,8 @@ class LiteralPreview:
         arr, keys, vals = self._bufs
         try:
             if is_obj:
-                ks = decode_slp(keys, ops[3].u32, count)
-                vs = decode_slp(vals, ops[4].u32, count)
+                ks = decode_slp(keys, ops[3].u32, count, tag6_undefined=self._tag6_undefined)
+                vs = decode_slp(vals, ops[4].u32, count, tag6_undefined=self._tag6_undefined)
                 items = []
                 for k, v in zip(ks, vs):
                     kp, ka = self._key(k)
@@ -153,7 +155,7 @@ class LiteralPreview:
                 body = self._join(items, "{", "}") if items else "{}"
                 tag = f"[object][{ops[3].u32}, {ops[4].u32}]"
             else:
-                es = decode_slp(arr, ops[3].u32, count)
+                es = decode_slp(arr, ops[3].u32, count, tag6_undefined=self._tag6_undefined)
                 items = [self._element(e) for e in es]
                 body = self._join(items, "[", "]") if items else "[]"
                 tag = f"[array][{ops[3].u32}]"

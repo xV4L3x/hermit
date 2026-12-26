@@ -24,6 +24,10 @@ add_library(hbc STATIC
     src/analysis/environments.cpp
     src/analysis/values.cpp
     src/decompiler/decompiler.cpp
+    src/decompiler/expression.cpp
+    src/decompiler/local_facts.cpp
+    src/decompiler/step_generator.cpp
+    src/decompiler/structurer.cpp
     src/patcher/patcher.cpp
     src/patcher/module.cpp
     src/util/sha1.cpp

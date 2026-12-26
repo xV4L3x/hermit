@@ -5,28 +5,13 @@ import re
 
 import pytest
 
-import _libhbc
 import cli.repl as repl_mod
 from cli import cfg_dot, display, modules_view
-from cli.repl import HermitREPL
-from testutil import corpus_path, strip_ansi
-
-
-def _open(name):
-    return _libhbc.HBCFile.open(str(corpus_path(name)), _libhbc.ValidationMode.Strict)
+from testutil import open_corpus, open_repl, strip_ansi
 
 
 def _module(mods, mod_id):
     return next(m for m in mods if m.module_id == mod_id)
-
-
-@pytest.fixture
-def shown(monkeypatch):
-    """Records what the REPL would show: (title, rows) per show_list call."""
-    calls = []
-    monkeypatch.setattr(repl_mod, "show_list",
-                        lambda rows, title="", **kw: calls.append((title, rows)))
-    return calls
 
 
 @pytest.fixture
@@ -38,17 +23,11 @@ def graphs(monkeypatch):
     return calls
 
 
-def _repl(name):
-    r = HermitREPL()
-    r._open_file(str(corpus_path(name)))
-    return r
-
-
 # --- row builders -----------------------------------------------------------
 
 
 def test_module_rows_hermitvault():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs = f.recover_modules(), f.functions()
     counts = modules_view.module_function_counts(f.call_graph(), mods)
     rows = [strip_ansi(r) for r in modules_view.modules_to_ansi_rows(mods, funcs, [106, 0], counts)]
@@ -65,7 +44,7 @@ def test_module_rows_hermitvault():
 
 
 def test_module_function_counts_cover_every_module_function():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     cg, mods = f.call_graph(), f.recover_modules()
     counts = modules_view.module_function_counts(cg, mods)
     assert set(counts) == {m.module_id for m in mods}
@@ -74,7 +53,7 @@ def test_module_function_counts_cover_every_module_function():
 
 
 def test_callers_are_the_reverse_of_callees():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods = f.recover_modules()
     by_id = {m.module_id: m for m in mods}
     for m in mods:
@@ -89,7 +68,7 @@ def test_callers_are_the_reverse_of_callees():
 
 
 def test_module_callers_and_callees_rows():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs = f.recover_modules(), f.functions()
     callees = [strip_ansi(r) for r in modules_view.module_callees_rows(_module(mods, 0), mods, funcs)]
     assert len(callees) == 4
@@ -100,7 +79,7 @@ def test_module_callers_and_callees_rows():
 
 
 def test_module_detail_rows():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs = f.recover_modules(), f.functions()
     rows = [strip_ansi(r) for r in
             modules_view.module_detail_rows(_module(mods, 0), mods, funcs, [106, 0], 12)]
@@ -129,7 +108,7 @@ def test_null_dependency_is_shown_as_optional():
 
 
 def test_module_graph_to_dot():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs = f.recover_modules(), f.functions()
     dot = cfg_dot.module_graph_to_dot(_module(mods, 0), mods, funcs, [106, 0])
     assert dot.startswith('digraph "module_0" {')
@@ -139,7 +118,7 @@ def test_module_graph_to_dot():
 
 
 def test_module_graph_compact_caps_dependencies():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs = f.recover_modules(), f.functions()
     m2 = _module(mods, 2)
     assert len(m2.dependencies) > cfg_dot._MODULE_DEPS_THRESHOLD
@@ -152,7 +131,7 @@ def test_module_graph_compact_caps_dependencies():
 
 
 def test_show_module_graph_raises_without_graph_easy(monkeypatch):
-    f = _open("metro_module.hbc")
+    f = open_corpus("metro_module.hbc")
     mods = f.recover_modules()
     monkeypatch.setattr(cfg_dot, "_find_graph_easy", lambda: None)
     with pytest.raises(RuntimeError, match="graph-easy"):
@@ -163,21 +142,21 @@ def test_show_module_graph_raises_without_graph_easy(monkeypatch):
 
 
 def test_modules_command_lists_all(shown):
-    _repl("metro_module.hbc")._dispatch("modules")
+    open_repl("metro_module.hbc")._dispatch("modules")
     (title, rows), = shown
     assert title.startswith("modules (3)") and "entries (__r): [2]" in title
     assert len(rows) == 3
 
 
 def test_modules_command_single_module(shown):
-    _repl("metro_module.hbc")._dispatch("modules module:2")
+    open_repl("metro_module.hbc")._dispatch("modules module:2")
     (title, rows), = shown
     assert title.startswith("module #2")
     assert "entry" in strip_ansi(rows[0])
 
 
 def test_modules_on_non_metro_file(shown, capsys):
-    _repl("hello.hbc")._dispatch("modules")
+    open_repl("hello.hbc")._dispatch("modules")
     assert shown == []
     assert "No Metro modules" in capsys.readouterr().out
 
@@ -188,17 +167,17 @@ def test_modules_on_non_metro_file(shown, capsys):
 ])
 def test_bad_module_arg_raises(arg, msg):
     with pytest.raises(ValueError, match=msg):
-        _repl("metro_module.hbc")._dispatch(f"modules {arg}")
+        open_repl("metro_module.hbc")._dispatch(f"modules {arg}")
 
 
 def test_modules_bad_usage_prints_message(shown, capsys):
-    _repl("metro_module.hbc")._dispatch("modules func:0")
+    open_repl("metro_module.hbc")._dispatch("modules func:0")
     assert shown == []
     assert "Usage: modules" in capsys.readouterr().out
 
 
 def test_cfg_module_calls_show_module_graph(graphs):
-    r = _repl("metro_module.hbc")
+    r = open_repl("metro_module.hbc")
     r._dispatch("cfg module:1")
     r._dispatch("cfg module:2 --compact=false")
     assert graphs == [(1, {"force_compact": None}), (2, {"force_compact": False})]
@@ -210,7 +189,7 @@ def test_cfg_module_calls_show_module_graph(graphs):
 def test_module_functions_partition_the_bundle():
     """Modules are disjoint; outside them only the global function and the
     Metro prelude (polyfills run before the first __d)."""
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     cg, mods = f.call_graph(), f.recover_modules()
     owner = {}
     for m in mods:
@@ -228,14 +207,14 @@ def test_module_functions_partition_the_bundle():
 def test_module_functions_single_function_module():
     """hermitvault #106 is InitializeCore: `_$$_REQUIRE(_dependencyMap[0]).default();`,
     no nested function."""
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     m = _module(f.recover_modules(), 106)
     assert modules_view.module_functions(f.call_graph(), m) == [m.function_index]
 
 
 @pytest.mark.parametrize("line", ["functions --module=2", "functions --module 2"])
 def test_functions_module_flag(shown, line):
-    r = _repl("metro_module.hbc")
+    r = open_repl("metro_module.hbc")
     m = _module(r.project.hbc.recover_modules(), 2)
     expected = modules_view.module_functions(r.project.hbc.call_graph(), m)
     r._dispatch(line)
@@ -245,48 +224,48 @@ def test_functions_module_flag(shown, line):
 
 
 def test_functions_module_flag_errors(shown, capsys):
-    r = _repl("metro_module.hbc")
+    r = open_repl("metro_module.hbc")
     with pytest.raises(ValueError, match="No module #9"):
         r._dispatch("functions --module=9")
     r._dispatch("functions --bogus")
     assert "Usage: functions" in capsys.readouterr().out
     with pytest.raises(ValueError, match="No Metro modules"):
-        _repl("hello.hbc")._dispatch("functions --module=0")
+        open_repl("hello.hbc")._dispatch("functions --module=0")
 
 
 # --- xrefs module: ----------------------------------------------------------------
 
 
 def test_xrefs_module_shows_callers_by_default(shown):
-    _repl("hermitvault.hbc")._dispatch("xrefs module:107")
+    open_repl("hermitvault.hbc")._dispatch("xrefs module:107")
     (title, callers), = shown
     assert "callers" in title and "modules that include it" in title
     assert any(strip_ansi(x).startswith("#106 ") for x in callers)
 
 
 def test_xrefs_module_callees_flag(shown):
-    _repl("hermitvault.hbc")._dispatch("xrefs module:0 --callees")
+    open_repl("hermitvault.hbc")._dispatch("xrefs module:0 --callees")
     (title, callees), = shown
     assert "callees (4)" in title and "modules it includes" in title
     assert len(callees) == 4
 
 
 def test_xrefs_module_without_callers_prints_message(shown, capsys):
-    _repl("hermitvault.hbc")._dispatch("xrefs module:0")
+    open_repl("hermitvault.hbc")._dispatch("xrefs module:0")
     assert shown == []
     assert "no module includes it" in capsys.readouterr().out
 
 
 def test_xrefs_module_on_non_metro_file():
     with pytest.raises(ValueError, match="No Metro modules"):
-        _repl("hello.hbc")._dispatch("xrefs module:0")
+        open_repl("hello.hbc")._dispatch("xrefs module:0")
 
 
 # --- functions: module tags -------------------------------------------------------
 
 
 def test_function_rows_tag_module_functions():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     mods, funcs, cg = f.recover_modules(), f.functions(), f.call_graph()
     fm = modules_view.function_modules(cg, mods)
     rows = [strip_ansi(r) for r in display.functions_to_ansi_rows(
@@ -302,7 +281,7 @@ def test_function_rows_tag_module_functions():
 
 
 def test_functions_command_tags(shown):
-    _repl("metro_module.hbc")._dispatch("functions")
+    open_repl("metro_module.hbc")._dispatch("functions")
     (title, rows), = shown
     assert "3 modules" in title
     plain = [strip_ansi(r) for r in rows]
@@ -317,7 +296,7 @@ def test_disasm_module_shows_every_function_in_sequence(monkeypatch):
     monkeypatch.setattr(repl_mod, "show_list",
                         lambda rows, title="", alt_rows=None, alt_title="", full_screen=False:
                         calls.append((title, rows, alt_rows, alt_title, full_screen)))
-    r = _repl("hermitvault.hbc")
+    r = open_repl("hermitvault.hbc")
     hbc = r.project.hbc
     m = _module(hbc.recover_modules(), 0)
     expected = modules_view.module_functions(hbc.call_graph(), m)
@@ -337,9 +316,9 @@ def test_disasm_module_shows_every_function_in_sequence(monkeypatch):
 
 def test_disasm_module_errors():
     with pytest.raises(ValueError, match="No module #9"):
-        _repl("metro_module.hbc")._dispatch("disasm module:9")
+        open_repl("metro_module.hbc")._dispatch("disasm module:9")
     with pytest.raises(ValueError, match="No Metro modules"):
-        _repl("hello.hbc")._dispatch("disasm module:0")
+        open_repl("hello.hbc")._dispatch("disasm module:0")
 
 
 def test_disasm_func_is_full_screen(monkeypatch):
@@ -347,7 +326,7 @@ def test_disasm_func_is_full_screen(monkeypatch):
     monkeypatch.setattr(repl_mod, "show_list",
                         lambda rows, title="", alt_rows=None, alt_title="", full_screen=False:
                         calls.append(full_screen))
-    _repl("hello.hbc")._dispatch("disasm func:1")
+    open_repl("hello.hbc")._dispatch("disasm func:1")
     assert calls == [True]
 
 
@@ -364,7 +343,7 @@ def viewer_calls(monkeypatch):
 
 
 def test_decompile_func_opens_full_screen_viewer(viewer_calls):
-    r = _repl("hello.hbc")
+    r = open_repl("hello.hbc")
     r._dispatch("decompile func:1")
     (title, rows, full_screen), = viewer_calls
     assert full_screen and title == "decompile  func:1 (greet)"
@@ -376,7 +355,7 @@ def test_decompile_func_opens_full_screen_viewer(viewer_calls):
 
 
 def test_decompile_module_shows_every_function(viewer_calls):
-    r = _repl("hermitvault.hbc")
+    r = open_repl("hermitvault.hbc")
     hbc = r.project.hbc
     m = _module(hbc.recover_modules(), 0)
     expected = modules_view.module_functions(hbc.call_graph(), m)
@@ -390,7 +369,7 @@ def test_decompile_module_shows_every_function(viewer_calls):
 
 
 def test_decompiled_rows_preserved_source():
-    hbc = _open("show_source.hbc")
+    hbc = open_corpus("show_source.hbc")
     fn = next(f for f in hbc.functions() if f.hasPreservedSource and not f.sourceIsHidden)
     rows = [strip_ansi(x) for x in display.decompiled_function_rows(hbc, fn)]
     assert rows[0] == "ORIGINAL SOURCE - NOT decompiled"
@@ -411,11 +390,11 @@ def test_decompiled_rows_failure_is_a_red_row():
 
 def test_decompile_module_errors():
     with pytest.raises(ValueError, match="No Metro modules"):
-        _repl("hello.hbc")._dispatch("decompile module:0")
+        open_repl("hello.hbc")._dispatch("decompile module:0")
 
 
 def test_module_exports_rows():
-    f = _open("hermitvault.hbc")
+    f = open_corpus("hermitvault.hbc")
     rows = [strip_ansi(r) for r in modules_view.module_exports_rows(f.module_exports(533))]
     assert rows[0] == "exports (2)  module.exports = {...}"
     assert rows[1:] == ['  displayName  = "HermitDemo"', '  name         = "HermitDemo"']
@@ -425,6 +404,6 @@ def test_module_exports_rows():
 
 
 def test_modules_detail_shows_exports(shown):
-    _repl("hermitvault.hbc")._dispatch("modules module:533")
+    open_repl("hermitvault.hbc")._dispatch("modules module:533")
     (title, rows), = shown
     assert any(strip_ansi(r).startswith("exports (2)") for r in rows)

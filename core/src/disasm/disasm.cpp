@@ -111,6 +111,32 @@ static std::vector<uint32_t> readSwitchTargets(
     return targets;
 }
 
+// StringSwitchImm operands: [2] table offset from the instruction, [4] number of
+// entries. Each entry is a string table index and an int32 relative to the
+// instruction. Nothing is set if the table is cut short or names no string.
+static void readStringSwitch(
+    Instruction& instr, const uint8_t* bytecode, const std::vector<std::string>& strings,
+    const uint8_t* fileData, uint32_t fileSize)
+{
+    const uint64_t instrAbs = static_cast<uint64_t>(bytecode - fileData) + instr.offset;
+    const uint64_t tableAbs = (instrAbs + instr.operands[2].u32 + 3u) & ~uint64_t{3};
+    const uint64_t count    = instr.operands[4].u32;
+    if (tableAbs + count * 8 > fileSize) return;
+
+    std::vector<uint32_t> targets;
+    std::vector<std::string> labels;
+    for (uint64_t c = 0; c < count; c++) {
+        const uint8_t* entry = fileData + tableAbs + c * 8;
+        const uint32_t id = readLE<uint32_t>(entry);
+        if (id >= strings.size()) return;
+        labels.push_back(strings[id]);
+        targets.push_back(static_cast<uint32_t>(
+            static_cast<int32_t>(instr.offset) + readLE<int32_t>(entry + 4)));
+    }
+    instr.switchTargets = std::move(targets);
+    instr.switchStrings = std::move(labels);
+}
+
 std::vector<Instruction> disassemble(
     const uint8_t*                   bytecode,
     uint32_t                         bytecodeSizeInBytes,
@@ -159,8 +185,12 @@ std::vector<Instruction> disassemble(
                 strings, kinds));
         }
 
-        if (info.jumpKind == JumpKind::Switch && instr.operands.size() == 5 && fileData)
-            instr.switchTargets = readSwitchTargets(instr, bytecode, fileData, fileSize);
+        if (info.jumpKind == JumpKind::Switch && instr.operands.size() == 5 && fileData) {
+            if (instr.mnemonic == "StringSwitchImm")
+                readStringSwitch(instr, bytecode, strings, fileData, fileSize);
+            else
+                instr.switchTargets = readSwitchTargets(instr, bytecode, fileData, fileSize);
+        }
 
         result.push_back(std::move(instr));
     }

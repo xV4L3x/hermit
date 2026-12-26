@@ -57,34 +57,82 @@ Status legend: **[done]** shipped · **[wip]** partially implemented · **[plann
 
 ## Decompiler
 
+How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompiler.md).
+
 - **[done]** `B48` general natural-loop reconstruction from CFG back-edges:
   `while`/`for`/`do-while` with the test on top or at the latch, plus
   `break`/`continue` and nesting. Previously only self-loops and top-test
   `while` were structured; the rest fell into `// unstructured region` with raw
   `/* Jmp* */`. Complementary to `B23`, which adds the `for (x in/of y)` sugar on
-  top of this skeleton. Remaining: labeled, multi-level `break`/`continue` to
-  outer loops.
+  top of this skeleton. The structurer works on the dominator tree and emits
+  labeled, multi-level `break`/`continue` where needed; its output is run against
+  the original in `tests/integration/decompiler`.
 - **[done]** `B21` reconstruct structured `switch` from `SwitchImm`:
   `switch (d) { case K: ...; default: ... }` from the jump table, with grouped
   labels, JS fall-through, empty cases (`case K: break;`), a `default` body, and
   `break` to the follow block — or no follow block when every case returns.
   Dense integer switches (Hermes' `LowerSwitchIntoJumpTables`, ≥10 contiguous
   cases) are the only `SwitchImm` shape; sparse switches are `JStrictEqual`
-  chains handled by the `if/else` path. Remaining: multi-level/labeled `break`
-  from inside a switch to an enclosing loop (shared with the `B48` deferral);
-  v98/v99 `UIntSwitchImm`/`StringSwitchImm` (no `JumpKind::Switch` yet, so they
-  stay unstructured); and the discriminant as a full expression rather than a
-  register name (`B40`).
+  chains handled by the `if/else` path. v98/v99 `UIntSwitchImm` and
+  `StringSwitchImm` are handled the same way. Remaining: the labels of
+  `StringSwitchImm` are not in the string xrefs yet; and the discriminant as a full expression rather than
+  a register name (`B40`).
 - **[wip]** `B23` generators and the iteration protocol. Done: generator bodies
   reconstruct `function*` and `yield` from the `SaveGenerator`/`ResumeGenerator`
   skeleton and the synthetic `GeneratorResume` edges, dropping the
-  `.return()/.throw()` completion scaffolding. Remaining: `for-in`/`for-of`
-  (consumer side — `IteratorBegin`/`IteratorNext`/`IteratorClose`,
-  `GetPNameList`/`GetNextPName`), `yield*` delegation, the sent-value binding
-  (`x = yield v`), and `async`/`await` sugar (async functions currently render
-  as `function*`/`yield`, their underlying mechanism).
-- **[planned]** `B24` reconstruct computed-key getter/setter pairs
-  (`PutOwnGetterSetterByVal`).
+  `.return()/.throw()` completion scaffolding, and keep the value sent to
+  `.next()` (`r = yield v`); a generator that runs code on `.return()` (`finally`)
+  gets it as a flag, `[r, returning] = yield v`, instead of a `finally` block;
+  `for (k in o)` from `GetPNameList`/`GetNextPName` (a loop whose header also merges registers falls back to an explicit key list).
+  `for (x of o)` from
+  `IteratorBegin`/`IteratorNext`/`IteratorClose`; array destructuring, and the
+  loops that don't fit, spell out the iterator calls. Async functions:
+  `async function` and `await`, with the functions Hermes makes of one put back
+  together. On v98/v99 the state machine that generators and async functions are
+  compiled to is undone first (`core/src/decompiler/step_generator.cpp`); one that
+  isn't understood is written as the state machine it is.
+  `yield*`, a loop in the bytecode, is recognised on every version.
+  Remaining: `[a, b] = o` sugar, `for-of` inside v98/v99 generators, and a tagged
+  template in a `finally`: Hermes compiles the `finally` once per way out, and each
+  copy written out gets a strings object of its own, where the source has one.
+- **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>
+  --nested` write inner functions in place and declare registers and captured
+  variables, so the result can be executed. Calls carry the right `this`
+  (`o.m(a)`, `f.call(o, a)`), `CreateThis`/`Construct`/`SelectObject` become `new`.
+  Closures keep their `name`, and arrows and methods refuse `new` as they did.
+  `tests/integration/decompiler/test_language.py` runs one program per language
+  construct; its `UNSUPPORTED` list is what is left to do.
+- **[done]** Classes (v98/v99): `class A extends B`, `super(...)`, `super.x`, fields,
+  static blocks and private names. The constructor is written in the class; methods and
+  fields are defined on it afterwards, as the bytecode does. `super.x` outside a class
+  body becomes `Reflect.get` / `Reflect.set`, and a private name a small class that
+  adds, reads and tests it. Remaining: members in the class body.
+- **[done]** `B24` object literal accessors, computed keys included
+  (`PutOwnGetterSetterByVal`, `DefineOwnGetterSetterByVal`, `ToPropertyKey`), as
+  `Object.defineProperty` calls that set only the accessor being defined. Own
+  properties that can land on an accessor, or on an inherited one, are defined the
+  same way instead of assigned. Remaining: the `{get [k]() {...}}` sugar.
+- **[done]** Rest parameters: `copyRestArgs` becomes `...param_N`, and parameters
+  from the first default value on get `= undefined`, so that `length` is kept.
+- **[done]** Spread and object rest: `[x, ...a]`, `f(...a)`, `o.m(...a)`,
+  `new C(...a)`, `{...o}` when the array or object is built in one basic block;
+  otherwise `Reflect.apply` / `Reflect.construct` and explicit stores. Remaining:
+  object rest is spelled out instead of `{a, ...rest} = o`.
+- **[planned]** `B53` build a JavaScript AST instead of text, to clean the code up
+  before it is printed. Today each instruction becomes a string and the structurer
+  concatenates strings, so nothing can be simplified afterwards. The AST is built
+  straight from the bytecode, not by parsing the emitted JS: that would lose the
+  registers each instruction reads and writes, what can throw or have side effects,
+  and the bytecode offsets. Each node keeps its offsets, so that a line of clean
+  code still leads to the instructions to patch. Steps:
+  1. nodes and printer, with the output unchanged byte for byte;
+  2. pruning: constants and copies moved to where they are used, dead stores removed;
+  3. shapes: object literals, short `switch`, `else if`, `[a, b] = o`, `f(...a)`;
+  4. names and declarations: `const status = order.status` instead of `r2`.
+
+  An expression is moved only when the order of getters, calls and exceptions
+  provably stays the same (`tests/fuzz` checks it). The register-level view stays
+  available for patching.
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`
   engine guard paired with `DeclareGlobalVar`.
 - **[planned]** `B22` JS semantics for the WASM/asm.js opcodes (`0xC0`–`0xCD`).

@@ -32,12 +32,30 @@ inline bool isRegisterOperand(const Operand& op) {
 // Instructions whose first register operand is read, not written.
 inline bool firstRegisterIsRead(const std::string& mn) {
     return mn.rfind("Put", 0) == 0 || mn.rfind("TryPut", 0) == 0 ||
+           mn.rfind("DefineOwn", 0) == 0 || mn == "UIntSwitchImm" || mn == "StringSwitchImm" ||
            mn.rfind("Store", 0) == 0 || mn.rfind("J", 0) == 0 ||
-           mn == "Ret" || mn == "Throw" || mn == "SwitchImm" || mn == "IteratorClose";
+           mn == "Ret" || mn == "Throw" || mn == "AddOwnPrivateBySym" || mn == "ThrowIfThisInitialized" || mn == "SwitchImm" || mn == "IteratorClose";
 }
 
-inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
-    std::vector<uint32_t> out;
+// At most three registers, kept in place: this runs for every instruction of
+// every analysis.
+class WrittenRegisters {
+public:
+    void push_back(uint32_t r) { regs_[size_++] = r; }
+    bool empty() const { return size_ == 0; }
+    size_t size() const { return size_; }
+    uint32_t front() const { return regs_[0]; }
+    uint32_t operator[](size_t i) const { return regs_[i]; }
+    const uint32_t* begin() const { return regs_; }
+    const uint32_t* end() const { return regs_ + size_; }
+
+private:
+    uint32_t regs_[3];
+    size_t   size_ = 0;
+};
+
+inline WrittenRegisters writtenRegisters(const Instruction& instr) {
+    WrittenRegisters out;
     const auto& ops = instr.operands;
     const std::string& mn = instr.mnemonic;
     auto add = [&](size_t i) {
@@ -47,7 +65,8 @@ inline std::vector<uint32_t> writtenRegisters(const Instruction& instr) {
     add(0);
     if (mn == "GetPNameList") { add(2); add(3); }
     else if (mn == "GetNextPName") { add(3); }
-    else if (mn == "ResumeGenerator" || mn == "IteratorBegin" || mn == "IteratorNext") { add(1); }
+    else if (mn.rfind("CreateBaseClass", 0) == 0 || mn.rfind("CreateDerivedClass", 0) == 0) { add(1); }
+    else if (mn == "ResumeGenerator" || mn == "YieldStar" || mn == "IteratorBegin" || mn == "IteratorNext") { add(1); }
     return out;
 }
 
@@ -101,6 +120,25 @@ std::vector<std::optional<State>> forwardDataflow(
     std::vector<std::optional<State>> byId(indexOf.size());
     for (size_t i = 0; i < cfg.blocks.size(); ++i) byId[cfg.blocks[i].id] = std::move(in[i]);
     return byId;
+}
+
+// Transfer of a block, from what one instruction does to the state.
+template <typename Apply>
+auto eachInstruction(Apply& apply) {
+    return [&apply](const BasicBlock& bb, auto& state) {
+        for (const auto& instr : bb.instructions) apply(instr, state);
+    };
+}
+
+// Goes once more over the reachable blocks with the fixpoint `in`: visit(instr,
+// state&) gets the state before the instruction and has to apply it.
+template <typename State, typename Visit>
+void replayBlocks(const CFGData& cfg, const std::vector<std::optional<State>>& in, Visit&& visit) {
+    for (const auto& bb : cfg.blocks) {
+        if (bb.id >= in.size() || !in[bb.id]) continue;
+        State state = *in[bb.id];
+        for (const auto& instr : bb.instructions) visit(instr, state);
+    }
 }
 
 // Join for map-like states: keep only the keys present on both sides with equal

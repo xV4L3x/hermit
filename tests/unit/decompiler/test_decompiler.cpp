@@ -34,6 +34,8 @@ static constexpr const char* ARRAY_OBJECT_LITERALS_LONG_HBC =
 static constexpr const char* SHOW_SOURCE_HBC = HBC_CORPUS_DIR "/show_source.hbc";
 static constexpr const char* LOOPS_HBC = HBC_CORPUS_DIR "/loops.hbc";
 static constexpr const char* SWITCH_DENSE_HBC = HBC_CORPUS_DIR "/switch_dense.hbc";
+static constexpr const char* INVOKE_KINDS_HBC = HBC_CORPUS_DIR "/invoke_kinds.hbc";
+static constexpr const char* ENV_CHAIN_G_HBC  = HBC_CORPUS_DIR "/env_chain_g.hbc";
 
 static const hbc::FunctionInfo& findFunc(const hbc::HBCFile& hbc, const std::string& name) {
     for (const auto& f : hbc.functions())
@@ -101,11 +103,15 @@ TEST_CASE("decompile: a for with continue stays structured (sumOdd)", "[decompil
     CHECK_FALSE(contains(code, "/* Jmp"));
 }
 
-TEST_CASE("decompile: a loop with an early exit emits continue (findIndex)", "[decompiler]") {
+TEST_CASE("decompile: a loop with an early exit keeps its test in the loop (findIndex)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
     std::string code = hbc.decompile(findFunc(hbc, "findIndex").index);
-    CHECK(contains(code, "while ("));
-    CHECK(contains(code, "continue;"));
+    // The element is read again on every iteration: its load must come after the
+    // loop opens, not be hoisted above a `while (cond)` that never changes.
+    const size_t loop = code.find("do {");
+    REQUIRE(loop != std::string::npos);
+    CHECK(code.find("param_0[", loop) != std::string::npos);
+    CHECK(code.find("param_0[") > loop);
     CHECK_FALSE(contains(code, "// unstructured region"));
     CHECK_FALSE(contains(code, "/* Jmp"));
 }
@@ -174,6 +180,46 @@ TEST_CASE("decompile: no raw jumps or unstructured regions in any switch sample"
         CHECK_FALSE(contains(code, "/* Jmp"));
         CHECK_FALSE(contains(code, "/* SwitchImm"));
     }
+}
+
+// ===========================================================================
+// Generators (B23): a generator inner function (entry starts with
+// StartGenerator) reconstructs `function*` and `yield` from the SaveGenerator/
+// ResumeGenerator skeleton and the synthetic GeneratorResume edges, dropping
+// the .return()/.throw() completion scaffolding.
+// ===========================================================================
+
+TEST_CASE("decompile: generator reconstructs function* and yield (genFn)", "[decompiler]") {
+    auto hbc = hbc::HBCFile::open(INVOKE_KINDS_HBC);
+    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_genFn").index);
+    CHECK(contains(code, "function*"));
+    CHECK(contains(code, "yield "));
+    CHECK_FALSE(contains(code, "// unstructured region"));
+    CHECK_FALSE(contains(code, "/* Jmp"));
+    CHECK_FALSE(contains(code, "/* SaveGenerator"));
+    CHECK_FALSE(contains(code, "/* ResumeGenerator"));
+    CHECK_FALSE(contains(code, "/* StartGenerator"));
+    CHECK_FALSE(contains(code, "/* CompleteGenerator"));
+}
+
+TEST_CASE("decompile: generator with two yields stays structured (env_chain gen)", "[decompiler]") {
+    auto hbc = hbc::HBCFile::open(ENV_CHAIN_G_HBC);
+    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_gen").index);
+    CHECK(contains(code, "function*"));
+    size_t yields = 0;
+    for (size_t p = code.find("yield "); p != std::string::npos; p = code.find("yield ", p + 1))
+        yields++;
+    CHECK(yields >= 2);
+    CHECK_FALSE(contains(code, "// unstructured region"));
+    CHECK_FALSE(contains(code, "/* SaveGenerator"));
+    CHECK_FALSE(contains(code, "/* ResumeGenerator"));
+}
+
+TEST_CASE("decompile: a non-generator keeps the plain function keyword (max)", "[decompiler]") {
+    auto hbc = hbc::HBCFile::open(CONTROL_FLOW_HBC);
+    std::string code = hbc.decompile(findFunc(hbc, "max").index);
+    CHECK_FALSE(contains(code, "function*"));
+    CHECK_FALSE(contains(code, "yield "));
 }
 
 TEST_CASE("decompile: rebuilds try/catch (safeDivide)", "[decompiler]") {

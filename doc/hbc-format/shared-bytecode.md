@@ -33,8 +33,8 @@
   with more than one member is shared. hermit exposes this as
   `FunctionInfo.shared` (bool) and `FunctionInfo.shareCount` (int).
 - **Patching implication:** editing the bytes of a shared body changes **every**
-  function in the group. hermit's editor shows a `⚠ condiviso ×N` banner and, on
-  save, asks *"applicare la modifica a TUTTE?"*. Patching a **single** member
+  function in the group. hermit's editor shows a `⚠ shared ×N` banner and, on
+  save, asks *"apply the change to ALL of them?"*. Patching a **single** member
   (clone the bytes + add a new function-table entry) is not supported yet.
 
 ---
@@ -158,11 +158,11 @@ bytes.
 hermit handles this as follows:
 
 - **Parser** flags the function: `FunctionInfo.shared`, `FunctionInfo.shareCount`.
-- **Editor** (`cli/editor/`) shows `⚠ condiviso ×N` in the title bar for the
+- **Editor** (`cli/editor/`) shows `⚠ shared ×N` in the title bar for the
   whole session (not just at save time).
 - **On `Ctrl+X`**, *before* the normal save prompt, a dedicated `share_ask` mode
-  asks: *"⚠ questo codice è condiviso da N funzioni - applicare la modifica a
-  TUTTE? Y sì / N·Esc annulla"*.
+  asks: *"⚠ this code is shared by N functions - apply the change to ALL of
+  them? Y yes / N/Esc cancel"*.
   - `Y` -> `state.edit_all = True`; the commit proceeds. `Module` rewrites the
     body once and updates `bytecodeSizeInBytes` (and `frameSize` if bumped) on
     **every** `SmallFuncHeader` in the group.
@@ -170,8 +170,8 @@ hermit handles this as follows:
     to nav with an explanatory error line.
 - **`Module`** (`core/src/patcher/module.cpp`): `set_function_body(idx, ir,
   frameSize, editAll)` throws if the body is shared and `editAll` is false -
-  *"corpo condiviso da N funzioni: patch di una singola funzione (clone privato)
-  non supportata"*.
+  *"function F shares its bytecode with N functions - pass editAll=true to
+  modify them all"*.
 
 ### The single-function case (clone-on-edit) - not supported yet
 

@@ -38,7 +38,7 @@ def generate_ts(n: int) -> str:
         f"    // {n} local variables captured by the closures -> environmentSize = {n}",
     ]
 
-    # Dichiara N variabili (8 per riga per compattezza)
+    # Declare N variables, 8 per line
     for i in range(0, n, 8):
         chunk = range(i, min(i + 8, n))
         decls = "  ".join(f"let v{j:03d} = p1 + {j};" for j in chunk)

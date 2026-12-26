@@ -16,7 +16,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -855,12 +854,6 @@ TEST_CASE("set_string_value rejects odd byte count on a UTF-16 entry", "[patcher
     REQUIRE(f.string_entries().at(22928).isUTF16);
     auto m = hbc::Module::from(f);
     REQUIRE_THROWS_AS(m.set_string_value(22928, "abc"), std::invalid_argument);
-}
-
-TEST_CASE("Module identity holds on ridemovi.hbc without set_string_value", "[patcher]") {
-    auto f = openOrSkip(HBC_CORPUS_DIR "/ridemovi.hbc");
-    auto m = hbc::Module::from(f);
-    REQUIRE(m.serialize() == f.serialize());   // no regression on the add_string path
 }
 
 // ---------------------------------------------------------------------------

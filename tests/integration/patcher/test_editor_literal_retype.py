@@ -32,25 +32,12 @@ from testutil import (
     RIGHT,
     drive_arrays,
     load_project,
+    site_values,
 )
 
 
-def _site_values(proj, idx):
-    site = proj.hbc.literal_sites()[idx]
-    image = proj.image_bytes
-    if site.is_object:
-        key_off = proj.hbc.obj_key_buffer_offset()
-        val_off = proj.hbc.obj_value_buffer_offset()
-        keys = decode_slp(image, key_off + site.key_buffer_idx, site.count)
-        vals = decode_slp(image, val_off + site.buffer_idx, site.count)
-        return site, vals, keys
-    arr_off = proj.hbc.array_buffer_offset()
-    vals = decode_slp(image, arr_off + site.buffer_idx, site.count)
-    return site, vals, None
-
-
 def _state(proj, idx, *, shared_with=()):
-    site, vals, keys = _site_values(proj, idx)
+    site, vals, keys = site_values(proj, idx)
     return ArrayEditState(idx, site, vals, keys, proj.hbc.strings(), proj.hbc.functions(),
                           is_shared=bool(shared_with), shared_with=shared_with)
 
@@ -146,7 +133,7 @@ def test_encode_slp_sequence_round_trips_through_decode_slp():
 
 def test_rebuild_site_bytes_matches_hand_computed_bytes():
     proj = load_project("literals_g0.hbc")
-    site, vals, _ = _site_values(proj, 0)
+    site, vals, _ = site_values(proj, 0)
     assert [v.value for v in vals] == [10, 20, 30]
 
     out = rebuild_site_bytes(vals, 1, SLPTag.NULL, b"")
@@ -234,7 +221,7 @@ def test_orig_values_never_mutated_by_commit_element():
 
 def test_toggle_integer_to_null_uses_relocation():
     proj = load_project("literals_g0.hbc")
-    site, vals, _ = _site_values(proj, 0)
+    site, vals, _ = site_values(proj, 0)
     assert [v.value for v in vals] == [10, 20, 30]
 
     # select element 1, open edit, Ctrl+T, 4x left (Integer -> Null),
@@ -242,7 +229,7 @@ def test_toggle_integer_to_null_uses_relocation():
     st = _commit(proj, 0, DOWN + ENTER + CT + LEFT * 4 + ENTER + ENTER)
 
     assert proj.is_patched is True
-    _, vals2, _ = _site_values(proj, 0)
+    _, vals2, _ = site_values(proj, 0)
     assert [v.tag for v in vals2] == [SLPTag.INTEGER, SLPTag.NULL, SLPTag.INTEGER]
     assert [v.value for v in vals2] == [10, None, 30]
     # append-only: the site's bufferIdx moved to the end, count unchanged.
@@ -263,7 +250,7 @@ def test_change_integer_to_string_ref_uses_relocation():
     st = _commit(proj, 0, ENTER + CT + RIGHT + ENTER + "0" + ENTER)
 
     assert proj.is_patched is True
-    _, vals2, _ = _site_values(proj, 0)
+    _, vals2, _ = site_values(proj, 0)
     assert vals2[0].tag == SLPTag.SHORT_STRING
     assert vals2[0].value == 0
     assert [v.value for v in vals2[1:]] == [20, 30]
@@ -278,7 +265,7 @@ def test_relocation_rejects_when_multiple_elements_and_only_one_relocates():
                 DOWN + ENTER + "777" + ENTER +                 # elem 1: 20 -> 777 (same tag)
                 DOWN + ENTER + CT + LEFT * 4 + ENTER + ENTER)   # elem 2: 30 -> Null
     assert proj.is_patched is True
-    _, vals2, _ = _site_values(proj, 0)
+    _, vals2, _ = site_values(proj, 0)
     assert [v.value for v in vals2] == [10, 777, None]
     assert [v.tag for v in vals2] == [SLPTag.INTEGER, SLPTag.INTEGER, SLPTag.NULL]
 
@@ -304,7 +291,7 @@ def test_shared_buffer_site_opens_and_detaches_on_real_bundle():
         pytest.skip("no duplicate array bufferIdx (Long variant) in ridemovi.hbc")
     i, j = dup[0], dup[1]
 
-    _, vals_i_before, _ = _site_values(proj, i)
+    _, vals_i_before, _ = site_values(proj, i)
     v0 = vals_i_before[0]
     new_val = str((v0.value + 1) if v0.tag == SLPTag.INTEGER else v0.value)
     try:
@@ -312,18 +299,18 @@ def test_shared_buffer_site_opens_and_detaches_on_real_bundle():
     except SLPError:
         pytest.skip(f"element 0 of site {i} not editable with this encoder (tag {v0.tag})")
 
-    _, vals_j_before, _ = _site_values(proj, j)
+    _, vals_j_before, _ = site_values(proj, j)
 
     st = _commit(proj, i, ENTER + new_val + ENTER, shared_with=[j])
     assert st.needs_relocation is True   # forced by is_shared even at unchanged tag/width
     assert proj.is_patched is True
 
-    _, vals_i_after, _ = _site_values(proj, i)
+    _, vals_i_after, _ = site_values(proj, i)
     assert vals_i_after[0].value == decode_value_bytes(
         v0.tag, encode_slp_value(v0.tag, new_val, string_count=len(proj.hbc.strings())))
     # site j (which shared the buffer BEFORE the edit) was never
     # touched: its old bytes remain intact.
-    _, vals_j_after, _ = _site_values(proj, j)
+    _, vals_j_after, _ = site_values(proj, j)
     assert [v.value for v in vals_j_after] == [v.value for v in vals_j_before]
 
 
@@ -359,7 +346,7 @@ def test_write_patched_after_relocation(tmp_path):
     proj.write_patched(str(out))
 
     chk = HermitProject.from_hbc(str(out))
-    _, vals, _ = _site_values(chk, 0)
+    _, vals, _ = site_values(chk, 0)
     assert [v.value for v in vals] == [10, None, 30]
 
 

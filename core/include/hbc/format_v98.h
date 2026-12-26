@@ -15,7 +15,7 @@
 //   - one-word per-function debug offsets `{ sourceLocations }`;
 //   - a merged literal value buffer + object shape table (as in the first v98);
 //   - a renumbered opcode table (219 opcodes, incl. StringSwitchImm).
-// Field widths are parsed bit-by-bit in format_v98.cpp (the Hermes BitField
+// Field widths are parsed bit-by-bit in format_v98_class.h (the Hermes BitField
 // storage layout does not map to a simple C bitfield struct). Anchored to the
 // Hermes source at tag hermes-v250829098.0.14.
 
@@ -66,7 +66,7 @@ constexpr uint8_t kFuncKindGenerator = 1;
 constexpr uint8_t kFuncKindAsync     = 2;
 
 // v98 function header sizes and field widths (bit offsets within the 12-byte
-// small header; parsed explicitly in format_v98.cpp).
+// small header; parsed explicitly in format_v98_class.h).
 constexpr uint32_t kV98SmallFuncHeaderSize = 12;
 constexpr uint32_t kV98LargeFuncHeaderSize = 37;
 // v99 (Static Hermes): same 12-byte small header, but the overflow (large)

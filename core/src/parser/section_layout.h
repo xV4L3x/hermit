@@ -57,7 +57,7 @@ inline void validateStringSectionLayout(const HBCFileHeader& hdr, uint64_t fileS
 
     if (stringStorageEnd > fileSize) {
         throw std::runtime_error(
-            "HBC header: string section layout exceeds file size (computed end 0x" +
+            "HBC header: string section layout exceeds file size (computed end " +
             std::to_string(stringStorageEnd) + " > file size " + std::to_string(fileSize) +
             ") - functionCount/stringKindCount/identifierCount/stringCount/"
             "overflowStringCount/stringStorageSize are inconsistent");

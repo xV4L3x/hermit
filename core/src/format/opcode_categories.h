@@ -15,6 +15,8 @@
 
 namespace hbc {
 
+inline bool isMove(const std::string& mn) { return mn == "Mov" || mn == "MovLong"; }
+
 inline bool isPlainClosure(const std::string& mn) {
     return mn == "CreateClosure" || mn == "CreateClosureLongIndex";
 }
@@ -30,6 +32,22 @@ inline bool isClosureOrGenerator(const std::string& mn) {
            mn == "CreateGenerator" || mn == "CreateGeneratorLongIndex";
 }
 
+// `class` (v98+): makes the constructor and its `.prototype`, in two registers.
+inline bool isClassCreation(const std::string& mn) {
+    return mn == "CreateBaseClass" || mn == "CreateBaseClassLongIndex" ||
+           mn == "CreateDerivedClass" || mn == "CreateDerivedClassLongIndex";
+}
+
+// Anything that makes a function object, and which operands of it are the function
+// and the environment it captures.
+inline bool createsFunction(const std::string& mn) {
+    return isClosureOrGenerator(mn) || isClassCreation(mn);
+}
+inline size_t createdFunctionOperand(const std::string& mn) {
+    return !isClassCreation(mn) ? 2 : mn.rfind("CreateBase", 0) == 0 ? 3 : 4;
+}
+inline size_t capturedEnvOperand(const std::string& mn) { return isClassCreation(mn) ? 2 : 1; }
+
 inline bool isEnvLoad(const std::string& mn) {
     return mn == "LoadFromEnvironment" || mn == "LoadFromEnvironmentL";
 }
@@ -37,6 +55,24 @@ inline bool isEnvLoad(const std::string& mn) {
 inline bool isEnvStore(const std::string& mn) {
     return mn == "StoreToEnvironment" || mn == "StoreToEnvironmentL" ||
            mn == "StoreNPToEnvironment" || mn == "StoreNPToEnvironmentL";
+}
+
+// Jumps (Jmp*, J<compare>*) and SwitchImm have no line of their own: the
+// if/while/try structure already expresses them. Every HBC jump mnemonic
+// starts with 'J'.
+inline bool isBranchMnemonic(const std::string& mn) {
+    return !mn.empty() && mn[0] == 'J';
+}
+
+// Switches with a table after the bytecode. UIntSwitchImm (v98+) is SwitchImm
+// under another name; the table of StringSwitchImm (v98+) also holds the labels.
+inline bool isTableSwitch(const std::string& mn) {
+    return mn == "SwitchImm" || mn == "UIntSwitchImm" || mn == "StringSwitchImm";
+}
+
+inline bool createsEnvironment(const std::string& mn) {
+    return mn == "CreateEnvironment" || mn == "CreateInnerEnvironment" ||
+           mn == "CreateFunctionEnvironment" || mn == "CreateTopLevelEnvironment";
 }
 
 inline bool isGetById(const std::string& mn) {

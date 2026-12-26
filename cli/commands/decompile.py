@@ -8,10 +8,10 @@ from cli import modules_view
 
 class DecompileCommand:
     def cmd_decompile(self, args: list[str]) -> None:
-        """decompile func:<N|name> | decompile module:<id> | decompile all [--output=<dir>]  - decompiles to pseudo-JS (module: every function of a Metro module in sequence)"""
+        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place)"""
         proj = self._require_project()
         if not args:
-            self.console.print("Usage: decompile func:<N|name>  |  decompile module:<id>  |  "
+            self.console.print("Usage: decompile func:<N|name> [--nested]  |  decompile module:<id>  |  "
                                "decompile all [--output=<dir>]")
             return
 
@@ -56,6 +56,6 @@ class DecompileCommand:
             return
 
         func  = self._resolve_func_arg(args[0])
-        rows  = display.decompiled_function_rows(proj.hbc, func)
+        rows  = display.decompiled_function_rows(proj.hbc, func, nested="--nested" in args[1:])
         title = f"decompile  func:{func.index} ({func.name})"
         self._show_rows(rows, title, full_screen=True)

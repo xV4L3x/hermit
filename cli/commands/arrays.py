@@ -1,6 +1,7 @@
 """`arrays` command: lists array/object literal sites."""
 
 from cli import display
+from cli.literals import tag6_is_undefined
 
 
 class ArraysCommand:
@@ -19,6 +20,7 @@ class ArraysCommand:
             sites, proj.hbc.array_buffer(), proj.hbc.obj_key_buffer(),
             proj.hbc.obj_value_buffer(), proj.hbc.strings(), proj.hbc.functions(),
             filter_text, kind_filter, func_filter,
+            tag6_undefined=tag6_is_undefined(proj.hbc),
         )
         title = f"arrays  {len(rows)}/{len(sites)}"
         if kind_filter:

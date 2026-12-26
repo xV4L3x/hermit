@@ -18,7 +18,9 @@
 
 #include "hbc/format_version.h"
 #include "hbc/format_v98.h"
+#include "util/sleb128.h"
 
+#include <iterator>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -42,6 +44,25 @@ static inline void fillFlags(FuncHeaderFields& r, uint8_t flags) {
     r.hasDebugInfo        = (flags >> 4) & 1;
     r.kind                = (flags >> 6) & 0x3;
 }
+
+// CallBuiltin numbering, from include/hermes/FrontEndDefs/Builtins.def on static_h.
+inline constexpr char* const kBuiltinsV98[] = {
+    "Symbol", "eval", "Array.isArray", "Date.UTC", "Date.parse", "JSON.parse", "JSON.stringify",
+    "Math.abs", "Math.acos", "Math.asin", "Math.atan", "Math.atan2", "Math.ceil", "Math.cos",
+    "Math.exp", "Math.floor", "Math.hypot", "Math.imul", "Math.log", "Math.max", "Math.min",
+    "Math.pow", "Math.round", "Math.sin", "Math.sqrt", "Math.tan", "Math.trunc", "Object.create",
+    "Object.defineProperties", "Object.defineProperty", "Object.freeze",
+    "Object.getOwnPropertyDescriptor", "Object.getOwnPropertyNames", "Object.getPrototypeOf",
+    "Object.isExtensible", "Object.isFrozen", "Object.keys", "Object.seal", "String.fromCharCode",
+    "HermesBuiltin.silentSetPrototypeOf", "HermesBuiltin.requireFast",
+    "HermesBuiltin.getTemplateObject", "HermesBuiltin.ensureObject", "HermesBuiltin.getMethod",
+    "HermesBuiltin.throwTypeError", "HermesBuiltin.throwReferenceError",
+    "HermesBuiltin.copyDataProperties", "HermesBuiltin.copyRestArgs", "HermesBuiltin.arraySpread",
+    "HermesBuiltin.apply", "HermesBuiltin.applyArguments", "HermesBuiltin.applyWithNewTarget",
+    "HermesBuiltin.exportAll", "HermesBuiltin.exponentiationOperator",
+    "HermesBuiltin.initRegexNamedGroups", "Function.prototype.apply", "Function.prototype.call",
+    "HermesBuiltin.spawnAsync", "HermesBuiltin.makeAsyncIterator",
+};
 
 // Small-header word layout (two uint32 words + three bytes + flags):
 //   w1: Offset[0:25] ParamCount[25:30] LoopDepth[30:32]
@@ -93,6 +114,44 @@ public:
         return (functionName << 24) | offset;
     }
 
+    // { filenameCount, filenameStorageSize, fileRegionCount, debugDataSize }
+    uint32_t debugInfoHeaderSize() const override { return 4 * 4; }
+    DebugInfoHeader readDebugInfoHeader(const uint8_t* p) const override {
+        DebugInfoHeader h{};
+        std::memcpy(&h, p, 4 * 4);
+        h.scopeDescDataEnd = h.textifiedCalleesEnd = h.stringTableEnd = h.sourceLocDataEnd;
+        return h;
+    }
+    //   header: functionIndex, startLine, startCol, startEnvIdx
+    //   then, until addrDelta == -1, per entry:
+    //     addrDelta
+    //     lineDeltaRaw  bit 0: there is a location, else the entry ends here;
+    //                   bit 1: a stmtDelta follows; bit 2: an envIdxDelta follows;
+    //                   bits 3+: line delta
+    //     colDelta, [stmtDelta], [envIdxDelta]
+    std::vector<SourceLocation> readSourceLocations(const uint8_t* data, uint32_t size,
+                                                    uint32_t pos) const override {
+        readSLEB128(data, size, pos);  // functionIndex
+        uint32_t line = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        uint32_t col  = static_cast<uint32_t>(readSLEB128(data, size, pos));
+        readSLEB128(data, size, pos);  // envIdx
+        uint32_t addr = 0;
+        std::vector<SourceLocation> result;
+        while (pos < size) {
+            const int64_t addrDelta = readSLEB128(data, size, pos);
+            if (addrDelta == -1) break;
+            addr += static_cast<uint32_t>(addrDelta);
+            const int64_t lineDelta = readSLEB128(data, size, pos);
+            if (!(lineDelta & 1)) continue;
+            col  += static_cast<uint32_t>(readSLEB128(data, size, pos));
+            line += static_cast<uint32_t>(lineDelta >> 3);
+            if (lineDelta & 2) readSLEB128(data, size, pos);
+            if (lineDelta & 4) readSLEB128(data, size, pos);
+            result.push_back({addr, line, col});
+        }
+        return result;
+    }
+
     uint32_t debugOffsetsSize() const override { return 4; }  // { sourceLocations }
     DebugOffsetsFields readDebugOffsets(const uint8_t* p) const override {
         DebugOffsetsFields d;
@@ -128,6 +187,12 @@ public:
     const char* objValueBufferSection() const override { return "literal value buffer"; }
     const char* objValueWordSection()   const override { return "object shape table"; }
     uint32_t objectValueOperandIndex()   const override { return 2; }
+    const char* builtinName(uint32_t id) const override {
+        return id < std::size(kBuiltinsV98) ? kBuiltinsV98[id] : nullptr;
+    }
+    bool     literalTag6IsUndefined() const override { return true; }
+    uint32_t callerExtraRegisters() const override { return 7; }
+    bool     functionKindInHeader() const override { return true; }
     bool     objectLiteralUsesShapeTable() const override { return true; }
 
     // The tail header words (segmentID, cjsModuleCount, functionSourceCount,
