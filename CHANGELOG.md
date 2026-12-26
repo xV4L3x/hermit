@@ -2,7 +2,26 @@
 
 The release workflow publishes the section of the version being released.
 
-## Unreleased
+## 0.5.0
+
+### Decompiler
+
+- HBC 98 and 99: functions with an inlined call of a closure kept in a captured
+  variable are complete. `GetClosureEnvironment` was left as a comment, and the
+  variables of that closure were written `envSlot_N` and never declared. The cases
+  that still can't be named are marked as before: see `doc/decompiler.md`.
+- HBC 98 and 99, `decompile --nested`: when the compiler inlined a function in several
+  places, the closures of each copy use the variables of that copy. If there were
+  variables of more than one scope, they could be those of another copy.
+- HBC 98 and 99: captured variables have names in recursive functions that the
+  compiler inlined in themselves.
+- `decompile --nested`: variables of a loop turn that several cases of a `switch` use
+  are declared before the `switch`. They were declared between it and its first case,
+  which is a syntax error.
+- `decompile --nested` no longer stops at 20,000 functions. In larger bundles the
+  others were left out without notice.
+
+### MCP server
 
 - `hermit mcp`, an MCP server to read and patch `.hbc` files from an MCP client: an
   extra on PyPI (`hermit-hbc[mcp]`), and a separate `hermit-mcp` release archive,

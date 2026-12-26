@@ -91,7 +91,7 @@ brew install xV4L3x/tap/hermit
 [release](https://github.com/xV4L3x/hermit/releases) and:
 
 ```bash
-sudo apt install ./hermit_0.4.0_amd64.deb
+sudo apt install ./hermit_0.5.0_amd64.deb
 ```
 
 For the MCP server through a package other than PyPI, use the `hermit-mcp`
@@ -103,12 +103,12 @@ archive. It installs the same `hermit` command with the server built in.
 needing no Python or compiler:
 
 ```bash
-tar -xzf hermit-0.4.0-macos-arm64.tar.gz
-./hermit-0.4.0-macos-arm64/hermit --version
+tar -xzf hermit-0.5.0-macos-arm64.tar.gz
+./hermit-0.5.0-macos-arm64/hermit --version
 ```
 
 The macOS archive is not signed; clear the quarantine flag once with
-`xattr -dr com.apple.quarantine hermit-0.4.0-macos-arm64`. The Linux archive and
+`xattr -dr com.apple.quarantine hermit-0.5.0-macos-arm64`. The Linux archive and
 `.deb` need glibc 2.35 or newer. The `cfg` command needs `graph-easy` installed
 (any install method). Releases are produced by `.github/workflows/release.yml`
 and `.github/workflows/wheels.yml` on a `v*` tag.
