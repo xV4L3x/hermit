@@ -84,8 +84,6 @@ const char* const kFactoryParamNames[] = {"this", "global", "require", "importDe
 // function expression where it is created, so that captured variables are shared
 // the way they are in the original.
 struct NestedScopes {
-    static constexpr size_t MAX_FUNCTIONS = 20000;
-
     NestedScopes(const HBCFile& file, uint32_t root) : self(file) {
         const auto& funcs = self.functions();
         std::vector<uint32_t> work{root};
@@ -95,7 +93,7 @@ struct NestedScopes {
                 if (createsFunction(instr.mnemonic) &&
                     instr.operands.size() > createdFunctionOperand(instr.mnemonic)) {
                     const uint32_t child = instr.operands[createdFunctionOperand(instr.mnemonic)].u32;
-                    if (child < funcs.size() && tree.size() < MAX_FUNCTIONS && tree.insert(child).second)
+                    if (child < funcs.size() && tree.insert(child).second)
                         work.push_back(child);
                 }
             for (const auto& a : self.env_accesses(work[i]))
@@ -107,10 +105,47 @@ struct NestedScopes {
                 globalVars.insert(self.strings_wtf8()[i.operands[0].u32]);
     }
 
-    EnvKey actual(EnvKey env) const {
+    // The environment that `env` is in the copy being written, nullopt: not known.
+    std::optional<EnvKey> inThisCopy(const EnvKey& env) const {
         for (size_t i = standsFor.size(); i-- > 0;)
             if (standsFor[i].first == env) return standsFor[i].second;
         return env;
+    }
+    EnvKey actual(const EnvKey& env) const { return inThisCopy(env).value_or(env); }
+
+    // The analysis knows one creation site per function. At any other one (v98+
+    // copies the closures of the functions it inlines), the environment `assumed`
+    // stands for the one captured there, and so do those around it and those of the
+    // closures in its slots. Undone by resizing `standsFor`.
+    void enterCopy(uint32_t child, const std::optional<EnvKey>& assumed, const std::optional<EnvKey>& captured) {
+        std::map<EnvKey, std::optional<EnvKey>> pairs;
+        std::vector<std::pair<EnvKey, EnvKey>> work;
+        auto add = [&](std::optional<EnvKey> from, std::optional<EnvKey> to) {
+            for (; from && pairs.emplace(*from, to).second; from = parent(*from), to = to ? parent(*to) : to)
+                if (to && !(*from == *to)) work.push_back({*from, *to});
+        };
+        if (assumed && !(assumed == captured)) add(assumed, captured);
+        std::set<EnvKey> around;  // known from the chain, whatever the slots hold
+        for (const auto& entry : pairs) around.insert(entry.first);
+        while (!work.empty()) {
+            const auto [from, to] = work.back();
+            work.pop_back();
+            const auto there = self.slot_closures(to);
+            for (const auto& [slot, env] : self.slot_closures(from)) {
+                if (!env) continue;
+                const auto it = std::find_if(there.begin(), there.end(), [s = slot](const auto& x) { return x.first == s; });
+                const auto known = pairs.find(*env);
+                if (known == pairs.end()) add(env, it == there.end() ? std::nullopt : it->second);
+                else if (!around.count(*env) && it != there.end() && !(known->second == it->second))
+                    known->second = std::nullopt;
+            }
+        }
+        std::vector<std::pair<EnvKey, std::optional<EnvKey>>> entries;
+        for (const auto& [from, to] : pairs) entries.push_back({from, to ? inThisCopy(*to) : to});
+        // What the function creates itself is not another copy's.
+        for (const auto& e : self.environments(child))
+            if (pairs.count(e.env) || !(inThisCopy(e.env) == std::optional<EnvKey>(e.env))) entries.push_back({e.env, e.env});
+        standsFor.insert(standsFor.end(), entries.begin(), entries.end());
     }
 
     // Name of a variable accessed by the function being written.
@@ -174,7 +209,7 @@ struct NestedScopes {
 
     const HBCFile& self;
     std::vector<uint32_t> active;  // functions being written, outermost first
-    std::vector<std::pair<EnvKey, EnvKey>> standsFor;  // assumed environment, actual one
+    std::vector<std::pair<EnvKey, std::optional<EnvKey>>> standsFor;  // see enterCopy
     std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
     // Environments created in a loop of a function being written. Their variables
     // have IN_LOOP before the name until declareInLoop() has placed them.
@@ -184,6 +219,12 @@ struct NestedScopes {
     std::set<EnvKey> unread;             // state of generators that keep it in registers now
 
 private:
+    std::optional<EnvKey> parent(const EnvKey& env) const {
+        for (const auto& e : self.environments(env.function))
+            if (e.env == env) return e.parentKnown && e.hasParent ? std::optional<EnvKey>(e.parent) : std::nullopt;
+        return std::nullopt;
+    }
+
     // The function whose call the variables of `env` live as long as.
     uint32_t declaringFunction(EnvKey env) const {
         for (int i = 0; i < 8; i++) {
@@ -267,8 +308,16 @@ std::optional<std::string> declareInLoop(std::string& code, const std::string& m
     for (std::string l; std::getline(in, l);) lines.push_back(std::move(l));
     auto indent = [&](size_t i) { return lines[i].find_first_not_of(' '); };  // npos: empty line
     auto inside = [&](size_t i, size_t depth) { return indent(i) == std::string::npos || indent(i) >= depth; };
+    // Where the statement starts, after its label if it has one.
+    auto statementAt = [&](size_t i) {
+        const size_t at = indent(i);
+        size_t end = at + 1;
+        while (end < lines[i].size() && isAsciiDigit(lines[i][end])) end++;
+        return lines[i][at] == 'L' && end > at + 1 && lines[i].compare(end, 2, ": ") == 0 ? end + 2 : at;
+    };
     auto startsWithAny = [&](size_t i, std::initializer_list<const char*> texts) {
-        return std::any_of(texts.begin(), texts.end(), [&](const char* t) { return lines[i].compare(indent(i), strlen(t), t) == 0; });
+        const size_t at = statementAt(i);
+        return std::any_of(texts.begin(), texts.end(), [&](const char* t) { return lines[i].compare(at, strlen(t), t) == 0; });
     };
     // Position of the variable in the line, from `p` on.
     auto findUse = [&](const std::string& l, const std::string& v, size_t p) {
@@ -299,18 +348,17 @@ std::optional<std::string> declareInLoop(std::string& code, const std::string& m
             while (b.first > 0 && inside(b.first - 1, depth)) b.first--;
             while (b.last + 1 < lines.size() && inside(b.last + 1, depth)) b.last++;
             if (b.first == 0) return std::nullopt;  // not in a loop that was recognised
-            const bool isCase = startsWithAny(b.first - 1, {"case ", "default:"});  // not a scope
+            // Nothing can be declared for all the cases inside the switch.
+            const bool notScope = startsWithAny(b.first - 1, {"case ", "default:", "switch ("});
             auto holdsAll = [&](size_t first) {
-                return !isCase && (uses.empty() || (*uses.begin() >= first && *uses.rbegin() <= b.last));
+                return !notScope && (uses.empty() || (*uses.begin() >= first && *uses.rbegin() <= b.last));
             };
             auto other = marks.lower_bound(b.first);
             if (other != marks.end() && *other == m) ++other;
             const bool alone = other == marks.end() || *other > b.last;
             if (from == m && alone && holdsAll(m)) { b.first = m; break; }
             // Any other block may be a loop.
-            const bool once = isCase || startsWithAny(b.first - 1, {"if (", "} else", "try {", "} catch", "} finally", "switch ("}) ||
-                              (lines[b.first - 1][indent(b.first - 1)] == 'L' && lines[b.first - 1].size() > 3 &&
-                               lines[b.first - 1].compare(lines[b.first - 1].size() - 3, 3, ": {") == 0);
+            const bool once = notScope || startsWithAny(b.first - 1, {"if (", "} else", "try {", "} catch", "} finally", "{"});
             if (holdsAll(b.first) || !once) break;
         }
         blocks.push_back(b);
@@ -326,8 +374,7 @@ std::optional<std::string> declareInLoop(std::string& code, const std::string& m
         for (size_t i = u, depth = indent(u); i-- > 0 && depth > 0;) {
             if (inside(i, depth)) continue;
             depth = indent(i);
-            size_t text = depth;
-            if (lines[i][depth] == 'L') text = lines[i].find(": ", depth) == std::string::npos ? depth : lines[i].find(": ", depth) + 2;
+            const size_t text = statementAt(i);
             static const char* const CONTROL[] = {"if (", "} else", "try {", "} catch", "} finally", "switch (", "case ",
                                                   "default:", "while (", "do {", "for (", "{"};
             if (std::none_of(std::begin(CONTROL), std::end(CONTROL), [&](const char* t) { return lines[i].compare(text, strlen(t), t) == 0; }))
@@ -633,7 +680,7 @@ public:
     }
 
     std::string slot(const EnvAccess& a) {
-        if (!a.resolved) return "";
+        if (!a.resolved || (code_.nest && !code_.nest->inThisCopy(a.env))) return "";
         if (code_.nest) return code_.nest->access(a.env, a.slot);
         const auto& envs = code_.self.environments(a.env.function);
         if (!envs.empty() && envs.front().env.offset != a.env.offset)  // not the main scope
@@ -767,6 +814,10 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
                 i.operands[3].u32 < self.strings_wtf8().size() &&
                 !code.nest->hidesGlobal(self.strings_wtf8()[i.operands[3].u32]))
                 annots[i.offset].globalName = self.strings_wtf8()[i.operands[3].u32];
+    for (const auto& i : code.original)
+        if (i.mnemonic == "GetClosureEnvironment")
+            if (const auto env = self.closure_environment(code.index, i.offset))
+                annots[i.offset].drop = !code.nest || code.nest->inThisCopy(*env);  // its variables have names
     for (const auto& a : self.env_accesses(code.index)) {
         if (a.resolved && unread.count(a.env)) annots[a.offset].drop = true;
         else annots[a.offset].slotName = names.slot(a);
@@ -927,19 +978,15 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (nest)
         ctx.closureText = [&](const Instruction& at, uint32_t child) -> std::string {
             if (!nest->inlined(child)) return "";
-            // The analysis knows one creation site per function: at any other
-            // one, the environment it assumes stands for the one captured here.
-            const auto assumed = self.captured_environment(child);
-            const auto actual = self.closure_environment(functionIndex, at.offset);
-            const bool differs = assumed && actual && !(*assumed == *actual);
-            if (differs) nest->standsFor.push_back({*assumed, nest->actual(*actual)});
+            const size_t outside = nest->standsFor.size();
+            nest->enterCopy(child, self.captured_environment(child), self.closure_environment(functionIndex, at.offset));
             // The body of a generator is only ever called by the generator object.
             std::string heritage;
             if (at.mnemonic.rfind("CreateDerivedClass", 0) == 0) heritage = " extends " + regName(ctx, at.operands[3].u32);
             const bool isClass = isClassCreation(at.mnemonic);
             std::string text = decompileFunction(self, child, nest, isClass || isClosureCreation(at.mnemonic), nullptr,
                                                  isClass ? &heritage : nullptr);
-            if (differs) nest->standsFor.pop_back();
+            nest->standsFor.resize(outside);
             return text;
         };
 

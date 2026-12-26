@@ -550,8 +550,14 @@ public:
     // scope of a v98+ generator lives in the scope of the function around it).
     std::optional<EnvKey>            environment_holder(const EnvKey& env) const;
     // The environment captured at one creation site. It differs from the above
-    // when a function is created in several places (v98+ inlining).
+    // when a function is created in several places (v98+ inlining). At a
+    // GetClosureEnvironment: the environment it reads, if known.
     std::optional<EnvKey>            closure_environment(uint32_t functionIndex, uint32_t offset) const;
+    // The slots of `env` known to hold a closure, with the environment that it
+    // captured: nullopt if closures of different environments are stored there, or
+    // of one that is not always the same.
+    // Only computed for files with a GetClosureEnvironment (v98+).
+    std::vector<std::pair<uint32_t, std::optional<EnvKey>>> slot_closures(const EnvKey& env) const;
     std::vector<EnvSlotUse>          env_slot_uses(const EnvKey& env, uint32_t slot) const;
     // Value analysis, computed per Metro module (the module's functions share
     // their environment slots) or for the functions outside every module.

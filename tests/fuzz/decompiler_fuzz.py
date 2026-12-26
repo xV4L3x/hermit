@@ -253,6 +253,8 @@ class Generator:
             return self.read_then_change(names, i)
         if depth < 3 and rnd.random() < .08:
             return self.loop_scope(names, depth, i)
+        if depth < 3 and rnd.random() < .05:
+            return self.kept_closure(names, i)
         if self.classes and depth < 3 and rnd.random() < .12:
             return self.class_(names, depth, i)
         k = rnd.random()
@@ -320,6 +322,29 @@ class Generator:
                 body.insert(rnd.randint(1, len(body)), self.statement(names + [v], depth + 2))
             text = f"{loop} {{ {' '.join(body)} }}"
         return f"var {made} = []; {text} log.push(J({made}.map(q => q()).map(q => typeof q === 'function' ? q() : q)));"
+
+    def kept_closure(self, names, i):
+        """A closure with variables of its own, kept in a variable and called by other
+        functions. v98+ inlines those calls and takes the variables from the closure."""
+        rnd = self.rnd
+        g, n, m, other = f"g{i}", f"n{i}", f"m{i}", f"h{i}"
+        make = (f"(function () {{ var {n} = {self.expr(names)}, {m} = 0; return function () {{ {m}++; "
+                f"{rnd.choice(['', f'{n} = [{n}, {m}];', f'{rnd.choice(names[:4])} = {m};'])} return [{n}, {m}]; }}; }})()")
+        call = f"log.push(J({g}()));"
+        users = [f"function () {{ return {g}(); }}", f"function () {{ {call} return {g}()[1]; }}",
+                 f"function () {{ return function () {{ return {g}(); }}; }}"]
+        copy = ""
+        if rnd.random() < .3:  # the same closure in a second variable
+            copy = f"var {other} = {g};"
+            users.append(f"function () {{ return {other}(); }}")
+        body = f"{copy} us{i}.push({', '.join(rnd.sample(users, rnd.randint(1, 3)))});"
+        if rnd.random() < .3:
+            kind = rnd.choice(["let", "var"])
+            text = f"for (var j{i} = 0; j{i} < 2; j{i}++) {{ tick(); {kind} {g} = {make}; {body} }}"
+        else:
+            text = f"var {g} = {make}; {body}"
+        return (f"var us{i} = []; {text} log.push(J(us{i}.concat(us{i}).map(q => q())"
+                ".map(q => typeof q === 'function' ? q() : q)));")
 
     def read_then_change(self, names, i):
         """A global or a property used after having been read and then replaced."""

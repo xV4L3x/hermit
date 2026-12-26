@@ -35,6 +35,8 @@ struct EnvModel {
     std::map<EnvKey, EnvKey> keptIn;
     // (function, offset of a closure instruction) -> environment it captures.
     std::map<std::pair<uint32_t, uint32_t>, EnvKey> closureEnv;
+    // (environment, slot) -> environment of the closures stored there, see slot_closures().
+    std::map<std::pair<EnvKey, uint32_t>, std::optional<EnvKey>> closureInSlot;
     std::map<std::pair<EnvKey, uint32_t>, std::vector<EnvSlotUse>> slotUses;
 };
 

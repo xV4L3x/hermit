@@ -143,7 +143,11 @@ the functions that Babel makes of a class, and that is what hermit shows.
    back into one instruction. If anything isn't understood, the function is left
    as it is.
 3. **Values and environments** (`analysis/values.cpp`, `environments.cpp`): what
-   each register holds, and which captured variable each access means.
+   each register holds, and which captured variable each access means. In v98 and v99
+   the compiler can inline a call of a closure kept in a captured variable, and
+   `GetClosureEnvironment` then takes the variables of that closure from the closure
+   itself. The analysis records which closures are stored in each variable, and
+   repeats the walk over the functions until nothing changes.
 4. **Annotations** (`decompiler/local_facts.cpp`): facts about single
    instructions, such as "this call takes `this` from the object the method was
    read from", "this array is a spread argument", "this copy is not needed".
@@ -181,6 +185,11 @@ written. The type of the error doesn't.
   with the iterator calls. The behaviour is the same.
 - **A tagged template in a `finally`** gets one strings object per copy of the
   `finally`, where the source has a single one.
+- **A closure replaced at each turn of a loop** (v98/v99): when its call was inlined
+  in a function that can find the closure of another turn, its variables have no name
+  there. `GetClosureEnvironment` stays in the output as a comment, and the variables
+  read through it are written `envSlot_N`. The same goes for a variable that can hold
+  closures made in different places.
 - **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
   has a `call` property of its own.
 - Destructuring and object rest are spelled out rather than written as

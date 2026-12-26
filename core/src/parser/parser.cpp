@@ -345,6 +345,14 @@ std::optional<EnvKey> HBCFile::closure_environment(uint32_t functionIndex, uint3
     return it == envs.end() ? std::nullopt : std::optional<EnvKey>(it->second);
 }
 
+std::vector<std::pair<uint32_t, std::optional<EnvKey>>> HBCFile::slot_closures(const EnvKey& env) const {
+    const auto& closures = envModel(*this, impl_->envModel).closureInSlot;
+    std::vector<std::pair<uint32_t, std::optional<EnvKey>>> out;
+    for (auto it = closures.lower_bound({env, 0}); it != closures.end() && it->first.first == env; ++it)
+        out.push_back({it->first.second, it->second});
+    return out;
+}
+
 std::vector<EnvSlotUse> HBCFile::env_slot_uses(const EnvKey& env, uint32_t slot) const {
     const auto& uses = envModel(*this, impl_->envModel).slotUses;
     auto it = uses.find({env, slot});

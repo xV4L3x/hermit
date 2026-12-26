@@ -11,17 +11,22 @@
 //     symbolic references: the environment a function captured is the one its
 //     creator passed to CreateClosure*; Captured(level) is that environment
 //     followed by `level` parent links (see EnvKey in hbc.h for the semantics).
+// GetClosureEnvironment (v98+) reads the environment of a closure, which the
+// compiler has usually kept in a slot: the walk is repeated with the closures found
+// in the slots, until nothing changes.
 // Functions never created by a closure instruction keep their own-environment
 // accesses resolved and the captured ones unresolved.
 
 #include "analysis/analysis.h"
 #include "analysis/dataflow.h"
+#include "decompiler/local_facts.h"
 #include "format/opcode_categories.h"
 
 #include <algorithm>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 
 namespace hbc {
 
@@ -29,8 +34,9 @@ namespace {
 
 struct EnvRef {
     // Loaded: read from a slot (v98+ generators keep their scope in one).
-    enum class Kind : uint8_t { Own, Captured, Loaded } kind = Kind::Own;
-    uint32_t value = 0;  // Own, Loaded: offset of the instruction; Captured: level
+    // OfLoaded: the environment of the closure read from a slot.
+    enum class Kind : uint8_t { Own, Captured, Loaded, OfLoaded } kind = Kind::Own;
+    uint32_t value = 0;  // Own, Loaded, OfLoaded: offset of the instruction; Captured: level
     uint32_t up = 0;     // parent links to follow from there
     bool ofClosure = false;  // the register holds a closure created in that environment
     // Other references that reach the same point along other paths. They may
@@ -114,6 +120,8 @@ void applyEnv(const Instruction& instr, EnvState& st) {
     } else if (mn == "GetClosureEnvironment" && ops.size() >= 2) {
         auto it = st.find(ops[1].u32);
         if (it != st.end() && it->second.ofClosure) { v = it->second; v->markClosure(false); }
+        else if (it != st.end() && it->second.kind == EnvRef::Kind::Loaded && !it->second.up && it->second.others.empty())
+            v = EnvRef{EnvRef::Kind::OfLoaded, it->second.value};
     } else if ((isClosureCreation(mn) || isClassCreation(mn)) && ops.size() > capturedEnvOperand(mn)) {
         auto it = st.find(ops[capturedEnvOperand(mn)].u32);
         if (it != st.end() && !it->second.ofClosure) { v = it->second; v->markClosure(true); }
@@ -132,10 +140,13 @@ struct LocalFacts {
     struct Access {
         uint32_t offset; bool isStore; uint32_t slot; std::optional<EnvRef> env;
         std::optional<EnvRef> stored;  // the environment a store writes, if it is one
+        std::optional<EnvRef> storedClosure;  // ... that of the closure it writes
     };
+    struct ClosureRead { uint32_t offset; std::optional<EnvRef> env; };  // GetClosureEnvironment
     std::vector<OwnEnv>  ownEnvs;   // in offset order
     std::vector<Closure> closures;
     std::vector<Access>  accesses;  // in offset order
+    std::vector<ClosureRead> closureReads;
 };
 
 LocalFacts localFacts(const HBCFile& self, uint32_t f) {
@@ -156,6 +167,15 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
         return it->second;
     };
 
+    auto closureAt = [](const EnvState& st, const Operand& op) -> std::optional<EnvRef> {
+        if (!isRegisterOperand(op)) return std::nullopt;
+        auto it = st.find(op.u32);
+        if (it == st.end() || !it->second.ofClosure) return std::nullopt;
+        EnvRef env = it->second;
+        env.markClosure(false);
+        return env;
+    };
+
     replayBlocks(cfg, in, [&](const Instruction& instr, EnvState& st) {
         const auto& mn  = instr.mnemonic;
         const auto& ops = instr.operands;
@@ -171,12 +191,14 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
             facts.closures.push_back({instr.offset, ops[createdFunctionOperand(mn)].u32,
                                       lookup(st, ops[capturedEnvOperand(mn)])});
         } else if (isEnvLoad(mn) && ops.size() >= 3) {
-            facts.accesses.push_back({instr.offset, false, ops[2].u32, lookup(st, ops[1]), std::nullopt});
+            facts.accesses.push_back({instr.offset, false, ops[2].u32, lookup(st, ops[1]), std::nullopt, std::nullopt});
         } else if (isEnvStore(mn) && ops.size() >= 3) {
             facts.accesses.push_back({instr.offset, true, ops[1].u32,
-                                      lookup(st, ops[0]), lookup(st, ops[2])});
+                                      lookup(st, ops[0]), lookup(st, ops[2]), closureAt(st, ops[2])});
         }
         applyEnv(instr, st);
+        if (mn == "GetClosureEnvironment" && !ops.empty())
+            facts.closureReads.push_back({instr.offset, lookup(st, ops[0])});
     });
     auto byOffset = [](const auto& a, const auto& b) { return a.offset < b.offset; };
     std::sort(facts.ownEnvs.begin(), facts.ownEnvs.end(), byOffset);
@@ -184,17 +206,18 @@ LocalFacts localFacts(const HBCFile& self, uint32_t f) {
     return facts;
 }
 
-} // namespace
+// Slot -> the environment of every closure stored there, nullopt if they differ, or
+// one is not known or not always the same (see fixedFor).
+using ClosureSlots = std::map<std::pair<EnvKey, uint32_t>, std::optional<EnvKey>>;
 
-EnvModel computeEnvironments(const HBCFile& self) {
+// One walk of the creation tree. `closureInSlot`: found by the walk before.
+EnvModel walkEnvironments(const HBCFile& self, const std::vector<LocalFacts>& facts,
+                          const ClosureSlots& closureInSlot, ClosureSlots& found) {
     const uint32_t n = static_cast<uint32_t>(self.functions().size());
     EnvModel model;
     model.accesses.resize(n);
     model.environments.resize(n);
     model.captured.resize(n);
-
-    std::vector<LocalFacts> facts(n);
-    for (uint32_t f = 0; f < n; ++f) facts[f] = localFacts(self, f);
 
     // Creator of each function: (parent function, symbolic env). Step 1 of B30
     // verified one creating site per function on real bundles; a second site
@@ -217,8 +240,52 @@ EnvModel computeEnvironments(const HBCFile& self) {
     std::map<std::pair<EnvKey, uint32_t>, std::optional<EnvKey>> envInSlot;
     std::map<std::pair<uint32_t, uint32_t>, EnvKey> loadedEnv;  // (function, offset of the load)
 
-    std::function<std::optional<EnvKey>(uint32_t, const std::optional<EnvRef>&)> resolve =
-        [&](uint32_t f, const std::optional<EnvRef>& ref) -> std::optional<EnvKey> {
+    std::function<std::optional<EnvKey>(uint32_t, const std::optional<EnvRef>&)> resolve;
+
+    // The slot read at `offset` in `f`, if its environment is known.
+    int loadDepth = 0;
+    auto slotReadAt = [&](uint32_t f, uint32_t offset) -> std::optional<std::pair<EnvKey, uint32_t>> {
+        const auto& accesses = facts[f].accesses;
+        const auto a = std::lower_bound(accesses.begin(), accesses.end(), offset,
+                                        [](const LocalFacts::Access& x, uint32_t o) { return x.offset < o; });
+        if (a == accesses.end() || a->offset != offset || loadDepth >= 16) return std::nullopt;
+        ++loadDepth;
+        const auto env = resolve(f, a->env);
+        --loadDepth;
+        if (!env) return std::nullopt;
+        return std::pair{*env, a->slot};
+    };
+    auto ofLoadedClosure = [&](uint32_t f, uint32_t offset) -> std::optional<EnvKey> {
+        if (closureInSlot.empty()) return std::nullopt;
+        const auto slot = slotReadAt(f, offset);
+        if (!slot) return std::nullopt;
+        const auto it = closureInSlot.find(*slot);
+        return it == closureInSlot.end() ? std::nullopt : it->second;
+    };
+    // Whether code that sees `env` sees one `other`, always the same: it is around
+    // `env`, or the same call creates it, once or together with `env`. If not, a slot
+    // of `env` can hold the closure of another call or turn, whose variables are not
+    // the ones that the code around has under that name.
+    auto fixedFor = [&](const EnvKey& env, const EnvKey& other) {
+        std::optional<EnvKey> e = env;
+        for (int i = 0; e && i < 256; ++i) {
+            if (*e == other) return true;
+            const auto known = parentKnown.find(*e);
+            e = known != parentKnown.end() && known->second ? parentOf[*e] : std::nullopt;
+        }
+        if (env.function != other.function) return false;
+        const CFGData& cfg = self.cfg(env.function);
+        auto blockOf = [&](uint32_t at) -> std::optional<uint32_t> {
+            for (const auto& bb : cfg.blocks)
+                for (const auto& i : bb.instructions)
+                    if (i.offset == at) return bb.id;
+            return std::nullopt;
+        };
+        const auto block = blockOf(other.offset);
+        return block && (!canRepeat(cfg, *block) || block == blockOf(env.offset));
+    };
+
+    resolve = [&](uint32_t f, const std::optional<EnvRef>& ref) -> std::optional<EnvKey> {
         if (!ref) return std::nullopt;
         if (!ref->others.empty()) {  // known only if every path agrees
             EnvRef one = *ref;
@@ -238,6 +305,10 @@ EnvModel computeEnvironments(const HBCFile& self) {
             auto it = loadedEnv.find({f, ref->value});
             if (it == loadedEnv.end()) return std::nullopt;
             e = it->second;
+        } else if (ref->kind == EnvRef::Kind::OfLoaded) {
+            const auto env = ofLoadedClosure(f, ref->value);
+            if (!env) return std::nullopt;
+            e = *env;
         }
         for (uint32_t lv = 0; lv < links; ++lv) {
             auto known = parentKnown.find(e);
@@ -300,7 +371,8 @@ EnvModel computeEnvironments(const HBCFile& self) {
         // Only its creator's: a v98+ generator also keeps a shortcut to the
         // scopes around it, which live on their own.
         for (const auto& a : facts[f].accesses) {
-            if (!a.isStore || !a.stored || a.stored->kind == EnvRef::Kind::Loaded) continue;
+            if (!a.isStore || !a.stored || a.stored->kind == EnvRef::Kind::Loaded ||
+                a.stored->kind == EnvRef::Kind::OfLoaded) continue;
             const auto slotEnv = resolve(f, a.env), stored = resolve(f, a.stored);
             if (slotEnv && stored && stored->function == f && !(*slotEnv == *stored))
                 model.keptIn.try_emplace(*stored, *slotEnv);
@@ -319,6 +391,26 @@ EnvModel computeEnvironments(const HBCFile& self) {
         }
         for (const auto& c : facts[f].closures)
             if (auto e = resolve(f, c.env)) model.closureEnv[{f, c.offset}] = *e;
+        for (const auto& c : facts[f].closureReads)
+            if (auto e = resolve(f, c.env)) model.closureEnv[{f, c.offset}] = *e;
+        for (const auto& a : facts[f].accesses) {
+            const bool isCopy = a.stored && a.stored->kind == EnvRef::Kind::Loaded && !a.stored->up &&
+                                a.stored->others.empty();  // of what another slot holds
+            if (!a.isStore || !(a.storedClosure || isCopy)) continue;
+            const auto slotEnv = resolve(f, a.env);
+            if (!slotEnv) continue;
+            std::optional<EnvKey> env;
+            if (isCopy) {
+                const auto from = slotReadAt(f, a.stored->value);
+                const auto it = from ? closureInSlot.find(*from) : closureInSlot.end();
+                if (it == closureInSlot.end()) continue;
+                if (fixedFor(*slotEnv, from->first)) env = it->second;
+            } else if ((env = resolve(f, a.storedClosure)) && !fixedFor(*slotEnv, *env)) {
+                env = std::nullopt;
+            }
+            const auto [it, isNew] = found.try_emplace({*slotEnv, a.slot}, env);
+            if (!isNew && it->second != env) it->second = std::nullopt;
+        }
         for (const auto& a : facts[f].accesses) {
             EnvAccess acc;
             acc.offset  = a.offset;
@@ -342,18 +434,34 @@ EnvModel computeEnvironments(const HBCFile& self) {
         capturedKnown[global] = true;
         queue.push_back(global);
     }
-    for (size_t qi = 0; qi < queue.size(); ++qi) {
-        const uint32_t f = queue[qi];
-        if (done[f]) continue;
-        done[f] = true;
-        processFunction(f);
-        for (uint32_t c : children[f]) {
-            if (done[c]) continue;
-            if (auto e = resolve(f, creator[c]->env)) {
-                capturedKnown[c] = true;
-                capturedEnv[c]   = *e;
+    size_t next = 0;
+    auto enter = [&](uint32_t c, const Creator& by) {
+        if (auto e = resolve(by.parent, by.env)) {
+            capturedKnown[c] = true;
+            capturedEnv[c]   = *e;
+        }
+        queue.push_back(c);
+    };
+    for (bool more = true; more;) {
+        for (; next < queue.size(); ++next) {
+            const uint32_t f = queue[next];
+            if (done[f]) continue;
+            done[f] = true;
+            processFunction(f);
+            for (uint32_t c : children[f])
+                if (!done[c]) enter(c, *creator[c]);
+        }
+        // A recursive function inlined in itself (v98+) is also created by its own
+        // code, which may come first: enter it from a site that has been reached.
+        more = false;
+        std::set<uint32_t> entered;
+        for (uint32_t f = 0; f < n; ++f) {
+            if (!done[f]) continue;
+            for (const auto& c : facts[f].closures) {
+                if (c.child >= n || done[c.child] || !entered.insert(c.child).second) continue;
+                enter(c.child, {f, c.env});
+                more = true;
             }
-            queue.push_back(c);
         }
     }
     // Functions outside the tree: own environments only.
@@ -365,6 +473,34 @@ EnvModel computeEnvironments(const HBCFile& self) {
             if (a.resolved)
                 model.slotUses[{a.env, a.slot}].push_back({f, a.offset, a.isStore});
     return model;
+}
+
+} // namespace
+
+EnvModel computeEnvironments(const HBCFile& self) {
+    std::vector<LocalFacts> facts(self.functions().size());
+    bool readsClosures = false;
+    for (uint32_t f = 0; f < facts.size(); ++f) {
+        facts[f] = localFacts(self, f);
+        readsClosures |= !facts[f].closureReads.empty();
+    }
+    ClosureSlots known, found;
+    EnvModel model = walkEnvironments(self, facts, known, found);
+    if (!readsClosures) return model;
+    // An environment found this way can lead to other closures.
+    constexpr int MAX_WALKS = 8;
+    for (int i = 0; i < MAX_WALKS; ++i) {
+        if (found == known) break;
+        known = std::move(found);
+        found.clear();
+        model = walkEnvironments(self, facts, known, found);
+    }
+    if (found == known) {
+        model.closureInSlot = std::move(found);
+        return model;
+    }
+    found.clear();
+    return walkEnvironments(self, facts, {}, found);
 }
 
 } // namespace hbc

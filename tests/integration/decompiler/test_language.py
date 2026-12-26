@@ -121,6 +121,77 @@ SAMPLES = {
     'logical assign': (
         'function f(a){a.x??=1;a.y||=2;a.z&&=3;return a}',
         '{z:1}'),
+    # Inlined calls of a closure kept in a variable: GetClosureEnvironment on v98+.
+    'inlined memoized closure': (
+        'function f(a){var lazy=(function(){var done=false,val,dep={n:a};function get(){if(!done){'
+        'val={v:dep.n*2};done=true}return val}return get})();function u(p){return lazy()[p]}'
+        'function w(p){return p?lazy().v+1:0}return [u("v"),w(1),w(0),u("v"),lazy()===lazy()]}',
+        '4'),
+    'inlined counter closure': (
+        'function f(a){var h,i=0;function make(){var c=a;return function(){c++;return c+i}}h=make();'
+        'function x(){return h()}function y(){i=10;return h()*2}return [x(),y(),x(),h()]}',
+        '4'),
+    'inlined closure makes closures': (
+        'function f(a){var h=(function(){var n=a;return function(){n++;return function(){return n++}}})();'
+        'function x(){return h()}var p=x(),q=x();return [p(),q(),p(),x()()]}',
+        '4'),
+    'inlined closure of a closure': (
+        'function f(a){var g=(function(){var n=a;return function(){return ++n}})();'
+        'var h=(function(){var m=10;return function(){m+=g();return m}})();'
+        'function x(){return h()}return [x(),g(),x()]}',
+        '4'),
+    'inlined closure, outer called twice': (
+        'function f(a){function o(k){var h=(function(){var n=k;return function(){return ++n}})();'
+        'return [function(){return h()},function(){return h()*2}]}var p=o(a),q=o(a*10);'
+        'return [p[0](),q[0](),p[1](),q[1](),p[0]()]}',
+        '4'),
+    'inlined closure made in a loop': (
+        'function f(a){var h,r=[];function x(){return h()}for(let i=0;i<3;i++){let n=i*a;'
+        'h=function(){return n+++i};r.push(x,x());}return r.map(v=>typeof v=="function"?v():v)}',
+        '4'),
+    'inlined closure and readers made in a loop': (
+        'function f(a){var h,r=[];for(let i=0;i<3;i++){let n=i*a;h=function(){return ++n};'
+        'r.push(function(){return h()})}return r.map(g=>g())}',
+        '4'),
+    'inlined closure replaced in a loop': (
+        'function f(a){var r=[];for(let i=0;i<2;i++){let h;for(var j=0;j<2;j++){let n=i*a+j;h=function(){return ++n};'
+        'r.push(function(){return h()})}}return r.concat(r).map(g=>g())}',
+        '4'),
+    'variables of a turn used by several cases': (
+        'function f(a){var r=[];for(var i=0;i<4;i++){switch(i){case 0:case 1:{let v=i*a;r.push(function(){return v++});'
+        'if(i)break}case 2:{let w=i+a;r.push(function(){return w++});break}default:r.push(function(){return i})}}'
+        'return r.concat(r).map(g=>g())}',
+        '4'),
+    'labelled switch with variables of a turn': (
+        'function f(a){var r=[];for(var i=0;i<4;i++){let v=i;L:switch(a+i){case 4:for(;;){r.push(function(){return v++});break L}'
+        'case 5:v=9;case 6:r.push(function(){return v++});if(i==2)break L;v+=a;default:r.push(function(){return v})}}'
+        'return r.concat(r).map(g=>g())}',
+        '4'),
+    'inlined twice: two levels': (
+        "function f(a){function mk(k){var s=k;return (function(){var n=k*2;return [function(){return s++ +','+n++},function(){return function(){return s+n++}}]})()}var p=mk(a),q=mk(a*10);return [p[0](),q[0](),p[0](),q[1]()(),p[1]()(),q[0]()]}",
+        '4'),
+    'inlined twice: consts': (
+        'function f(a){function mk(k){var s=k;return function(){return s+a}}var p=mk(1),q=mk(2);return [p(),q(),p()]}',
+        '4'),
+    'inlined twice: consts closure': (
+        'function f(a){function mk(k){var g=(function(){var n=k;return function(){return n}})();return [function(){return g()},function(){return g()+a}]}var p=mk(1),q=mk(2);return [p[0](),q[0](),p[1](),q[1]()]}',
+        '4'),
+    'inlined twice: fn values': (
+        'function f(a){function mk(k){var c=k;return {u:function(){return c(a)},w:function(){return function(){return c(1)}}}}var p=mk(function(x){return x+1}),q=mk(function(x){return x*100});return [p.u(),q.u(),p.w()(),q.w()()]}',
+        '4'),
+    'inlined twice: kept closure': (
+        'function f(a){function mk(k){var g=(function(){var n=k,m=0;return function(){m++;n+=m;return n}})();return [function(){return g()},function(){return function(){return g()}}]}var p=mk(a),q=mk(a*10);return [p[0](),q[0](),p[1]()(),q[1]()(),p[0](),q[0]()]}',
+        '4'),
+    'inlined twice: kept in kept': (
+        'function f(a){function mk(k){var g=(function(){var n=k;return function(){return ++n}})();var h=(function(){var m=k;return function(){m+=g();return m}})();return [function(){return h()},function(){return g()}]}var p=mk(a),q=mk(a*10);return [p[0](),q[0](),p[1](),q[1](),p[0](),q[0]()]}',
+        '4'),
+    'inlined twice: loop copies': (
+        'function f(a){var r=[];function mk(k){var g=(function(){var n=k;return function(){return ++n}})();r.push(function(){return g()},function(){return g()*2})}for(var i=0;i<2;i++)mk(i*a);mk(100);return r.concat(r).map(x=>x())}',
+        '4'),
+    'inlined closure not set yet': (
+        "function f(a){var h;function x(){return h()}var r=[];try{x()}catch(e){r.push(e.name)}"
+        "h=(function(){var n=a;return function(){return n++}})();r.push(x(),x());return r}",
+        '4'),
     'let closure loop': (
         'function f(a){var r=[];for(let i=0;i<3;i++)r.push(()=>i);return r.map(g=>g())}',
         '0'),
@@ -312,21 +383,22 @@ def test_construct(version, name, opt, tmp_path, request):
     if version in UNSUPPORTED.get(name, ()):
         request.applymarker(pytest.mark.xfail(strict=True, reason="not supported yet"))
 
-    def run(code):
+    def run(code, *flags):
         path = tmp_path / "run.js"
         # Globals for the bytecode, which reads them as globalThis.f.
         path.write_text(code + "\nglobalThis.f = f; if (typeof run === 'function') globalThis.run = run;"
                         "\n;(function () { var show = function (x) { print(JSON.stringify(x)); };"
                         f" try {{ var r = f({arguments}); if (r && r.then) r.then(show, function (e) {{ print('rejected ' + e); }});"
                         " else show(r); } catch (e) { print('threw ' + e); } })();\n")
-        r = subprocess.run([exe, "-O0", "-w", path], capture_output=True, text=True, timeout=5)
+        r = subprocess.run([exe, "-O0", "-w", *flags, path], capture_output=True, text=True, timeout=5)
         return r.stdout or r.stderr
 
     f = _libhbc.HBCFile.open(str(hbc))
     # The functions of the sample's top level, `f` included.
     code = "\n".join(f.decompile(i, nested=True) for i, fn in enumerate(f.functions())
                      if fn.name == "f" or (fn.name == "run" and source.startswith(_RUN)))
-    assert run(code) == run(source), code
+    # Decompiled code needs a variable per turn where the bytecode has one.
+    assert run(code, *(["-Xes6-block-scoping"] if version >= 98 else [])) == run(source), code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
@@ -341,3 +413,27 @@ def test_generators_and_async_functions_are_written_as_such(version, opt, tmp_pa
     assert "function* g(param_0, param_1) {" in code and "async function h(param_0, ...param_1) {" in code, code
     assert len(re.findall(r"\byield ", code)) == 1 and len(re.findall(r"\bawait ", code)) == 1, code
     assert "(step)" not in code and "Generator functions may not" not in code, code
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_closure_replaced_at_each_turn_is_marked(version, tmp_path):
+    """The readers must find the variables of the last closure made, which have no name
+    out of its turn: the code says so instead of using those of another turn."""
+    exe = _hermes(version)
+    if exe is None:
+        pytest.skip(f"no hermes for HBC {version}")
+    code = _decompile(exe, "function f(a) { var r = []; for (let i = 0; i < 3; i++) { let h = (function () {"
+                      " var n = i * a; return function () { return ++n; }; })(); r.push(function () { return h(); }); }"
+                      " return r; }", "-O", tmp_path, nested=True)
+    assert ("/* GetClosureEnvironment" in code) == ("envSlot_" in code), code
+
+
+def test_nested_output_has_every_function(tmp_path):
+    """However many there are: none is left as a name that nothing declares."""
+    exe = _hermes(96)
+    if exe is None:
+        pytest.skip("no hermes for HBC 96")
+    count = 20500
+    code = _decompile(exe, "function f() { return [" + ",".join(f"function(){{return {i}}}" for i in range(count)) + "]; }",
+                      "-O0", tmp_path, nested=True)
+    assert code.count("// func[") == count + 1 and " = func_" not in code
