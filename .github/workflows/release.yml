@@ -57,6 +57,7 @@ jobs:
             version="${declared}~dev.${GITHUB_SHA::7}"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "declared=$declared" >> "$GITHUB_OUTPUT"
 
       - name: Install Python dependencies
         run: |
@@ -89,7 +90,8 @@ jobs:
             if grep -q "No module named" edit.out; then exit 1; fi
             # --version short-circuits before importing the server, so it works
             # even in the lean archive where the mcp package is absent.
-            "$h" mcp --version | grep -q "hermit-mcp $ver"
+            # It prints the declared version, without the suffix of a dry run.
+            test "$("$h" mcp --version)" = "hermit-mcp ${{ steps.version.outputs.declared }}"
           done
           # The lean archive cannot start the server and says how to get it;
           # the full archive bundles it (the import must not raise).
