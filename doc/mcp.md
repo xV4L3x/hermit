@@ -17,15 +17,19 @@ server to inspect and edit Hermes bytecode (`.hbc`). It sits on the same
 
 ## Installation
 
-The `hermit-hbc` package includes the server and its dependencies:
+The server is an extra of the `hermit-hbc` package:
 
 ```bash
-pipx install hermit-hbc
+pipx install 'hermit-hbc[mcp]'
 hermit-mcp            # or: hermit mcp
 ```
 
-The release archives and the Debian package also provide `hermit mcp`. The
-Homebrew formula does not include the server.
+Outside PyPI the server ships separately so the plain REPL stays small:
+
+- the `hermit-mcp-<version>-<platform>` release archive (and the `hermit-mcp`
+  Debian package) bundle the server; the plain `hermit` archive/package do not;
+- `brew install xV4L3x/tap/hermit-mcp` installs it via Homebrew (the plain
+  `hermit` formula leaves the server out).
 
 ### From a checkout
 
@@ -40,8 +44,9 @@ python3 -m venv .venv
 ```
 
 See [Build from source](../README.md#build-from-source) for the compiler and
-pybind11 requirements. The `mcp` SDK must be 1.30+ or 2.2+: older
-versions have published vulnerabilities.
+pybind11 requirements. `requirements.txt` pins the `mcp` SDK to 1.30.0; the
+server also runs on 2.2+. Avoid older releases: they have published
+vulnerabilities.
 
 The server looks for `_libhbc` in `$HERMIT_LIBHBC` (the directory of the compiled
 module), then in `build/bindings/`, then on `sys.path`.
@@ -65,7 +70,8 @@ at `/sse`.
 |---|---|---|
 | `--version` | | Print `hermit-mcp <version>` and exit. |
 | `--transport {stdio,http,sse}` | `$HERMIT_MCP_TRANSPORT`, else `stdio` | `stdio`, streamable HTTP, or the legacy HTTP + SSE. |
-| `--root ROOT` | `$HERMIT_MCP_ROOT`, else the working directory | Authorised write root; `write_hbc` refuses paths outside it. |
+| `--allow-edits` | off, or `$HERMIT_MCP_ALLOW_EDITS=1` | Enable the editing tools. |
+| `--root ROOT` | `$HERMIT_MCP_ROOT`, else none | Directory `write_hbc` may write to. Without it nothing can be written. |
 | `--host HOST` | `$HERMIT_MCP_HOST`, else `127.0.0.1` | Local HTTP address: `127.0.0.1`, `localhost` or `::1`; any other value is refused. |
 | `--port PORT` | `$HERMIT_MCP_PORT`, else `8765` | HTTP port (only with `--transport http` or `sse`). |
 
@@ -75,8 +81,9 @@ An option takes precedence over its environment variable.
 
 The examples below run the server from a checkout. `PYTHONPATH` is the root of the
 repository: clients start the server from another directory. With an installed
-`hermit-hbc`, use `hermit-mcp` as the command, without `PYTHONPATH`. Set
-`HERMIT_MCP_ROOT` to the directory where patched `.hbc` files may be written.
+`hermit-hbc`, use `hermit-mcp` as the command, without `PYTHONPATH`. They enable the
+editing tools: for analysis only, leave out `HERMIT_MCP_ALLOW_EDITS` and
+`HERMIT_MCP_ROOT`, the directory where patched `.hbc` files may be written.
 
 ### OpenCode
 
@@ -95,6 +102,7 @@ In `opencode.json` (or `opencode.jsonc`), under the `mcp` key:
       ],
       "environment": {
         "PYTHONPATH": "/absolute/path/to/hermit",
+        "HERMIT_MCP_ALLOW_EDITS": "1",
         "HERMIT_MCP_ROOT": "/absolute/path/to/patched-output"
       },
       "enabled": true
@@ -115,6 +123,7 @@ In `claude_desktop_config.json`:
       "args": ["-m", "hermit_mcp"],
       "env": {
         "PYTHONPATH": "/absolute/path/to/hermit",
+        "HERMIT_MCP_ALLOW_EDITS": "1",
         "HERMIT_MCP_ROOT": "/absolute/path/to/patched-output"
       }
     }
@@ -168,11 +177,17 @@ with a plain index/name:
 
 An ambiguous name (several matches) is an error; use an index.
 
-Errors are returned as `{"error": "...", "error_type": "..."}`.
+A failed call has `isError` set, with the reason as text.
+
+Listings take `limit` and `offset` and report the `total`. A response over 200,000
+characters is refused, with a request to narrow it: one function of a real bundle can
+take tens of MB. The same limit applies to resources and prompts.
 
 ## Tool catalogue
 
-There are 24 read tools and 13 editing tools.
+There are 24 read tools and 13 editing tools. Each one declares whether it only reads
+and whether it discards work (`readOnlyHint`, `destructiveHint`), so that a client can
+ask before the others.
 
 ### Read-only tools (`hermit_mcp/tools_read.py`)
 
@@ -181,31 +196,31 @@ There are 24 read tools and 13 editing tools.
 | `open_hbc` | `path, permissive=False` | Open an `.hbc` file (analysis + in-memory editing). Returns its `id`, path, name, version and header counts. Reopening the same file re-selects it and keeps its edits. `permissive=true` opens a file whose string table is malformed; every edit on it is refused. |
 | `list_open_files` | | List the open files with id, path and a short summary; also reports the active id. |
 | `close_hbc` | `hbc_id=None` | Close an open file (active by default). Unsaved in-memory edits are discarded. |
-| `hbc_info` | `hbc_id=None` | Header summary plus Metro/CJS modules, source file list and debug-info header. |
+| `hbc_info` | `hbc_id=None` | Summary: header, number of Metro/CJS modules, number of source files and the first 20, debug-info header. |
 | `section_map` | `hbc_id=None` | Every section with its absolute offset, size and alignment. |
 | `verify_roundtrip` | `hbc_id=None` | Rebuild the current image through the structural serializer and compare it with the in-memory bytes; reports both SHA-1s. |
 | `list_functions` | `hbc_id=None, filter=None, limit=100, offset=0, module=None` | Functions with parameters, registers and flags, paginated. `filter` is a case-insensitive substring of the name; `module` keeps the functions of one Metro module. `module_id` is set on every function that belongs to a module. |
 | `get_function` | `func, hbc_id=None` | Full metadata of one function (index or name), exception handlers included. |
-| `function_ir` | `func, hbc_id=None` | Current body of a function as an editable IR list, ready to be modified and sent back to `assemble_function`. |
-| `list_strings` | `hbc_id=None, kind=None, filter=None, limit=100, offset=0` | String-table entries (value, kind, encoding), paginated. `kind` is `"string"` or `"identifier"`; `filter` is a substring of the value. |
-| `get_string_xrefs` | `string, hbc_id=None` | Every instruction that references a string (index or exact value), array and object literal elements included: `kind` is `Operand`, `ArrayElement`, `ObjectKey` or `ObjectValue`. |
-| `list_literal_sites` | `hbc_id=None, func=None, kind=None, filter=None, decode=True, limit=100, offset=0` | Array and object literal sites decoded from the SLP buffers. `kind` is `"array"` or `"object"`; `func` restricts to one function; `filter` is a substring of the rendered elements. `index` is the `site` argument of the literal editing tools. |
-| `disassemble` | `func, hbc_id=None` | Disassembly of a function (index or name). |
-| `decompile` | `func, hbc_id=None` | JavaScript produced by the built-in decompiler for one function. |
-| `get_cfg` | `func, dot=False, with_instructions=False, hbc_id=None` | Control-flow graph: basic blocks and edges. `dot=true` also returns Graphviz DOT. |
-| `get_call_graph` | `func=None, direction=None, hbc_id=None` | Call graph. With `func`, the edges around it (`direction`: `"callers"`, `"callees"` or `"both"`); without it, a whole-graph summary. |
-| `get_resolved_calls` | `func, direction="callees", hbc_id=None` | Calls whose target the value analysis proves, through registers, closure variables and module exports, across modules. `direction` is `"callees"` or `"callers"`. The first `"callers"` request indexes the whole file, which can take tens of seconds on a large bundle. |
-| `get_value_flow` | `func, hbc_id=None` | Values proven for the operands and the result of each instruction (globals, modules, closures, constants); `null` means not known. |
+| `function_ir` | `func, hbc_id=None, limit=500, offset=0` | Current body of a function as an editable IR list, ready to be modified and sent back to `assemble_function`, which needs all of its instructions. |
+| `list_strings` | `hbc_id=None, kind=None, filter=None, limit=100, offset=0` | String-table entries (value, kind, encoding), paginated. `kind` is `"string"` or `"identifier"`; `filter` is a case-insensitive substring of the value. |
+| `get_string_xrefs` | `string, hbc_id=None, limit=500, offset=0` | Every instruction that references a string (index or exact value), array and object literal elements included: `kind` is `Operand`, `ArrayElement`, `ObjectKey` or `ObjectValue`. |
+| `list_literal_sites` | `hbc_id=None, func=None, kind=None, filter=None, decode=True, limit=100, offset=0` | Array and object literal sites decoded from the SLP buffers. `kind` is `"array"` or `"object"`; `func` restricts to one function; `filter` is a case-insensitive substring of the elements. `index` is the `site` argument of the literal editing tools. |
+| `disassemble` | `func, hbc_id=None, limit=500, offset=0` | Disassembly of a function (index or name). Table switches carry their targets and, for strings, the labels. |
+| `decompile` | `func, nested=False, limit=1500, offset=0, hbc_id=None` | JavaScript of one function, from the built-in [decompiler](decompiler.md). `nested=true` writes the inner functions in place and declares every variable, for code that can be run. `limit`/`offset` count lines. |
+| `get_cfg` | `func, dot=False, with_instructions=False, hbc_id=None, limit=200, offset=0` | Control-flow graph: basic blocks and edges. `dot=true` also returns Graphviz DOT. |
+| `get_call_graph` | `func=None, direction=None, hbc_id=None, limit=500, offset=0` | Call graph. With `func`, the edges around it (`direction`: `"callers"`, `"callees"` or `"both"`); without it, a whole-graph summary. |
+| `get_resolved_calls` | `func, direction="callees", hbc_id=None, limit=500, offset=0` | Calls whose target the value analysis proves, through registers, closure variables and module exports, across modules. `direction` is `"callees"` or `"callers"`. The first `"callers"` request indexes the whole file, which can take tens of seconds on a large bundle. |
+| `get_value_flow` | `func, hbc_id=None, limit=500, offset=0` | Values proven for the operands and the result of each instruction (globals, modules, closures, constants); `null` means not known. |
 | `get_environments` | `func, hbc_id=None` | Closure environments: those the function creates (slots with variable name, proven value, loads and stores), the one it captures, and its own accesses. |
-| `list_modules` | `hbc_id=None` | Metro modules (`__d` pattern) and native CJS modules. |
+| `list_modules` | `hbc_id=None, limit=500, offset=0` | Metro modules (`__d` pattern) and native CJS modules; `limit`/`offset` apply to each list. |
 | `get_module` | `module, hbc_id=None` | One Metro module: factory, functions, dependencies, exports and the modules that include it. |
-| `decompile_module` | `module, limit=50, offset=0, hbc_id=None` | Decompiled JavaScript of the functions of a Metro module, paginated. |
-| `get_source_locations` | `func, hbc_id=None` | Debug source locations (address → line/column) of a function. |
+| `decompile_module` | `module, nested=False, limit=50, offset=0, hbc_id=None` | Decompiled JavaScript of the functions of a Metro module, paginated. `nested=true` returns its factory only, with every inner function in place. |
+| `get_source_locations` | `func, hbc_id=None, limit=500, offset=0` | Debug source locations (address → line/column) of a function. |
 | `opcode_table` | `version=None, hbc_id=None` | Complete opcode table for an HBC version (default: the active project's version, else 96). |
 
 ### Editing tools (`hermit_mcp/tools_edit.py`)
 
-Edits go through `HermitProject`, which re-parses and checks the image after each
+Available only with `--allow-edits`. Edits go through `HermitProject`, which re-parses and checks the image after each
 one. They stay in memory until `write_hbc`.
 
 | Tool | Parameters (defaults) | Description |
@@ -215,7 +230,7 @@ one. They stay in memory until `write_hbc`.
 | `add_string` | `value, hbc_id=None` | Append a new string (kind String, ASCII only). Returns its index, for a later `LoadConstString`. |
 | `add_identifier` | `value, hbc_id=None` | Append a new Identifier (ASCII only): a property or global name for `GetById`/`PutById`/..., or the key of an object literal. Refused if it exists. Returns its index. |
 | `rename_identifier` | `identifier, value, func=None, offset=None, hbc_id=None` | Rename an Identifier at every site that uses it, or only at the instruction `offset` of `func` (the new name is added, or reused if it exists). `warnings` reports a name that already exists and sites that use the text as a string value. |
-| `set_literal_element` | `site, index, tag, value, hbc_id=None` | Change one element of an array/object literal site. `tag` is an SLP type (name or number: `Null`, `True`, `False`, `Number`, `LongString`, `ShortString`, `ByteString`, `Integer`); for string tags `value` is the string index. Type changes and shared buffers are handled by relocation. |
+| `set_literal_element` | `site, index, tag, value, hbc_id=None` | Change one element of an array/object literal site. `tag` is an SLP type (name or number: `Null`, `True`, `False`, `Number`, `LongString`, `ShortString`, `Integer`, `ByteString` up to HBC 96, `Undefined` from HBC 98); for string tags `value` is the string index. Type changes and shared buffers are handled by relocation. |
 | `add_literal_element` | `site, tag="Integer", value="0", key_index=0, hbc_id=None` | Append one element (an object key-value pair for objects). `tag`/`value` describe the new value; for objects `key_index` is the string-table index of the new key, an Identifier that is not already a key of the object. |
 | `remove_literal_element` | `site, hbc_id=None` | Remove the LAST element of a literal site (last key-value pair for objects). See [refused edits](#known-limitations). |
 | `assemble_function` | `func, ir, frame_size=0, edit_all=False, hbc_id=None` | Replace a function's body with a new instruction list (insert/delete, jump relocation, branch relaxation, exception-handler relocation). `ir` entries are the objects from `function_ir`, or the tuple `[opcode, operand_values, jump_target, addr_operand_pos, orig_offset]`. For shared bytecode, pass `edit_all=true`. |
@@ -252,11 +267,11 @@ write_hbc("/writable/out/app_patched.hbc")
 
 ## Resources
 
-Complete, unpaginated views of an open file:
+Complete views of an open file, refused when it is too large (use the tools instead):
 
 | URI | Content |
 |---|---|
-| `hbc://{id}/info` | Header summary, modules, source files (payload of `hbc_info` plus `version` and counts). |
+| `hbc://{id}/info` | The payload of `hbc_info`. |
 | `hbc://{id}/functions` | The function table. |
 | `hbc://{id}/strings` | The string table with kinds. |
 
@@ -277,8 +292,10 @@ Reads accept any existing `.hbc` file. Only `write_hbc` touches the disk:
 
 - it creates a new `.hbc` file, and refuses an existing path, open or not. A write
   that fails leaves no partial file;
-- the file must be inside the write root: `--root`, `$HERMIT_MCP_ROOT`, or else the
-  working directory.
+- the file must be inside the write root, `--root` or `$HERMIT_MCP_ROOT`. Without one
+  every write is refused.
+
+The editing tools, `write_hbc` included, exist only with `--allow-edits`.
 
 The HTTP transports have no authentication and are for local use: the server only
 listens on `127.0.0.1`, `localhost` or `::1`, and rejects requests with a foreign
@@ -289,7 +306,7 @@ listens on `127.0.0.1`, `localhost` or `::1`, and rejects requests with a foreig
 See also the [core limitations](../README.md#limitations).
 
 - **Supported versions** are those of the core: HBC 94, 95, 96, 98 and 99.
-- **Edits not supported on HBC 98+:** changing a value of an object literal, removing
+- **Edits not supported on HBC 98+:** removing
   a pair of an object in a function that stores computed values by slot number, and
   renaming an identifier to an existing one when the file has `{__proto__: ...}`
   literals.

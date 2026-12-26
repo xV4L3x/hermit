@@ -64,42 +64,75 @@ jobs:
           python -m pip install -r requirements.txt "pyinstaller>=6,<7"
 
       - name: Build
-        run: packaging/build-release.sh "${{ steps.version.outputs.version }}" "${{ matrix.platform }}"
+        run: |
+          # Two archives: the lean REPL (mcp excluded) and hermit-mcp (server
+          # bundled). build-release.sh keys off WITH_MCP.
+          packaging/build-release.sh "${{ steps.version.outputs.version }}" "${{ matrix.platform }}"
+          WITH_MCP=1 packaging/build-release.sh "${{ steps.version.outputs.version }}" "${{ matrix.platform }}"
 
       - name: Smoke test
         shell: bash
         run: |
           set -o pipefail
-          app="dist/hermit-${{ steps.version.outputs.version }}-${{ matrix.platform }}"
-          # Test the archive, not the build tree.
-          mkdir smoke && tar -xzf "$app.tar.gz" -C smoke
-          smoke/hermit-*-${{ matrix.platform }}/hermit --version
-          printf 'info\nexit\n' | smoke/hermit-*-${{ matrix.platform }}/hermit tests/fixtures/hello.hbc | tee repl.out
-          grep -q "HBC v96" repl.out
+          ver="${{ steps.version.outputs.version }}"; plat="${{ matrix.platform }}"
+          # Test the archives, not the build tree.
+          mkdir smoke
+          tar -xzf "dist/hermit-$ver-$plat.tar.gz" -C smoke
+          tar -xzf "dist/hermit-mcp-$ver-$plat.tar.gz" -C smoke
+          lean="smoke/hermit-$ver-$plat/hermit"; full="smoke/hermit-mcp-$ver-$plat/hermit"
+          for h in "$lean" "$full"; do
+            "$h" --version
+            printf 'info\nexit\n' | "$h" tests/fixtures/hello.hbc | tee repl.out
+            grep -q "HBC v96" repl.out
+            # Modules PyInstaller did not see only fail when they are first used.
+            printf 'edit func:0\nexit\n' | "$h" tests/fixtures/hello.hbc | tee edit.out
+            if grep -q "No module named" edit.out; then exit 1; fi
+            # --version short-circuits before importing the server, so it works
+            # even in the lean archive where the mcp package is absent.
+            "$h" mcp --version | grep -q "hermit-mcp $ver"
+          done
+          # The lean archive cannot start the server and says how to get it;
+          # the full archive bundles it (the import must not raise).
+          "$lean" mcp 2>lean-mcp.err || true
+          grep -q "needs the .mcp. package" lean-mcp.err
+          if printf '' | "$full" mcp 2>full-mcp.err; then :; fi
+          if grep -q "needs the .mcp. package\|No module named" full-mcp.err; then exit 1; fi
 
-      - name: Debian package
+      - name: Debian packages
         if: startsWith(matrix.platform, 'linux')
         shell: bash
         run: |
           set -euo pipefail
           echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
           sudo apt-get update && sudo apt-get install -y nfpm
-          version="${{ steps.version.outputs.version }}"
-          case "${{ matrix.platform }}" in
+          command -v envsubst >/dev/null || sudo apt-get install -y gettext-base
+          version="${{ steps.version.outputs.version }}"; plat="${{ matrix.platform }}"
+          case "$plat" in
             linux-x86_64) arch=amd64 ;;
             linux-arm64)  arch=arm64 ;;
           esac
-          export VERSION="$version" ARCH="$arch" APPDIR="dist/hermit-$version-${{ matrix.platform }}"
-          deb="dist/hermit_${version}_${arch}.deb"
-          # nfpm expands env vars only in top-level scalar fields, not in
-          # contents.src globs, so render the config ourselves first.
-          command -v envsubst >/dev/null || sudo apt-get install -y gettext-base
-          envsubst '${VERSION} ${ARCH} ${APPDIR}' < packaging/nfpm.yaml > dist/nfpm.rendered.yaml
-          nfpm pkg -f dist/nfpm.rendered.yaml -p deb -t "$deb"
-          (cd dist && sha256sum "$(basename "$deb")") > "$deb.sha256"
-          # Smoke-test the .deb in a clean container.
-          docker run --rm -v "$PWD/dist:/d" ubuntu:22.04 bash -c \
-            "apt-get update -qq && apt-get install -y /d/$(basename "$deb") && hermit --version"
+          export VERSION="$version" ARCH="$arch"
+          # One .deb per archive. hermit-mcp installs the same /usr/bin/hermit
+          # (with the server), so it conflicts with and replaces hermit.
+          for variant in lean mcp; do
+            if [ "$variant" = lean ]; then
+              export PKGNAME=hermit APPDIR="dist/hermit-$version-$plat" CONFLICTS=""
+              deb="dist/hermit_${version}_${arch}.deb"
+            else
+              export PKGNAME=hermit-mcp APPDIR="dist/hermit-mcp-$version-$plat"
+              export CONFLICTS=$'conflicts:\n  - hermit\nreplaces:\n  - hermit\nprovides:\n  - hermit'
+              deb="dist/hermit-mcp_${version}_${arch}.deb"
+            fi
+            # nfpm expands env vars only in top-level scalar fields, not in
+            # contents.src globs, so render the config ourselves first.
+            envsubst '${VERSION} ${ARCH} ${APPDIR} ${PKGNAME} ${CONFLICTS}' \
+              < packaging/nfpm.yaml > "dist/nfpm.$variant.yaml"
+            nfpm pkg -f "dist/nfpm.$variant.yaml" -p deb -t "$deb"
+            (cd dist && sha256sum "$(basename "$deb")") > "$deb.sha256"
+            # Smoke-test the .deb in a clean container.
+            docker run --rm -v "$PWD/dist:/d" ubuntu:22.04 bash -c \
+              "apt-get update -qq && apt-get install -y /d/$(basename "$deb") && hermit --version"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -144,10 +177,14 @@ jobs:
 
           Easiest install: `pipx install hermit-hbc` (any platform), `brew install xV4L3x/tap/hermit`
           (macOS/Linuxbrew), or on Debian/Ubuntu `sudo apt install ./hermit_<version>_<arch>.deb`.
-          The archives below are the no-package-manager fallback.
+          For the MCP server add the extra (`pipx install 'hermit-hbc[mcp]'`), or use the
+          `hermit-mcp` archive / `brew install xV4L3x/tap/hermit-mcp`. The archives below are
+          the no-package-manager fallback.
 
           - `hermit-<version>-<platform>.tar.gz`: the interactive REPL. Unpack it and run `./hermit file.hbc`.
-          - `hermit_<version>_<arch>.deb`: Debian/Ubuntu package (installs `/usr/bin/hermit`).
+          - `hermit-mcp-<version>-<platform>.tar.gz`: the same plus the MCP server (`./hermit mcp`).
+          - `hermit_<version>_<arch>.deb` / `hermit-mcp_<version>_<arch>.deb`: Debian/Ubuntu
+            packages (both install `/usr/bin/hermit`; install one or the other).
           - `SHA256SUMS`: checksums of every archive (`shasum -a 256 -c SHA256SUMS`).
 
           On macOS the binaries are not signed: after downloading, run

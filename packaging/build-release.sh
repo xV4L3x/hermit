@@ -3,10 +3,12 @@
 #
 #   packaging/build-release.sh <version> <platform>
 #
-# <platform> only names the archives (macos-arm64, linux-x86_64, ...). Output,
-# in dist/:
-#   hermit-<version>-<platform>.tar.gz          the REPL (frozen with PyInstaller)
-#   hermit-<version>-<platform>.tar.gz.sha256   its checksum
+# <platform> only names the archives (macos-arm64, linux-x86_64, ...). With
+# WITH_MCP=1 the archive also bundles the MCP server (`hermit mcp`) and is named
+# hermit-mcp-...; otherwise `mcp` is left out to keep the REPL archive small.
+# Output, in dist/:
+#   hermit[-mcp]-<version>-<platform>.tar.gz          the app (frozen with PyInstaller)
+#   hermit[-mcp]-<version>-<platform>.tar.gz.sha256   its checksum
 #
 # Needs CMake, a C++20 compiler, and a Python with requirements.txt and
 # PyInstaller installed. $PYTHON selects the interpreter (default: python3).
@@ -19,7 +21,7 @@ PYTHON="$(command -v "${PYTHON:-python3}")"
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 DIST="$ROOT/dist"
-APP="hermit-$VERSION-$PLATFORM"
+if [[ "${WITH_MCP:-}" == "1" ]]; then APP="hermit-mcp-$VERSION-$PLATFORM"; else APP="hermit-$VERSION-$PLATFORM"; fi
 
 CMAKE_ARGS=(-DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$PYTHON")
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -37,11 +39,29 @@ echo "==> Python module"
 cmake -S . -B "$DIST/_cmake-app" "${CMAKE_ARGS[@]}" -DHERMIT_BUILD_TESTS=OFF
 cmake --build "$DIST/_cmake-app" --target _libhbc --parallel
 
-echo "==> REPL executable"
+echo "==> REPL executable${WITH_MCP:+ (with MCP server)}"
+# cli/editor/__init__ loads its submodules lazily (so the MCP server can import
+# the encoders without pulling in prompt_toolkit); PyInstaller cannot follow that,
+# hence --collect-submodules cli.editor. mcp is bundled only for the hermit-mcp
+# archive, and explicitly excluded otherwise so the REPL archive stays small.
+PYI_EXTRA=()
+if [[ "${WITH_MCP:-}" == "1" ]]; then
+    # Scope the collection to the server packages: --collect-all mcp pulls in
+    # mcp.cli, which needs the optional `typer`, and aborts the build.
+    PYI_EXTRA+=(--collect-submodules hermit_mcp
+                --collect-submodules mcp.server --collect-submodules mcp.shared
+                --hidden-import mcp.types --exclude-module mcp.cli --exclude-module typer
+                --collect-submodules uvicorn --collect-submodules sse_starlette
+                --collect-submodules starlette --collect-submodules pydantic)
+else
+    PYI_EXTRA+=(--exclude-module mcp)
+fi
 "$PYTHON" -m PyInstaller --noconfirm --clean --onedir --name hermit \
     --distpath "$DIST/_pyi" --workpath "$DIST/_pyi-work" --specpath "$DIST/_pyi-work" \
     --paths "$ROOT" --paths "$DIST/_cmake-app/bindings" --hidden-import _libhbc \
+    --collect-submodules cli.editor \
     --collect-submodules pygments --collect-submodules rich --collect-submodules prompt_toolkit \
+    "${PYI_EXTRA[@]}" \
     packaging/entry.py
 
 mkdir "$DIST/$APP"
