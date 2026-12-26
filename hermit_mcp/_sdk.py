@@ -3,10 +3,13 @@
 The HTTP address is a constructor argument in 1.x and a ``run()`` argument in 2.x.
 """
 
-from __future__ import annotations
+from __future__ import annotations as _annotations
+
+from mcp.types import ToolAnnotations
 
 try:  # mcp >= 2
     from mcp.server.mcpserver import MCPServer as Server
+    from mcp.server.mcpserver.exceptions import ToolError
 
     SDK_VARIANT = "mcp>=2 (MCPServer)"
 
@@ -22,6 +25,7 @@ try:  # mcp >= 2
 
 except ImportError:  # mcp < 2
     from mcp.server.fastmcp import FastMCP as Server  # type: ignore[no-redef]
+    from mcp.server.fastmcp.exceptions import ToolError  # type: ignore[no-redef]
 
     SDK_VARIANT = "mcp<2 (FastMCP)"
 
@@ -35,4 +39,11 @@ except ImportError:  # mcp < 2
     def run(server: Server, transport: str, host: str, port: int) -> None:
         server.run(transport=transport)
 
-__all__ = ["Server", "SDK_VARIANT", "create_server", "run"]
+
+def annotations(*, read_only: bool, destructive: bool = False) -> ToolAnnotations:
+    """What a client may show or ask before a call. No tool reaches the network."""
+    return ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive,
+                           openWorldHint=False)
+
+
+__all__ = ["Server", "SDK_VARIANT", "ToolError", "annotations", "create_server", "run"]

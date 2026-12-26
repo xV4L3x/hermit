@@ -51,7 +51,7 @@ def test_hbc_info(call):
     assert h["function_count"] == 2
     assert len(h["source_hash"]) == 40  # SHA-1 as hex
     assert isinstance(info["source_files"], list)
-    assert "metro" in info["modules"] and "cjs" in info["modules"]
+    assert info["modules"] == {"metro": 0, "cjs": 0}
 
 
 def test_list_functions_and_pagination(call):
@@ -217,3 +217,33 @@ def test_close_hbc(call):
     assert closed["closed"] == hbc_id
     assert closed["active"] is None
     assert call("list_open_files")["files"] == []
+
+
+# Response size
+
+def test_listings_are_paginated(call):
+    call("open_hbc", path=str(HELLO))
+    whole = call("disassemble", func=0)
+    page = call("disassemble", func=0, limit=2, offset=1)
+    assert page["total"] == whole["total"] == len(whole["instructions"])
+    assert page["instructions"] == whole["instructions"][1:3]
+    ir = call("function_ir", func=0)["instructions"]
+    assert call("function_ir", func=0, limit=2, offset=1)["instructions"] == ir[1:3]
+
+    text = call("decompile", func=0)
+    lines = text["javascript"].split("\n")
+    assert text["total_lines"] == len(lines)
+    assert call("decompile", func=0, limit=2, offset=1)["javascript"] == "\n".join(lines[1:3])
+
+
+def test_oversized_response_is_refused(call, monkeypatch):
+    monkeypatch.setattr("hermit_mcp.tools_read.MAX_RESPONSE", 1000)
+    assert "error" not in call("open_hbc", path=str(HELLO))
+    assert "use limit/offset" in call("disassemble", func=0)["error"]
+    assert "error" not in call("disassemble", func=0, limit=1)
+
+
+def test_string_filter_ignores_case(call):
+    call("open_hbc", path=str(HELLO))
+    found = call("list_strings", filter="HELLO")["strings"]
+    assert [s["value"] for s in found] == ["Hello, "]

@@ -107,10 +107,66 @@ def test_literals(vm, call):
 def test_object_value(vm, call):
     res = call("set_literal_element", site=_site(call, "object")["index"], index=0,
                tag="Integer", value="20")
-    if "obj_value_buffer_size" in res.get("error", ""):
-        pytest.xfail("the core refuses object values on HBC 98+")
     ok(res)
     assert vm("out") == ["label 80 5 -1", '{"alpha":20,"beta":"two"} 1-2-3']
+
+
+_UNDEFINED = """
+var o = {a: undefined, b: 1, c: "two", d: undefined, e: 2.5};
+print(Object.keys(o).map(function (k) { return k + "=" + o[k]; }).join());
+"""
+
+
+@pytest.mark.parametrize("vm", [(v, _UNDEFINED) for v in (98, 99)], indirect=True)
+def test_undefined_in_an_object_literal(vm, call):
+    """Tag 6 is ``undefined`` from HBC 98 on, a string index before."""
+    site = _site(call, "object")
+    assert [e["tag"] for e in site["elements"]] == [
+        "Undefined", "Integer", "ShortString", "Undefined", "Number"]
+    ok(call("set_literal_element", site=site["index"], index=0, tag="Integer", value="9"))
+    ok(call("set_literal_element", site=site["index"], index=1, tag="Undefined", value=""))
+    assert vm("set") == ["a=9,b=undefined,c=two,d=undefined,e=2.5"]
+    key = ok(call("add_identifier", value="f"))["index"]
+    ok(call("add_literal_element", site=site["index"], tag="True", value="", key_index=key))
+    assert vm("add") == ["a=9,b=undefined,c=two,d=undefined,e=2.5,f=true"]
+    ok(call("remove_literal_element", site=site["index"]))
+    ok(call("remove_literal_element", site=site["index"]))
+    assert vm("remove") == ["a=9,b=undefined,c=two,d=undefined"]
+
+
+def test_tag_6_has_one_meaning_per_version(vm, call):
+    version = call("hbc_info")["version"]
+    site = _site(call, "array")["index"]
+    tag = "ByteString" if version >= 98 else "Undefined"
+    assert f"literals have no {tag}" in call(
+        "set_literal_element", site=site, index=0, tag=tag, value="0")["error"]
+
+
+_CLOSURE = """
+function counter() { var n = 0; return function () { return ++n; }; }
+var next = counter(); next();
+print(next());
+"""
+
+
+@pytest.mark.parametrize("vm", [(v, _CLOSURE) for v in (94, 95, 96, 98, 99)], indirect=True)
+def test_nested_decompilation(vm, call):
+    flat = ok(call("decompile", func="counter"))["javascript"]
+    nested = ok(call("decompile", func="counter", nested=True))["javascript"]
+    assert "++" not in flat and nested.count("function") > flat.count("function")
+
+
+_STRING_SWITCH = """
+function f(x) { switch (x) { %s default: return -1; } }
+print(f("k3"), f("zz"));
+""" % " ".join(f'case "k{i}": return {i};' for i in range(12))
+
+
+@pytest.mark.parametrize("vm", [(v, _STRING_SWITCH) for v in (98, 99)], indirect=True)
+def test_string_switch_labels(vm, call):
+    switch = next(i for i in call("disassemble", func="f")["instructions"] if "switch_targets" in i)
+    assert sorted(switch["switch_strings"]) == sorted(f"k{i}" for i in range(12))
+    assert len(switch["switch_strings"]) == len(switch["switch_targets"])
 
 
 _MIXED = """

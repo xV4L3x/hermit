@@ -1,5 +1,6 @@
 """MCP editing tools for instructions, strings and literals.
 
+Registered only when the server is started with ``--allow-edits``.
 ``HermitProject`` applies edits in memory and validates the result. Only
 ``write_hbc`` writes a file. No postponed annotations here, as in ``tools_read``.
 """
@@ -9,14 +10,15 @@ from typing import Any, Optional
 import _libhbc
 from cli.editor.encoder import encode_new_string, encode_string_new_value
 from cli.literals import (
-    SLPTag, decode_slp, encode_slp_sequence, encode_slp_value, reencode_value_bytes,
-    rebuild_site_bytes, slp_type_name,
+    SLPTag, encode_slp_sequence, encode_slp_value, reencode_value_bytes, rebuild_site_bytes,
+    slp_type_name, tag6_is_undefined,
 )
 from cli.project import IDENTIFIER_OPCODES
 from hermit_mcp import serde
+from hermit_mcp._sdk import annotations
 from hermit_mcp.session import get_session
 from hermit_mcp.tools_read import (
-    _as_index, _guard, _strip_prefix, resolve_array, resolve_func, resolve_string,
+    _as_index, _guard, _strip_prefix, check_size, resolve_array, resolve_func, resolve_string,
 )
 
 # IR operands use u32; these operand types need signed conversion.
@@ -31,8 +33,16 @@ _TAG_BY_NAME = {slp_type_name(t).lower(): t for t in SLPTag}
 _TAG_BY_NAME.update({t.name.lower(): t for t in SLPTag})
 
 
-def _resolve_tag(tag: Any) -> SLPTag:
-    """Accept an SLP tag as an int or a name ("Integer", "short_string", ...)."""
+def _resolve_tag(tag: Any, hbc) -> SLPTag:
+    """Accept an SLP tag as an int or a name ("Integer", "short_string", ...).
+    Undefined and ByteString share a wire value: each file has only one of them."""
+    out = _parse_tag(tag)
+    if out == (SLPTag.BYTE_STRING if tag6_is_undefined(hbc) else SLPTag.UNDEFINED):
+        raise ValueError(f"HBC {hbc.version()} literals have no {slp_type_name(out)}")
+    return out
+
+
+def _parse_tag(tag: Any) -> SLPTag:
     if isinstance(tag, bool):
         raise ValueError(f"invalid SLP tag: {tag!r}")
     if isinstance(tag, int):
@@ -84,13 +94,16 @@ def _uses_any(project, func_index: int, mnemonics: tuple) -> bool:
     return any(i.mnemonic in mnemonics for i in project.hbc.disasm(func_index))
 
 
-def _value_buffer(project, site) -> bytes:
-    return project.hbc.obj_value_buffer() if site.is_object else project.hbc.array_buffer()
-
-
-def _decode_site_values(project, site) -> list:
-    buf = _value_buffer(project, site)
-    return decode_slp(buf, site.buffer_idx, site.count)
+def _site_result(project, site_idx: int) -> dict:
+    """The edited site; without its elements if it is too long for a response."""
+    site = project.hbc.literal_sites()[site_idx]
+    literals = serde.LiteralDecoder(project.hbc)
+    out = {"site": serde.literal_site_to_dict(site, literals), "is_patched": project.is_patched}
+    try:
+        check_size(out)
+    except ValueError:  # the edit is applied: not an error
+        out["site"] = serde.literal_site_to_dict(site, literals, decode=False)
+    return out
 
 
 def _encoded_items(elements) -> list:
@@ -101,8 +114,12 @@ def register(server) -> None:
     """Declare the editing tools on ``server``."""
     session = get_session()
 
-    def tool(fn):
-        return server.tool(description=fn.__doc__)(_guard(fn))
+    def tool(fn=None, *, read_only=False, destructive=False):
+        if fn is None:
+            return lambda f: tool(f, read_only=read_only, destructive=destructive)
+        hints = annotations(read_only=read_only, destructive=destructive)
+        # No size check: the edit is already applied when the result is built.
+        return server.tool(description=fn.__doc__, annotations=hints)(_guard(fn, check=False))
 
     # instructions
 
@@ -279,16 +296,17 @@ def register(server) -> None:
                             hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Change one element of an array/object literal site. ``tag`` is an SLP
         type (name or number: Null, True, False, Number, LongString,
-        ShortString, ByteString, Integer); ``value`` is the text form (ignored
-        for Null/True/False). For a string tag, ``value`` is the string index.
+        ShortString, Integer, ByteString up to HBC 96, Undefined from HBC 98); ``value`` is the text form (ignored
+        for Null/True/False/Undefined). For a string tag, ``value`` is the string index.
         Type changes and shared buffers are handled by relocation."""
         project = session.get(hbc_id)
         site_idx, s = _editable_site(project, site)
         if not (0 <= index < s.count):
             raise ValueError(f"element index {index} out of range (0-{s.count - 1})")
 
-        elements = _decode_site_values(project, s)
-        tag_enum = _resolve_tag(tag)
+        literals = serde.LiteralDecoder(project.hbc)
+        elements = literals.values(s)
+        tag_enum = _resolve_tag(tag, project.hbc)
         new_value_bytes = encode_slp_value(
             tag_enum, value, string_count=len(project.hbc.strings()))
         payload = rebuild_site_bytes(elements, index, tag_enum, new_value_bytes)
@@ -298,15 +316,7 @@ def register(server) -> None:
             is_object=s.is_object, new_buffer_bytes=payload, site_idx=site_idx,
             changed_indices={index})
 
-        new_site = project.hbc.literal_sites()[site_idx]
-        return {
-            "site": serde.literal_site_to_dict(
-                new_site, array_buf=project.hbc.array_buffer(),
-                obj_key_buf=project.hbc.obj_key_buffer(),
-                obj_value_buf=project.hbc.obj_value_buffer(),
-                strings=project.hbc.strings()),
-            "is_patched": project.is_patched,
-        }
+        return _site_result(project, site_idx)
 
     @tool
     def add_literal_element(site: Any, tag: Any = "Integer", value: str = "0",
@@ -318,15 +328,16 @@ def register(server) -> None:
         project = session.get(hbc_id)
         site_idx, s = _editable_site(project, site)
 
-        elements = _decode_site_values(project, s)
-        tag_enum = _resolve_tag(tag)
+        literals = serde.LiteralDecoder(project.hbc)
+        elements = literals.values(s)
+        tag_enum = _resolve_tag(tag, project.hbc)
         new_bytes = encode_slp_value(tag_enum, value,
                                      string_count=len(project.hbc.strings()))
         payload = encode_slp_sequence(_encoded_items(elements) + [(tag_enum, new_bytes)])
 
         key_payload = b""
         if s.is_object:
-            old_keys = decode_slp(project.hbc.obj_key_buffer(), s.key_buffer_idx, s.count)
+            old_keys = literals.keys(s)
             key_payload = encode_slp_sequence(
                 _encoded_items(old_keys) +
                 [(SLPTag.SHORT_STRING if 0 <= key_index <= 0xFFFF else SLPTag.LONG_STRING,
@@ -339,15 +350,7 @@ def register(server) -> None:
             is_object=s.is_object, is_add=True, new_buffer_bytes=payload,
             new_key_buffer_bytes=key_payload, site_idx=site_idx)
 
-        new_site = project.hbc.literal_sites()[site_idx]
-        return {
-            "site": serde.literal_site_to_dict(
-                new_site, array_buf=project.hbc.array_buffer(),
-                obj_key_buf=project.hbc.obj_key_buffer(),
-                obj_value_buf=project.hbc.obj_value_buffer(),
-                strings=project.hbc.strings()),
-            "is_patched": project.is_patched,
-        }
+        return _site_result(project, site_idx)
 
     @tool
     def remove_literal_element(site: Any, hbc_id: Optional[str] = None) -> dict[str, Any]:
@@ -363,12 +366,13 @@ def register(server) -> None:
                 f"func[{s.function_index}] stores computed values by slot number: removing "
                 "a pair would make them write outside the object")
 
-        elements = _decode_site_values(project, s)
+        literals = serde.LiteralDecoder(project.hbc)
+        elements = literals.values(s)
         payload = encode_slp_sequence(_encoded_items(elements[:-1]))
 
         key_payload = b""
         if s.is_object:
-            keys = decode_slp(project.hbc.obj_key_buffer(), s.key_buffer_idx, s.count)
+            keys = literals.keys(s)
             key_payload = encode_slp_sequence(_encoded_items(keys[:-1]))
 
         project.apply_array_resize(
@@ -376,15 +380,7 @@ def register(server) -> None:
             is_object=s.is_object, is_add=False, new_buffer_bytes=payload,
             new_key_buffer_bytes=key_payload, site_idx=site_idx)
 
-        new_site = project.hbc.literal_sites()[site_idx]
-        return {
-            "site": serde.literal_site_to_dict(
-                new_site, array_buf=project.hbc.array_buffer(),
-                obj_key_buf=project.hbc.obj_key_buffer(),
-                obj_value_buf=project.hbc.obj_value_buffer(),
-                strings=project.hbc.strings()),
-            "is_patched": project.is_patched,
-        }
+        return _site_result(project, site_idx)
 
     # function structure
 
@@ -427,7 +423,7 @@ def register(server) -> None:
 
     # image lifecycle
 
-    @tool
+    @tool(read_only=True)
     def diff_image(hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Compare the in-memory image with the file on disk: whether there are
         unsaved edits, and by how much they differ."""
@@ -454,13 +450,13 @@ def register(server) -> None:
     def write_hbc(out_path: str, hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Write the current in-memory image to ``out_path`` (a faithful copy if
         there are no edits). An existing file is never overwritten: choose a new
-        name. The output must fall inside the authorised write root."""
+        name. The output must fall inside the write root the server was started with."""
         project = session.get(hbc_id)
         data = project.image_bytes
         out = session.permissions.write_new(out_path, data)
         return {"written": len(data), "path": str(out), "is_patched": project.is_patched}
 
-    @tool
+    @tool(destructive=True)
     def discard_edits(hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Drop every in-memory edit and reload the file from disk."""
         hbc_id_out = session.discard(hbc_id)

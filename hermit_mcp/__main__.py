@@ -38,8 +38,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--root",
         default=os.environ.get("HERMIT_MCP_ROOT"),
-        help="authorised write root; write_hbc refuses paths outside it "
-             "(default: $HERMIT_MCP_ROOT, else the working directory).",
+        help="directory write_hbc may write to; without it (or $HERMIT_MCP_ROOT) "
+             "nothing can be written.",
+    )
+    parser.add_argument(
+        "--allow-edits", action="store_true",
+        default=os.environ.get("HERMIT_MCP_ALLOW_EDITS", "").lower() in ("1", "true", "yes"),
+        help="enable the editing tools (default: off, or $HERMIT_MCP_ALLOW_EDITS=1).",
     )
     parser.add_argument(
         "--host", default=os.environ.get("HERMIT_MCP_HOST", "127.0.0.1"),
@@ -63,12 +68,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"host {args.host!r} refused: the server has no authentication and "
                      f"only listens on {', '.join(LOCAL_HOSTS)}")
 
-    from hermit_mcp.server import run_server
+    try:
+        from hermit_mcp.server import run_server
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] != "mcp":
+            raise
+        print("hermit: the MCP server needs the `mcp` package - install it with "
+              "`pip install 'hermit-hbc[mcp]'` (pipx: `pipx inject hermit-hbc mcp`)",
+              file=sys.stderr)
+        return 1
 
     try:
         run_server(
             transport=args.transport, root=args.root,
-            host=args.host, port=args.port,
+            host=args.host, port=args.port, allow_edits=args.allow_edits,
         )
     except KeyboardInterrupt:
         return 130

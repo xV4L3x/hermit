@@ -43,7 +43,9 @@ def bundle(call, tmp_path):
 
 def test_list_modules(bundle):
     metro = bundle("list_modules")["metro"]
-    assert metro and metro == bundle("hbc_info")["modules"]["metro"]
+    assert len(metro) == bundle("hbc_info")["modules"]["metro"] == 2
+    page = bundle("list_modules", limit=1, offset=1)
+    assert page["metro"] == metro[1:] and page["metro_total"] == 2
 
 
 def test_get_module(bundle):

@@ -293,6 +293,14 @@ def test_literal_identifier_string_is_refused(call, literal_hbc):
     assert "error" in res
 
 
+def test_edit_of_a_long_literal_is_not_reported_as_a_failure(call, literal_hbc, monkeypatch):
+    """The edit is applied before the result is built."""
+    call("open_hbc", path=literal_hbc)
+    monkeypatch.setattr("hermit_mcp.tools_read.MAX_RESPONSE", 100)
+    res = call("add_literal_element", site=0, tag="Integer", value="5")
+    assert res["site"]["count"] == 2 and "elements" not in res["site"]
+
+
 # image lifecycle: diff / write / discard
 
 def test_diff_image(call, hello):

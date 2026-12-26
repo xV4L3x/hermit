@@ -18,6 +18,7 @@ from cli.literals import SLPTag, encode_slp_sequence, encode_slp_value
 from cli.project import HermitProject
 
 import hermit_mcp.session as session_mod
+from hermit_mcp._sdk import ToolError
 from hermit_mcp.server import build_server
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -130,13 +131,17 @@ def _build_literal_hbc(dest: Path) -> Path:
 
 @pytest.fixture()
 def call(tmp_path):
-    """A fresh server (write root = ``tmp_path``) + a ``call(name, **kwargs)``."""
+    """A fresh server (write root = ``tmp_path``, edits on) + a ``call(name, **kwargs)``,
+    which returns a failure as ``{"error": ..., "error_type": ...}``."""
     session_mod._session = None  # each test gets an isolated Session
-    server = build_server(root=str(tmp_path))
+    server = build_server(root=str(tmp_path), allow_edits=True)
     tools = server._tool_manager._tools
 
     def _call(name, **kwargs):
-        return tools[name].fn(**kwargs)
+        try:
+            return tools[name].fn(**kwargs)
+        except ToolError as exc:
+            return {"error": str(exc.__cause__), "error_type": type(exc.__cause__).__name__}
 
     _call.tools = tools
     _call.root = tmp_path

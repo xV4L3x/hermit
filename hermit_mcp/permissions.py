@@ -1,13 +1,14 @@
 """Path checks for reading HBC files and writing patched copies.
 
 Reads accept existing ``.hbc`` files anywhere. Writes must stay within the
-configured root and never replace an existing file.
+configured root and never replace an existing file; without a root they are refused.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Optional
 
 
 class PermissionDenied(Exception):
@@ -23,14 +24,14 @@ class Permissions:
     """Path checks for one write root."""
 
     def __init__(self, root: str | None = None) -> None:
-        self._root = _resolve(root) if root else Path.cwd()
+        self.set_root(root)
 
     @property
-    def root(self) -> Path:
+    def root(self) -> Optional[Path]:
         return self._root
 
     def set_root(self, root: str | None) -> None:
-        self._root = _resolve(root) if root else Path.cwd()
+        self._root = _resolve(root) if root else None
 
     def check_read(self, path: str | os.PathLike[str]) -> Path:
         """Resolved path of an existing ``.hbc`` file."""
@@ -45,6 +46,9 @@ class Permissions:
 
     def check_write(self, out_path: str | os.PathLike[str]) -> Path:
         """Resolved output path: a ``.hbc`` file under the root."""
+        if self._root is None:
+            raise PermissionDenied(
+                "no write root is configured: start the server with --root or HERMIT_MCP_ROOT")
         out = _resolve(out_path)
         if not out.is_relative_to(self._root):
             raise PermissionDenied(

@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Optional
 
 import _libhbc
-from cli.literals import SLPTag, decode_slp, slp_type_name
+from cli.literals import SLPTag, decode_slp, slp_type_name, tag6_is_undefined
 
 _STRING_TAGS = (SLPTag.LONG_STRING, SLPTag.SHORT_STRING, SLPTag.BYTE_STRING)
 
@@ -126,6 +126,8 @@ def instruction_to_dict(ins) -> dict:
     }
     if ins.switch_targets:
         d["switch_targets"] = list(ins.switch_targets)
+    if ins.switch_strings:  # the string each target is for, in the same order
+        d["switch_strings"] = list(ins.switch_strings)
     return d
 
 
@@ -171,14 +173,6 @@ def xref_site_to_dict(s) -> dict:
         d["element_index"] = s.element_index
         d["element_count"] = s.element_count
     return d
-
-
-def string_xref_to_dict(x) -> dict:
-    return {
-        "string_index": x.string_index,
-        "string_value": x.string_value,
-        "sites": [xref_site_to_dict(s) for s in x.sites],
-    }
 
 
 def call_site_to_dict(c) -> dict:
@@ -308,14 +302,28 @@ def slp_element_to_dict(item, strings: list) -> dict:
     return d
 
 
-def _decode_elements(buf: bytes, start: int, count: int, strings: list) -> list:
-    return [slp_element_to_dict(e, strings) for e in decode_slp(buf, start, count)]
+class LiteralDecoder:
+    """The literal buffers of a file, read once to decode many sites."""
+
+    def __init__(self, hbc) -> None:
+        self.array_buf = hbc.array_buffer()
+        self.key_buf = hbc.obj_key_buffer()
+        self.value_buf = hbc.obj_value_buffer()
+        self.strings = hbc.strings()
+        self._tag6_undefined = tag6_is_undefined(hbc)
+
+    def values(self, site) -> list:
+        buf = self.value_buf if site.is_object else self.array_buf
+        return self._decode(buf, site.buffer_idx, site.count)
+
+    def keys(self, site) -> list:
+        return self._decode(self.key_buf, site.key_buffer_idx, site.count)
+
+    def _decode(self, buf: bytes, start: int, count: int) -> list:
+        return decode_slp(buf, start, count, tag6_undefined=self._tag6_undefined)
 
 
-def literal_site_to_dict(site, *, array_buf: bytes = b"",
-                         obj_key_buf: bytes = b"", obj_value_buf: bytes = b"",
-                         strings: Optional[list] = None, decode: bool = True) -> dict:
-    strings = strings or []
+def literal_site_to_dict(site, literals: LiteralDecoder, *, decode: bool = True) -> dict:
     d = {
         "function_index": site.function_index,
         "instruction_offset": site.instruction_offset,
@@ -328,14 +336,13 @@ def literal_site_to_dict(site, *, array_buf: bytes = b"",
     if not decode or site.count == 0:
         return d
 
-    value_buf = obj_value_buf if site.is_object else array_buf
     try:
-        d["elements"] = _decode_elements(value_buf, site.buffer_idx, site.count, strings)
+        d["elements"] = [slp_element_to_dict(e, literals.strings) for e in literals.values(site)]
     except Exception as exc:  # truncated/garbled buffer: report, don't crash
         d["decode_error"] = str(exc)
     if site.is_object:
         try:
-            d["keys"] = _decode_elements(obj_key_buf, site.key_buffer_idx, site.count, strings)
+            d["keys"] = [slp_element_to_dict(e, literals.strings) for e in literals.keys(site)]
         except Exception as exc:
             d["key_decode_error"] = str(exc)
     return d
@@ -349,3 +356,27 @@ def paginate(items: Iterable, limit: Optional[int], offset: int) -> tuple[list, 
     if limit is None or limit < 0:
         return seq[offset:], total
     return seq[offset:offset + limit], total
+
+
+def page(key: str, items: Iterable, limit: Optional[int], offset: int) -> dict:
+    """A page of a listing as the fields of a tool result, the items under ``key``."""
+    rows, total = paginate(items, limit, offset)
+    return {"total": total, "offset": max(0, offset or 0), "limit": limit, key: rows}
+
+
+def file_summary(hbc) -> dict:
+    """Header, module and source file counts, debug info."""
+    out: dict = {"version": hbc.version(), "header": header_to_dict(hbc.header()), "modules": {}}
+    for kind, read in (("metro", hbc.recover_modules), ("cjs", hbc.cjs_modules)):
+        try:
+            out["modules"][kind] = len(read())
+        except Exception as exc:  # noqa: BLE001 - a broken module table must not fail the read
+            out["modules"][f"{kind}_error"] = str(exc)
+    sources = list(hbc.source_files())
+    out["source_file_count"] = len(sources)
+    out["source_files"] = sources[:20]
+    try:
+        out["debug_info"] = debug_header_to_dict(hbc.debug_info_header())
+    except Exception:  # noqa: BLE001 - no debug section
+        out["debug_info"] = None
+    return out

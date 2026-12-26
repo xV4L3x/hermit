@@ -16,6 +16,7 @@ import pytest
 
 import hermit_mcp.session as session_mod
 from cli._version import __version__
+from hermit_mcp._sdk import ToolError
 from hermit_mcp.server import build_server
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -54,7 +55,7 @@ def run(coro):
 def server(tmp_path):
     """A fresh server with an isolated Session and a tmp write root."""
     session_mod._session = None
-    srv = build_server(root=str(tmp_path))
+    srv = build_server(root=str(tmp_path), allow_edits=True)
     yield srv
     session_mod._session = None
 
@@ -105,10 +106,9 @@ def test_read_info_resource(opened):
     assert info["id"] == hbc_id
     assert info["version"] == 96
     assert info["header"]["function_count"] == 2
-    assert info["function_count"] == 2
-    assert info["string_count"] == 8
-    assert set(info["modules"]) >= {"metro", "cjs"}
-    assert isinstance(info["source_files"], list)
+    assert info["header"]["string_count"] == 8
+    assert info["modules"] == {"metro": 0, "cjs": 0}
+    assert info["source_file_count"] == len(info["source_files"])
 
 
 def test_read_functions_resource(opened):
@@ -250,6 +250,10 @@ def test_stdio_transport_end_to_end(tmp_path):
                 prompt = await client.get_prompt("analyze_function", {"func": "0"})
                 assert prompt.messages
 
+                failed = await client.call_tool("get_function", {"func": "absent"})
+                assert field(failed, "is_error") is True
+                assert "no function named 'absent'" in failed.content[0].text
+
     run(scenario())
 
 
@@ -336,8 +340,9 @@ def test_http_clients_must_name_their_file(server):
     session_mod.get_session().shared = True
     tools = server._tool_manager._tools
     hbc_id = tools["open_hbc"].fn(path=str(HELLO))["id"]
-    assert "hbc_id is required" in tools["add_string"].fn(value="x")["error"]
-    assert "hbc_id is required" in tools["close_hbc"].fn()["error"]
+    for name, kwargs in (("add_string", {"value": "x"}), ("close_hbc", {})):
+        with pytest.raises(ToolError, match="hbc_id is required"):
+            tools[name].fn(**kwargs)
     assert tools["list_open_files"].fn()["active"] is None
     assert tools["add_string"].fn(value="x", hbc_id=hbc_id)["is_patched"] is True
 
@@ -363,6 +368,67 @@ def test_hermit_mcp_subcommand_without_the_server(tmp_path):
     assert out.returncode == 1
     assert "does not include the MCP server" in out.stderr
     assert "Traceback" not in out.stderr
+
+
+def test_missing_sdk_is_explained():
+    code = ("import sys; sys.modules['mcp'] = None\n"
+            "from cli.main import main\nmain(['mcp'])")
+    out = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=_server_env(),
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "hermit-hbc[mcp]" in out.stderr and "Traceback" not in out.stderr
+
+
+# Permissions
+
+def _hints(server):
+    return {t.name: t.annotations for t in run(server.list_tools())}
+
+
+def test_editing_tools_are_off_by_default(tmp_path):
+    session_mod._session = None
+    try:
+        assert set(_hints(build_server(root=str(tmp_path)))) == READ_TOOLS
+    finally:
+        session_mod._session = None
+
+
+@pytest.mark.parametrize("args, env, edits", [
+    ([], {}, False), (["--allow-edits"], {}, True),
+    ([], {"HERMIT_MCP_ALLOW_EDITS": "1"}, True), ([], {"HERMIT_MCP_ALLOW_EDITS": "0"}, False)])
+def test_allow_edits_option(monkeypatch, args, env, edits):
+    import hermit_mcp.server as server_mod
+    from hermit_mcp.__main__ import main
+    monkeypatch.delenv("HERMIT_MCP_ALLOW_EDITS", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    seen = {}
+    monkeypatch.setattr(server_mod, "run_server", lambda **kwargs: seen.update(kwargs))
+    assert main(args) == 0
+    assert seen["allow_edits"] is edits
+
+
+def test_every_tool_declares_its_effect(server):
+    hints = _hints(server)
+    assert all(h is not None for h in hints.values())
+    read_only = {n for n, h in hints.items() if field(h, "read_only_hint")}
+    assert read_only == READ_TOOLS - {"close_hbc"} | {"diff_image"}
+    assert {n for n, h in hints.items() if field(h, "destructive_hint")} == {
+        "close_hbc", "discard_edits"}
+
+
+def test_nothing_is_written_without_a_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMIT_MCP_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    session_mod._session = None
+    try:
+        tools = build_server(allow_edits=True)._tool_manager._tools
+        tools["open_hbc"].fn(path=str(HELLO))
+        with pytest.raises(ToolError, match="no write root is configured"):
+            tools["write_hbc"].fn(out_path=str(tmp_path / "out.hbc"))
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        session_mod._session = None
 
 
 def test_missing_libhbc_is_explained():
