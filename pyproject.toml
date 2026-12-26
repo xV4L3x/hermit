@@ -42,7 +42,7 @@ wheel.packages = []           # ship only the extension, no Python package
 # but nothing else - in particular never the private CLAUDE*.md dev notes.
 sdist.include = ["core/**", "bindings/**"]
 sdist.exclude = [
-    "cli/**", "tests/**", "seeder/**", "doc/**", "references/**",
+    "cli/**", "hermit_mcp/**", "tests/**", "seeder/**", "doc/**", "references/**",
     "packaging/**", "dist/**", "build/**", ".github/**",
     "CLAUDE.md", "CLAUDE.local.md", ".gitignore", "ROADMAP.md", "requirements.txt",
 ]

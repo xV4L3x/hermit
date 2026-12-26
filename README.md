@@ -26,6 +26,7 @@ file round-trips byte for byte.
 - [Using the REPL](#using-the-repl)
 - [Editing and patching](#editing-and-patching)
 - [Python API](#python-api)
+- [MCP server](#mcp-server)
 - [Tests](#tests)
 - [Project layout](#project-layout)
 - [Limitations](#limitations)
@@ -83,6 +84,7 @@ python -c "import _libhbc; print(_libhbc.HBCFile)"
 ```bash
 brew install xV4L3x/tap/hermit
 # or: brew tap xV4L3x/tap && brew install hermit
+# with the MCP server (heavier - pulls the mcp SDK): brew install xV4L3x/tap/hermit-mcp
 ```
 
 **Debian / Ubuntu** — download `hermit_<version>_<arch>.deb` from a
@@ -91,6 +93,10 @@ brew install xV4L3x/tap/hermit
 ```bash
 sudo apt install ./hermit_0.4.0_amd64.deb
 ```
+
+For the MCP server through a package other than PyPI, use the `hermit-mcp`
+variant: `hermit-mcp_<version>_<arch>.deb` or the `hermit-mcp-<version>-<platform>.tar.gz`
+archive. It installs the same `hermit` command with the server built in.
 
 **No package manager** — each release also has a self-contained
 `hermit-<version>-<platform>.tar.gz` for macOS and Linux (arm64 and x86_64),
@@ -352,6 +358,47 @@ A `Module` accepts one kind of edit per `serialize()` (`set_function_body`,
 `add_function`); for several edits, apply them one after the other, re-opening
 the result each time.
 
+## MCP server
+
+`hermit_mcp/` provides a [Model Context Protocol](https://modelcontextprotocol.io)
+server for reading and patching `.hbc` files. It supports function inspection,
+disassembly, decompilation, Metro module, closure and call analysis, and
+instruction, string, identifier and literal edits, on every supported HBC
+version. The tools return JSON. The editing tools are off unless the server is
+started with `--allow-edits`, and files are written only inside `--root`, never over
+an existing one. Only open files you trust.
+
+Build `_libhbc` and start the server over stdio:
+
+```bash
+.venv/bin/python -m hermit_mcp
+```
+
+For local HTTP, pass `--transport http` or set `HERMIT_MCP_TRANSPORT=http`.
+From PyPI the server is an extra, `pipx install 'hermit-hbc[mcp]'`, started with
+`hermit mcp` or `hermit-mcp`. Elsewhere it ships separately from the plain REPL:
+the `hermit-mcp` release archive and Debian package, or
+`brew install xV4L3x/tap/hermit-mcp`; the plain `hermit` archive/package/formula
+leave the server out.
+
+```json
+{
+  "mcpServers": {
+    "hermit": {
+      "command": "/path/to/hermit/.venv/bin/python",
+      "args": ["-m", "hermit_mcp"],
+      "env": { "PYTHONPATH": "/path/to/hermit" }
+    }
+  }
+}
+```
+
+To edit, add `"--allow-edits", "--root", "/path/to/patched-output"` to `args`.
+
+The server provides 24 read tools, 13 edit tools, three `hbc://` resources
+and an `analyze_function` prompt. See [`doc/mcp.md`](doc/mcp.md) for client
+configuration, tool parameters and write restrictions.
+
 ## Tests
 
 ```bash
@@ -382,6 +429,7 @@ see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md)
 | `seeder/` | Corpus generation: samples compiled with the Hermes compiler. |
 | `tests/` | Catch2 unit tests (`unit/`), pytest integration tests (`integration/`) and the decompiler fuzzer (`fuzz/`). |
 | `doc/` | HBC format notes, the [decompiler](doc/decompiler.md), the [Python API](doc/python-api.md). |
+| `hermit_mcp/` | MCP server: `serde.py`, `session.py`, `permissions.py`, `tools_read.py`, `tools_edit.py`, `server.py`. |
 
 ## Limitations
 

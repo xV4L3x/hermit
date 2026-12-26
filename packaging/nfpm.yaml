@@ -11,7 +11,7 @@
 #     envsubst '${VERSION} ${ARCH} ${APPDIR}' < packaging/nfpm.yaml > /tmp/nfpm.yaml
 #   nfpm pkg -f /tmp/nfpm.yaml -p deb -t dist/hermit_0.4.0_amd64.deb
 
-name: hermit
+name: ${PKGNAME}
 arch: ${ARCH}
 version: ${VERSION}
 version_schema: none
@@ -24,7 +24,7 @@ description: |
   React Native apps.
 homepage: https://github.com/xV4L3x/hermit
 license: MIT
-
+${CONFLICTS}
 contents:
   - src: ${APPDIR}
     dst: /opt/hermit

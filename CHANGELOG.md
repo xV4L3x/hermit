@@ -2,6 +2,13 @@
 
 The release workflow publishes the section of the version being released.
 
+## Unreleased
+
+- `hermit mcp`, an MCP server to read and patch `.hbc` files from an MCP client: an
+  extra on PyPI (`hermit-hbc[mcp]`), and a separate `hermit-mcp` release archive,
+  Debian package and Homebrew formula (the plain REPL ships without it). The editing
+  tools need `--allow-edits`. See `doc/mcp.md`.
+
 ## 0.4.0
 
 ### Decompiler

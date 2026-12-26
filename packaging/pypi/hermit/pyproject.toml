@@ -35,21 +35,28 @@ dependencies = [
     "Pygments>=2",
 ]
 
+[project.optional-dependencies]
+# `hermit mcp`
+mcp = ["mcp==1.30.0"]
+
 [project.urls]
 Homepage = "https://github.com/xV4L3x/hermit"
 Repository = "https://github.com/xV4L3x/hermit"
 
 [project.scripts]
 hermit = "cli.main:main"
+hermit-mcp = "hermit_mcp.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 only-include = []
 [tool.hatch.build.targets.wheel.force-include]
 "../../../cli" = "cli"
+"../../../hermit_mcp" = "hermit_mcp"
 "../../../LICENSE" = "LICENSE"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["README.md"]
 [tool.hatch.build.targets.sdist.force-include]
 "../../../cli" = "cli"
+"../../../hermit_mcp" = "hermit_mcp"
 "../../../LICENSE" = "LICENSE"
