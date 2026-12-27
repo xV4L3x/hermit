@@ -7,6 +7,7 @@
 // statement that is evaluated first.
 
 #include "decompiler/join.h"
+#include "decompiler/expression.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -27,6 +28,8 @@ using js::NodePtr;
 constexpr uint32_t NONE = Variables::NONE;
 constexpr size_t MAX_KEPT = 16;    // how many statements to look past
 constexpr size_t MAX_WIDTH = 100;  // characters, about: a longer line is hard to read
+constexpr size_t MAX_LITERAL = 80;
+constexpr size_t MAX_ELEMENTS = 1000;  // looked through for each one that is added
 constexpr size_t SHORT = 24;       // this much can always be added
 
 // What a step of an evaluation has to do with the ones around it. Two can change places
@@ -154,6 +157,7 @@ private:
         }
     }
 
+public:
     // `({name: function() {...}}).name`: see functionExpression().
     static Node* namedFunction(Node& n) {
         if (n.kind != Kind::Member || n.kids[0]->kind != Kind::Paren) return nullptr;
@@ -165,6 +169,7 @@ private:
         return made.kind == Kind::Function || made.kind == Kind::Class ? &made : nullptr;
     }
 
+private:
     static bool isIdentifier(const Node& n, uint32_t number) { return n.kind == Kind::Name && n.number == number; }
 
     void visit(Node& n) {
@@ -236,7 +241,12 @@ private:
                 return;
             case Kind::Assign: assign(n); return;
             case Kind::Array:
-            case Kind::Object:
+            case Kind::Object: {
+                const size_t before = out_->width;
+                for (auto& k : n.kids) operand(k, &n);
+                if (out_->width - before > MAX_LITERAL) out_->width = before + SHORT;  // goes on more lines
+                return;
+            }
             case Kind::Sequence:
             case Kind::Paren:
                 for (auto& k : n.kids) operand(k, &n);
@@ -307,6 +317,7 @@ public:
                 const size_t before = n.kids.size();
                 Target target{&s, nullptr, &n};
                 join(target, {lines, i, k});
+                intoLiteral(target, {lines, i, k - (before - n.kids.size())});
                 k -= before - n.kids.size();  // those of the same line that went into it
             }
         }
@@ -396,10 +407,7 @@ private:
     // Needs evaluate(target, method). With `method`, a call with an explicit `this`: false, and nothing changed, if it
     // can't become the call of a method.
     bool lookBack(Target& target, Position at, Node* method) {
-        turn_++;
-        Effect between = NOTHING;  // of the statements that stay
-        bool catchReads = false;   // whether they assign what a `catch` reads
-        size_t kept = 0;
+        startLooking();
         std::vector<Move> moves;
 
         auto undo = [&] {
@@ -432,7 +440,7 @@ private:
                         const bool isMethod = method && now_.steps[place].place == &method->kids[0]->kids[0];
                         if (isMethod && !isMethodOf(*value, *method->kids[1])) return undo();
                         evaluator_.of(value, moved_);
-                        if (canMove(place, between, catchReads, target.outside)) {
+                        if (canMove(place, target.outside)) {
                             NodePtr* to = now_.steps[place].place;
                             const bool detach = !isMethod && losesMeaning(*value, now_.steps[place].user, *to);
                             moves.push_back({&value, to, std::move(*to), detach, isDetached(*value), i, k});
@@ -447,16 +455,7 @@ private:
                         if (isMethod) return undo();
                     }
                 }
-                // It stays where it is.
-                evaluator_.ofStatement(s, kept_);
-                if (kept_.opaque || kept_.suspends || ++kept > MAX_KEPT) { stop = true; break; }
-                for (const Step& step : kept_.steps) {
-                    if (step.type == Step::DOES) between = std::max(between, step.effect);
-                    else if (step.type == Step::READ) read_[step.variable] = turn_;
-                    else if (step.type == Step::WRITE && step.variable < written_.size()) written_[step.variable] = turn_;
-                    catchReads |= step.catchReads;
-                }
-                stop = std::none_of(now_.steps.begin(), now_.steps.end(), [&](const Step& step) {
+                stop = !lookPast(s) || std::none_of(now_.steps.begin(), now_.steps.end(), [&](const Step& step) {
                     return step.place && read_[step.variable] != turn_ && written_[step.variable] != turn_;
                 });
             }
@@ -465,6 +464,134 @@ private:
         if (method) return undo();
         finish(target, at, moves);
         return true;
+    }
+
+    void startLooking() {
+        turn_++;
+        between_ = NOTHING;
+        catchReads_ = false;
+        kept_statements_ = 0;
+    }
+
+    // `s` stays where it is. False if nothing can move past it.
+    bool lookPast(Node& s) {
+        evaluator_.ofStatement(s, kept_);
+        if (kept_.opaque || kept_.suspends || ++kept_statements_ > MAX_KEPT) return false;
+        for (const Step& step : kept_.steps) {
+            if (step.type == Step::DOES) between_ = std::max(between_, step.effect);
+            else if (step.type == Step::READ) read_[step.variable] = turn_;
+            else if (step.type == Step::WRITE && step.variable < written_.size()) written_[step.variable] = turn_;
+            catchReads_ |= step.catchReads;
+        }
+        return true;
+    }
+
+    // ---- `r1 = {a: 1}; r1.b = f();` to `r1 = {a: 1, b: f()};` ------------------
+
+    void intoLiteral(Target& target, Position at) {
+        Node& s = *target.statement;
+        if (s.kind != Kind::Expression || s.kids[0]->kind != Kind::Assign || hasComment(*target.line)) return;
+        Node& store = *s.kids[0];
+        Node& place = *store.kids[0];
+        if ((place.kind != Kind::Member && place.kind != Kind::Index) || place.kids[0]->kind != Kind::Reg) return;
+        const uint32_t v = variables_.of(*place.kids[0]);
+        if (v == NONE || !variables_.isPlain(v)) return;
+        startLooking();
+        for (size_t i = at.line + 1; i-- > 0;) {
+            Node& line = *at.lines[i];
+            if (line.kind == Kind::Note) continue;
+            if (line.kind != Kind::Line || hasComment(line)) return;
+            for (size_t k = i == at.line ? at.statement : line.kids.size(); k-- > 0;) {
+                Node& made = *line.kids[k];
+                if (variables_.assigned(made) != v) {
+                    if (!lookPast(made) || read_[v] == turn_ || written_[v] == turn_) return;
+                    continue;
+                }
+                Node& creation = *made.kids[0];
+                if (creation.kids[0]->mark & js::CATCH_READS) return;  // it could see part of the object
+                evaluator_.of(store.kids[1], moved_);
+                if (moved_.opaque || moved_.suspends) return;
+                for (const Step& step : moved_.steps)
+                    if (step.type == Step::WRITE || (step.type == Step::READ && step.variable == v)) return;
+                const Effect effect = effectOf(moved_);
+                if (kept_statements_ && !canWait(creation.kids[1])) return;
+                if (!addElement(*creation.kids[1], place, store.kids[1], store.number == js::DEFINES, effect)) return;
+                s.kids[0] = std::move(made.kids[0]);
+                std::vector<Move> moves;
+                moves.push_back({nullptr, nullptr, nullptr, false, false, i, k});
+                finish(target, at, moves);
+                return;
+            }
+        }
+    }
+
+    static Effect effectOf(const Evaluation& e) {
+        Effect all = NOTHING;
+        for (const Step& s : e.steps) all = std::max(all, s.type == Step::STANDS_FOR ? READS : s.effect);
+        return all;
+    }
+
+    // Whether `value` can be computed after the statements looked past.
+    bool canWait(NodePtr& value) {
+        evaluator_.of(value, moved_);
+        const Effect effect = effectOf(moved_);
+        return !moved_.opaque && !moved_.suspends && !inOrder(effect, between_) && !(effect == ACTS && catchReads_) &&
+               std::none_of(moved_.steps.begin(), moved_.steps.end(), [&](const Step& s) {
+                   return s.type == Step::WRITE || (s.type == Step::READ && isWritten(s.variable));
+               });
+    }
+
+    // Puts `value`, with this effect, where `place` says. False if it can't be.
+    bool addElement(Node& literal, const Node& place, NodePtr& value, bool defines, Effect effect) {
+        const bool isArray = literal.kind == Kind::Array;
+        if ((!isArray && literal.kind != Kind::Object) || literal.kids.size() > MAX_ELEMENTS) return false;
+        auto& all = literal.kids;
+        size_t at = all.size();
+        std::string key;
+        if (isArray) {
+            if (!defines || place.kind != Kind::Index || !isIndex(*place.kids[1])) return false;
+            at = std::stoul(place.kids[1]->text);
+            if (at > all.size()) return false;
+            for (const auto& k : all) if (k->kind == Kind::Spread) return false;
+        } else {
+            key = place.kind == Kind::Member ? place.text : isIndex(*place.kids[1]) ? place.kids[1]->text : "";
+            if (key.empty() || key == "__proto__") return false;
+            for (size_t i = 0; i < all.size(); i++)
+                if (all[i]->kind != Kind::Spread && all[i]->text.empty() && isKey(*all[i]->kids[0], key)) at = i;
+            if (at == all.size() && !defines) return false;
+        }
+        // In the place of one that is there: before the ones after it.
+        for (size_t i = at; i < all.size(); i++) {
+            if (all[i]->kind == Kind::Spread) return false;
+            evaluator_.of(all[i], kept_);
+            if (inOrder(effect, effectOf(kept_)) || (i == at && effectOf(kept_) != NOTHING)) return false;
+        }
+        NodePtr element = isArray ? std::move(value) : propertyWith(key, std::move(value));
+        if (at == all.size()) all.push_back(std::move(element));
+        else all[at] = std::move(element);
+        return true;
+    }
+
+    static bool isIndex(const Node& n) {
+        return n.kind == Kind::Literal && !n.text.empty() && n.text.size() < 7 &&
+               std::all_of(n.text.begin(), n.text.end(), isAsciiDigit);
+    }
+    static bool isKey(const Node& n, const std::string& key) { return n.text == key || n.text == jsStringLiteral(key); }
+
+    // A function without a name must not take the one of the property.
+    static NodePtr propertyWith(const std::string& key, NodePtr value) {
+        if (value->kind == Kind::Member && value->text == key && Evaluator::namedFunction(*value))
+            return std::move(value->kids[0]->kids[0]->kids[0]);
+        if (isNameless(*value)) value = detached(std::move(value));
+        const bool isNumber = std::all_of(key.begin(), key.end(), isAsciiDigit) && (key == "0" || key[0] != '0') && key.size() < 7;
+        return js::property(isNumber ? js::literal(key) : isIdentifierName(key) ? js::name(key) : js::literal(jsStringLiteral(key)),
+                            std::move(value));
+    }
+    static bool isNameless(const Node& n) {
+        if (n.kind == Kind::Class) return n.text == "class";
+        if (n.kind != Kind::Function) return false;
+        const std::string head = n.text.substr(0, n.text.find('('));
+        return head.empty() || head == "function" || head == "function*" || head == "async function";
     }
 
     static constexpr size_t NONE_FOUND = SIZE_MAX;
@@ -482,10 +609,10 @@ private:
     }
 
     // Whether moved_ can go there.
-    bool canMove(size_t place, Effect between, bool catchReads, bool outside) const {
+    bool canMove(size_t place, bool outside) const {
         if (moved_.opaque || (outside && moved_.scoped)) return false;
         if (moved_.width > SHORT && moved_.width + now_.width > MAX_WIDTH) return false;
-        Effect passed = between;
+        Effect passed = between_;
         for (size_t i = 0; i < place; i++) {
             const Step& s = now_.steps[i];
             if (s.type == Step::WRITE) return false;
@@ -499,7 +626,7 @@ private:
             if (s.type == Step::READ && isWritten(s.variable)) return false;
             const Effect effect = s.type == Step::STANDS_FOR ? READS : s.effect;
             if (inOrder(effect, passed)) return false;
-            if (effect == ACTS && catchReads) return false;
+            if (effect == ACTS && catchReads_) return false;
         }
         // `typeof x` does not throw if there is no x.
         const bool isTypeof = at.user && (at.user->kind == Kind::TypeIs || (at.user->kind == Kind::Unary && at.user->text == "typeof "));
@@ -595,6 +722,10 @@ private:
     Evaluation moved_, kept_;  // of a value that may move, and of a statement that stays
     std::vector<uint32_t> read_, written_;  // the last turn in which a statement that stays did it
     uint32_t turn_ = 0;
+    // Of the statements looked past in this turn:
+    Effect between_ = NOTHING;
+    bool   catchReads_ = false;   // whether they assign what a `catch` reads
+    size_t kept_statements_ = 0;  // how many
 };
 
 } // namespace

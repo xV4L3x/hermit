@@ -152,8 +152,15 @@ public:
                 out_ += " = ";
                 print(*n.kids[1]);
                 break;
-            case Kind::Array:  out_ += '['; commas(n, 0); out_ += ']'; break;
-            case Kind::Object: out_ += '{'; commas(n, 0); out_ += '}'; break;
+            case Kind::Array:
+            case Kind::Object: {
+                const bool isArray = n.kind == Kind::Array;
+                out_ += isArray ? '[' : '{';
+                if (n.number == ON_LINES) onLines(n);
+                else commas(n, 0);
+                out_ += isArray ? ']' : '}';
+                break;
+            }
             case Kind::Property:
                 out_ += n.text;
                 print(*n.kids[0]);
@@ -335,6 +342,18 @@ private:
             if (i > from) out_ += ", ";
             print(*n.kids[i], n.kids[i]->kind == Kind::Spread ? ANY : ASSIGNMENT);
         }
+    }
+
+    void onLines(const Node& n) {
+        level_++;
+        for (const auto& k : n.kids) {
+            out_ += '\n';
+            indent(level_);
+            print(*k, k->kind == Kind::Spread ? ANY : ASSIGNMENT);
+            out_ += ',';
+        }
+        out_.back() = '\n';
+        indent(--level_);
     }
 
     std::string& out_;

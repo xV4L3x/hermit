@@ -285,6 +285,11 @@ private:
         return js::expression(js::assign(std::move(target), std::move(value)));
     }
     static Statements put(NodePtr target, NodePtr value) { return statements(store(std::move(target), std::move(value))); }
+    static Statements define(NodePtr target, NodePtr value) {
+        Statements out = put(std::move(target), std::move(value));
+        out.nodes[0]->kids[0]->number = js::DEFINES;
+        return out;
+    }
     Statements set(NodePtr value) const { return put(reg(0), std::move(value)); }
     Statements setRaw(const char* code, std::vector<NodePtr> kids) const { return set(js::raw(code, std::move(kids))); }
     static NodePtr error(const char* type, std::string message) {
@@ -576,7 +581,7 @@ std::optional<Statements> Writer::properties() const {
     if (mn_ == "PutOwnByIndex" || mn_ == "PutOwnByIndexL" ||
         mn_ == "DefineOwnByIndex" || mn_ == "DefineOwnByIndexL" ||
         mn_ == "DefineOwnInDenseArray" || mn_ == "DefineOwnInDenseArrayL") {
-        if (op_.size() >= 3) return put(js::index(reg(0), number(op_[2].u32)), reg(1));
+        if (op_.size() >= 3) return define(js::index(reg(0), number(op_[2].u32)), reg(1));
     }
 
     // Defines only the accessors that are there: the other one of an existing
@@ -611,18 +616,24 @@ std::optional<Statements> Writer::properties() const {
         "TryPutByIdLoose", "TryPutByIdStrict", "TryPutByIdLooseLong", "TryPutByIdStrictLong",
         "DefineOwnById", "DefineOwnByIdLong",
     };
-    if (op_.size() >= 4 && PUT_BY_ID.count(mn_)) return put(js::member(reg(0), strAt(ctx_, op_[3].u32)), reg(1));
+    if (op_.size() >= 4 && PUT_BY_ID.count(mn_)) {
+        NodePtr target = js::member(reg(0), strAt(ctx_, op_[3].u32));
+        return mn_.rfind("Define", 0) == 0 ? define(std::move(target), reg(1)) : put(std::move(target), reg(1));
+    }
 
     static const std::unordered_set<std::string> PUT_NEW_OWN_BY_ID = {
         "PutNewOwnByIdShort", "PutNewOwnById", "PutNewOwnByIdLong",
         "PutNewOwnNEById", "PutNewOwnNEByIdLong",
     };
-    if (op_.size() >= 3 && PUT_NEW_OWN_BY_ID.count(mn_)) return put(js::member(reg(0), strAt(ctx_, op_[2].u32)), reg(1));
+    if (op_.size() >= 3 && PUT_NEW_OWN_BY_ID.count(mn_)) {
+        NodePtr target = js::member(reg(0), strAt(ctx_, op_[2].u32));
+        return mn_.rfind("PutNewOwnNE", 0) == 0 ? put(std::move(target), reg(1)) : define(std::move(target), reg(1));
+    }
 
     if ((mn_ == "PutOwnBySlotIdx" || mn_ == "PutOwnBySlotIdxLong") && annot_ && annot_->slotKey)
-        return put(js::member(reg(0), strAt(ctx_, *annot_->slotKey)), reg(1));
+        return define(js::member(reg(0), strAt(ctx_, *annot_->slotKey)), reg(1));
     if ((mn_ == "PutOwnBySlotIdx" || mn_ == "PutOwnBySlotIdxLong") && annot_ && annot_->slotIndex)
-        return put(js::index(reg(0), number(*annot_->slotIndex)), reg(1));
+        return define(js::index(reg(0), number(*annot_->slotIndex)), reg(1));
 
     if (op_.size() < 3) return std::nullopt;
     if (mn_ == "DelById" || mn_ == "DelByIdLong")

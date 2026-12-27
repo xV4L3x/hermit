@@ -64,6 +64,10 @@ is there when the exception comes. Nothing moves past a `yield` or an `await`, i
 code that may not run, or where the line would get much longer than 100 characters.
 `(0, o.f)(x)` is a call of `o.f` without `this`.
 
+Objects and arrays are written with what is put in them right after: `{a: 1, b: g()}`.
+Only for instructions that define a property, or if the object already has it. A plain
+assignment, as `o.a = 1` in the source, stays: it could call an inherited setter.
+
 The clean view also writes `else if`, and tests without needless negations: `a !== b`
 for `!(a === b)`, but `!(a < b)` stays, because `a >= b` is not the same with `NaN`. An
 `if` with a negative test and an `else` has its branches swapped.
@@ -242,10 +246,13 @@ written. The type of the error doesn't.
   closures made in different places.
 - **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
   has a `call` property of its own.
+- **A setter added to `Object.prototype` or `Array.prototype`**: the default view writes
+  `r1.a = r2` for a property of an object literal, which would call it. The clean view
+  writes the literal, except for what is added out of order.
 - Destructuring and object rest are spelled out rather than written as
   `[a, b] = o` and `{a, ...rest} = o`.
-- Expressions are joined together only in the clean view, and object and array
-  literals are filled one property at a time.
+- Expressions are joined together, and object and array literals written as such, only
+  in the clean view. Accessors and computed keys are defined after the literal.
 
 `ROADMAP.md` lists what is planned about them.
 

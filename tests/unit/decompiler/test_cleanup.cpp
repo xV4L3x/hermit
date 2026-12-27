@@ -302,3 +302,50 @@ TEST_CASE("clean view: else if, and tests without needless negations", "[decompi
     CHECK(clean(list(when(negate(r(0)), list(use(r(1))), list(when(r(1), list(use(r(2)))))))) ==
           "if (!r0) {\n  f(r1);\n} else if (r1) {\n  f(r2);\n}\n");
 }
+
+TEST_CASE("clean view: object and array literals", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    auto put = [](NodePtr target, NodePtr value, uint32_t kind = DEFINES) {
+        auto store = assign(std::move(target), std::move(value));
+        store->number = kind;
+        return line(expression(std::move(store)));
+    };
+    auto a = [] { return member(r(0), "a"); };
+    auto b = [] { return member(r(0), "b"); };
+    auto literals = [](std::vector<NodePtr> properties) { return set(0, object(std::move(properties))); };
+    auto null = [](const char* key) { return property(literal(key), literal("null")); };
+
+    CHECK(clean(list(literals({}), put(a(), g()), put(b(), r(1)), ret(r(0)))) == "return {a: g(), b: r1};\n");
+    // An assignment can find a setter, unless the object has the property.
+    CHECK(clean(list(literals({}), put(a(), g(), 0), ret(r(0)))) == "r0 = {};\nr0.a = g();\nreturn r0;\n");
+    CHECK(clean(list(literals(list(null("\"a\""), null("\"b\""))), put(a(), g(), 0), ret(r(0)))) == "return {a: g(), b: null};\n");
+    // In the order of the assignments.
+    CHECK(clean(list(literals(list(null("\"a\""), null("\"b\""))), put(b(), g()), put(a(), call(name("h"), {})), ret(r(0)))) ==
+          "r0 = {a: null, b: g()};\nr0.a = h();\nreturn r0;\n");
+    CHECK(clean(list(literals(list(null("\"a\""), null("\"b\""))), put(b(), g()), put(a(), r(1)), ret(r(0)))) ==
+          "return {a: r1, b: g()};\n");
+    // Something else could have seen it, or it is not the same object any more.
+    CHECK(clean(list(literals({}), use(r(0)), put(a(), r(1)), ret(r(0)))) == "r0 = {};\nf(r0);\nr0.a = r1;\nreturn r0;\n");
+    CHECK(clean(list(literals({}), put(a(), r(0)), ret(r(0)))) == "r0 = {};\nr0.a = r0;\nreturn r0;\n");
+    CHECK(clean(list(literals({}), put(member(r(0), "__proto__"), r(1)), ret(r(0)))) == "r0 = {};\nr0.__proto__ = r1;\nreturn r0;\n");
+    CHECK(clean(list(literals({}), use(r(1)), put(a(), r(2)), ret(r(0)))) == "f(r1);\nreturn {a: r2};\n");
+    // A `catch` would see the object without the last property.
+    CHECK(clean(list(node(Kind::Try, "e", list(block(list(literals({}), put(a(), g()))), block(list(ret(r(0)))))))) ==
+          "try {\n  r0 = {};\n  r0.a = g();\n} catch (e) {\n  return r0;\n}\n");
+
+    auto at = [](const char* i) { return index(r(0), literal(i)); };
+    CHECK(clean(list(set(0, array({})), put(at("0"), g()), put(at("1"), r(1)), ret(r(0)))) == "return [g(), r1];\n");
+    CHECK(clean(list(set(0, array({})), put(at("1"), r(1)), ret(r(0)))) == "r0 = [];\nr0[1] = r1;\nreturn r0;\n");
+    CHECK(clean(list(set(0, array(list(spread(r(1))))), put(at("0"), r(2)), ret(r(0)))) == "r0 = [...r1];\nr0[0] = r2;\nreturn r0;\n");
+
+    // The name of the property is not the one of the function, or is.
+    auto function = [] { return node(Kind::Function, "function() {", list(block())); };
+    auto nameless = paren(node(Kind::Sequence, "", list(literal("0"), function())));
+    CHECK(clean(list(literals({}), put(a(), std::move(nameless)), ret(r(0)))) == "return {a: (0, function() {\n})};\n");
+    auto named = member(paren(object(list(property(name("a"), function())))), "a");
+    CHECK(clean(list(literals({}), put(a(), std::move(named)), ret(r(0)))) == "return {a: function() {\n}};\n");
+    // Long ones take more lines.
+    const std::string text = "\"" + std::string(50, 'x') + "\"";
+    CHECK(clean(list(literals({}), put(a(), literal(text)), put(b(), literal(text)), ret(r(0)))) ==
+          "return {\n  a: " + text + ",\n  b: " + text + "\n};\n");
+}

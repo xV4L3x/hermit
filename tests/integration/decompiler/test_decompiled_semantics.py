@@ -1204,6 +1204,13 @@ CLEAN_SAMPLES = {
         "function f(o) { var a = 'a', b = 'b'; try { var t = o.x; a = 'a2'; var u = o.y.z; b = 'b2'; t(u); a = t; b = o.w.w; }"
         " catch (e) { return [a, b, typeof t, u]; } return [a, b]; }",
         ["null", "{}", "{x: 1, y: {z: 2}}", "{x() {}, y: 1}", "{x() {}, y: 1, w: 1}"]),
+    "literals": (
+        "function f(t) { var log = [], g = (x) => { log.push(x); if (x === t) throw x; return x; }, o, all = [];"
+        " try { o = {a: 1, b: g(1), c: null, d: {e: g(2), f: [g(3), , g(4), [5]]}, 7: g(5), 'x-y': g(6), a: g(7), ['k' + t]: g(8), last: [...'ab', g(9)]};"
+        " all.push(o); var p = {}; p.z = o; p.y = g(10); p.y = p.z.a; all.push(p, {o, p: [o.b, p.y]});"
+        " var q = {n: function () {}, m() {}, a: () => 1, get w() { return g(11); }, i: (0, function () {}), __proto__: {up: 1}};"
+        " all.push(q.w, q.up, [q.n, q.m, q.a, q.i].map((x) => x.name), Object.keys(q)); } catch (e) { log.push('caught', o === undefined); }"
+        " return [log, all]; }", ["0", "3", "7", "9", "11"]),
     "loop_tests": (
         "function f(n) { var out = [], fs = [], i = 0; do { let j = i * 2; fs.push(() => j++); out.push(i); i += 1; } while (fs[i - 1]() < n);"
         " do { i--; if (i === 2) continue; out.push(-i); } while (out[out.length - 1] < 0 && i > 0);"
@@ -1223,3 +1230,22 @@ def test_clean_view(version, sample, opt, nested, tmp_path):
     if sample == "sloppy_arguments":  # Hermes never ties `arguments` to the parameters
         source = source.replace("{", "{ 'use strict';", 1)
     _check(version, opt, source, calls, tmp_path, nested=nested)
+
+
+# In a literal a property is defined; an assignment calls the setter. The register view
+# writes both as assignments.
+INHERITED_SETTERS = (
+    "function f() { var log = ''; Object.defineProperty(Object.prototype, 'trap', {configurable: true, set(v) { log += 'set ' + v; }});"
+    " Object.defineProperty(Array.prototype, '1', {configurable: true, set(v) { log += 'at 1 ' + v; }});"
+    " try { var a = {trap: log.length}, b = {}, c = [0, log], d = []; b.trap = 2; d[1] = 3;"
+    " return log + Object.keys(a) + '|' + Object.keys(b) + '|' + c.length + d.length; }"
+    " finally { delete Object.prototype.trap; delete Array.prototype[1]; } }")
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_literals_run_no_setter(version, opt, tmp_path):
+    exe = _hermes(version)
+    clean = _decompile(exe, INHERITED_SETTERS, opt, tmp_path, nested=True, clean=True)
+    expected = _run_js(exe, INHERITED_SETTERS, [""], tmp_path / "original.js")
+    assert _run_js(exe, clean, [""], tmp_path / "clean.js") == expected, clean

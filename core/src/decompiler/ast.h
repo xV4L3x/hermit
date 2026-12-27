@@ -33,9 +33,9 @@ enum class Kind : uint8_t {
     Binary,       // left, right; text: the operator
     TypeIs,       // operand; `number`: mask of TypeOfIs, see typeIsText()
     Conditional,  // test, then, else
-    Assign,       // target, value
-    Array,        // elements...
-    Object,       // Property or Spread...
+    Assign,       // target, value; `number`: maybe DEFINES
+    Array,        // elements...; `number`: maybe ON_LINES
+    Object,       // Property, Method or Spread...; `number`: maybe ON_LINES
     Property,     // key, value; text: "[" if the key is computed
     Method,       // key, Function: `key(...) {...}`
     Spread,       // operand
@@ -77,6 +77,11 @@ inline constexpr uint32_t GLOBAL = 2;   // a global variable: it may not exist, 
 inline constexpr uint32_t CHANGES = 3;  // a variable that other functions can assign
 // `number` of a Call written `f.call(o, ...)` because its `this` is not where f comes from.
 inline constexpr uint32_t EXPLICIT_THIS = 1;
+
+// `number` of an Assign to a property that makes one of the object itself: no setter runs.
+inline constexpr uint32_t DEFINES = 1;
+// `number` of an Array or Object with each element on a line of its own.
+inline constexpr uint32_t ON_LINES = 1;
 
 // `mark` of a Reg, set by cleanUp():
 inline constexpr uint8_t LAST_READ = 1;    // nothing reads this value after here, a `catch` included

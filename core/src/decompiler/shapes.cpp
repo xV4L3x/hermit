@@ -1,6 +1,7 @@
 // Decompiler: the clean view, statements in the form that a person would give them.
 
 #include "decompiler/shapes.h"
+#include "decompiler/expression.h"
 
 #include <cstddef>
 #include <string>
@@ -28,16 +29,39 @@ const char* oppositeOf(const Node& n) {
     return "";
 }
 
-// `!(a === b)` to `a !== b`, and `!(a)` to `!a`; the printer adds what parentheses are needed.
-void simplify(NodePtr& n) {
-    if (n->kind == Kind::Function) return;  // done with its own code
-    for (auto& k : n->kids) simplify(k);
-    if (!isNot(*n)) return;
+constexpr size_t MAX_LITERAL = 80;  // characters, about, on one line
+
+// `"a": 1` to `a: 1`.
+void unquoteKey(Node& property) {
+    std::string& key = property.kids[0]->text;
+    if (property.kind != Kind::Property || !property.text.empty() || key.size() < 3 || key[0] != '"') return;
+    const std::string inside = key.substr(1, key.size() - 2);
+    if (inside != "__proto__" && isIdentifierName(inside)) key = inside;
+}
+
+// `!(a === b)` to `a !== b`, and `!(a)` to `!a`; the printer adds what parentheses are
+// needed. Long literals go on more lines. Returns the width, more than MAX_LITERAL if
+// it is not on one line.
+size_t simplify(NodePtr& n) {
+    if (n->kind == Kind::Function) return MAX_LITERAL + 1;  // done with its own code
+    size_t width = n->text.size() + 2;
+    bool nested = false;
+    for (auto& k : n->kids) {
+        if (n->kind == Kind::Object && k->kind == Kind::Property) unquoteKey(*k);
+        const size_t w = simplify(k);
+        nested |= k->kind == Kind::Array || k->kind == Kind::Object || w > MAX_LITERAL;
+        width += w;
+    }
+    // A long array of plain values stays on one line.
+    if (width > MAX_LITERAL && n->kids.size() > 1 && (n->kind == Kind::Object || (n->kind == Kind::Array && nested)))
+        n->number = js::ON_LINES;
+    if (!isNot(*n)) return width;
     if (n->kids[0]->kind == Kind::Paren) n->kids[0] = std::move(n->kids[0]->kids[0]);
     if (const std::string opposite = oppositeOf(*n->kids[0]); !opposite.empty()) {
         n = std::move(n->kids[0]);
         n->text = opposite;
     }
+    return width;
 }
 
 // Only whether it is true matters.
