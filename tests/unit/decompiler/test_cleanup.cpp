@@ -47,10 +47,11 @@ TEST_CASE("clean view: what other blocks may need stays", "[decompiler]") {
           "r0 = 1;\nif (1) {\n  f(r0);\n}\nreturn r0;\n");
     auto loop = node(Kind::While, "", list(r(0), block(list(set(0, literal("0")))))) ;
     CHECK(clean(list(set(0, literal("1")), std::move(loop))) == "r0 = 1;\nwhile (r0) {\n  r0 = 0;\n}\n");
+    // Any call can throw: the `catch` reads what was there before it.
     auto attempt = node(Kind::Try, "e", list(block(list(set(0, literal("1")), use(r(1)), set(0, literal("2")))),
                                              block(list(use(r(0))))));
     CHECK(clean(list(std::move(attempt))) ==
-          "try {\n  r0 = 1;\n  f(r1);\n  r0 = 2;\n} catch (e) {\n  f(r0);\n}\n");
+          "try {\n  r0 = 1;\n  f(r1);\n} catch (e) {\n  f(r0);\n}\n");
 }
 
 TEST_CASE("clean view: arguments and this", "[decompiler]") {
@@ -76,4 +77,59 @@ TEST_CASE("clean view: code with registers in its text", "[decompiler]") {
     cleanUp(code, {NAMES, PARAMS, true, false});
     CHECK(registersIn(code).empty());
     CHECK(printLines(code, 0) == "return function() {\n  return r0;\n};\n");
+}
+
+TEST_CASE("clean view: assignments that nothing reads, across blocks", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    auto jump = [](Kind kind, const char* label = "") { return line(node(kind, label)); };
+
+    // Only one branch reads it, or none.
+    CHECK(clean(list(set(0, g()), node(Kind::If, "", list(r(1), block(list(ret(r(0)))))), ret(r(2)))) ==
+          "r0 = g();\nif (r1) {\n  return r0;\n}\nreturn r2;\n");
+    CHECK(clean(list(set(0, r(4)), node(Kind::If, "", list(r(1), block(list(set(0, g()), use(r(0)))), block(list(use(r(2)))))))) ==
+          "if (r1) {\n  r0 = g();\n  f(r0);\n} else {\n  f(r2);\n}\n");
+    // What the value does stays; reading a property can run a getter.
+    CHECK(clean(list(set(0, g()), set(0, member(r(1), "x")))) == "g();\nr0 = r1.x;\n");
+    // A chain, and an `if` left with nothing in it.
+    CHECK(clean(list(set(0, member(r(1), "x")), set(2, unary("!", r(0))),
+                     node(Kind::If, "", list(r(2), block(list(set(4, r(1))))))))
+          == "r0 = r1.x;\n");
+    CHECK(clean(list(node(Kind::If, "", list(r(1), block(list(set(0, r(2)))), block(list(use(r(2)))))))) ==
+          "if (!(r1)) {\n  f(r2);\n}\n");
+
+    // Read by the next turn: r0 through r2, two turns later.
+    CHECK(clean(list(node(Kind::While, "", list(literal("true"),
+                     block(list(use(r(2)), set(2, call(name("h"), list(r(0)))), set(0, g()))))))) ==
+          "while (true) {\n  f(r2);\n  r2 = h(r0);\n  r0 = g();\n}\n");
+    // `continue` goes to the test, `break` does not.
+    CHECK(clean(list(node(Kind::DoWhile, "", list(block(list(
+              node(Kind::If, "", list(r(1), block(list(set(0, g()), jump(Kind::Continue))))),
+              set(0, g()), jump(Kind::Break))), r(0))))) ==
+          "do {\n  if (r1) {\n    r0 = g();\n    continue;\n  }\n  g();\n  break;\n} while (r0);\n");
+    // Out of a labeled block, over the code that would have overwritten it.
+    CHECK(clean(list(node(Kind::Labeled, "L1", list(block(list(
+              set(0, g()), node(Kind::If, "", list(r(1), block(list(jump(Kind::Break, "L1"))))), set(0, r(2)))))), ret(r(0)))) ==
+          "L1: {\n  r0 = g();\n  if (r1) {\n    break L1;\n  }\n  r0 = r2;\n}\nreturn r0;\n");
+    // Falling through to the next case.
+    auto oneCase = [](const char* value, Lines body) { return node(Kind::Case, "", list(literal(value), block(std::move(body)))); };
+    CHECK(clean(list(node(Kind::Switch, "", list(r(1), oneCase("1", list(set(0, g()), set(2, g()))),
+                                                oneCase("2", list(use(r(0)), jump(Kind::Break))))))) ==
+          "switch (r1) {\n  case 1:\n    r0 = g();\n    g();\n  case 2:\n    f(r0);\n    break;\n}\n");
+    // The variable of a `for` is written at each turn, but not if there is none.
+    CHECK(clean(list(set(0, g()), node(Kind::For, "of", list(r(0), r(1), block(list(use(r(0)))))), ret(r(0)))) ==
+          "r0 = g();\nfor (r0 of r1) {\n  f(r0);\n}\nreturn r0;\n");
+}
+
+TEST_CASE("clean view: exceptions", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    // An exception in a `catch` goes to the `try` around it.
+    auto inner = node(Kind::Try, "e", list(block(list(use(r(1)))), block(list(set(0, g()), use(r(2)), set(0, g())))));
+    CHECK(clean(list(node(Kind::Try, "e", list(block(list(std::move(inner))), block(list(use(r(0)))))))) ==
+          "try {\n  try {\n    f(r1);\n  } catch (e) {\n    r0 = g();\n    f(r2);\n    g();\n  }\n} catch (e) {\n  f(r0);\n}\n");
+    // The parameter of the `catch` hides the register.
+    CHECK(clean(list(set(0, r(1)), node(Kind::Try, "r0", list(block(list(use(r(2)))), block(list(use(r(0)))))))) ==
+          "try {\n  f(r2);\n} catch (r0) {\n  f(r0);\n}\n");
+    auto caught = node(Kind::Name, "caught", {}, CAUGHT);
+    CHECK(clean(list(node(Kind::Try, "caught", list(block(list(use(r(2)))), block(list(set(0, std::move(caught)))))))) ==
+          "try {\n  f(r2);\n} catch (caught) {\n}\n");
 }

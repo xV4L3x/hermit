@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -13,6 +14,7 @@ namespace hbc {
 
 namespace {
 
+using js::CAUGHT;
 using js::Kind;
 using js::Lines;
 using js::Node;
@@ -40,31 +42,28 @@ public:
         // Two registers never have the same name, so the numbers above are the indices.
         values_.resize(ids_.size());
         copies_.resize(ids_.size());
-        state_.resize(ids_.size());
         if (!facts.isStrict)
             for (const auto& n : code) paramsAliased_ |= mentionsArguments(*n);
     }
 
-    // `inTry`: an exception can lead to code that goes on using the registers.
-    // `ends`: the function returns at the end of `lines`.
-    void lines(Lines& lines, bool inTry, bool ends) {
-        for (size_t i = 0; i < lines.size();) {
-            const size_t from = i;
-            forgetAll();
-            for (; i < lines.size() && isStraight(*lines[i]); i++) forward(*lines[i]);
-            const size_t to = i;
-            if (i < lines.size()) structured(*lines[i++], inTry);
-            backward(lines, from, to, inTry, ends && to == lines.size());
-        }
-        size_t kept = 0;
-        for (auto& l : lines)
-            if (l->kind != Kind::Line || !l->kids.empty()) lines[kept++] = std::move(l);
-        lines.resize(kept);
+    void run(Lines& code) {
+        forwardAll(code);
+        do {
+            removed_ = false;
+            // Each turn finds what is used one loop further away.
+            do {
+                changed_ = false;
+                flow(code, none());
+            } while (changed_);
+            prune_ = true;
+            flow(code, none());
+            prune_ = false;
+            tidy(code);
+            atLoop_.clear();
+        } while (removed_);
     }
 
 private:
-    static bool isStraight(const Node& n) { return n.kind == Kind::Line || n.kind == Kind::Note; }
-
     // ---- Variables ----------------------------------------------------------
 
     // The variable that this node reads or writes, NONE for any other expression: the
@@ -213,80 +212,303 @@ private:
             line.kids[kept++] = std::move(s);
         }
         line.kids.resize(kept);
-        if (js::endsFlow(line)) forgetAll();
+        if (js::endsFlow(line)) forgetAll();  // what follows is not reached
     }
 
-    void structured(Node& n, bool inTry) {
+    void forwardAll(Lines& lines) {
+        forgetAll();
+        for (auto& n : lines) {
+            if (n->kind == Kind::Line) forward(*n);
+            else if (n->kind != Kind::Note) enter(*n);
+        }
+        forgetAll();
+    }
+
+    void enter(Node& n) {
         switch (n.kind) {
-            case Kind::Labeled: structured(*n.kids[0], inTry); return;
+            case Kind::Labeled: enter(*n.kids[0]); return;
             case Kind::If:
             case Kind::Switch: replace(n.kids[0]); break;
             case Kind::For:    replace(n.kids[1]); break;
             default: break;  // the test of a loop is evaluated at each turn
         }
+        if (n.kind == Kind::Block) { forwardAll(n.kids); return; }
+        for (auto& k : n.kids)
+            if (k->kind == Kind::Block || k->kind == Kind::Case) enter(*k);
         forgetAll();
-        inside(n, inTry);
     }
 
-    void inside(Node& n, bool inTry) {
-        if (n.kind == Kind::Block) { lines(n.kids, inTry, false); return; }
-        for (size_t i = 0; i < n.kids.size(); i++)
-            if (n.kids[i]->kind == Kind::Block || n.kids[i]->kind == Kind::Case)
-                inside(*n.kids[i], inTry || (n.kind == Kind::Try && i == 0));
-    }
+    // ---- Backward: remove what nothing reads ---------------------------------
+    //
+    // `Live` is the set of variables whose value can still be read. Each function
+    // below takes the ones at the end of some code and gives the ones at its start.
+    // An assignment that is going to be removed reads nothing, so a chain of them goes
+    // away all at once. The code is a tree, but every way through it is followed:
+    // jumps, turns of a loop, and exceptions, from any statement that can throw.
 
-    // ---- Backward: remove what is assigned again before it is read ------------
-
-    void reset(bool unused) { epoch_++; unused_ = unused; }
-    void set(uint32_t v, bool unused) {
-        if (v < state_.size()) state_[v] = {epoch_, unused};
-    }
-    bool isUnused(uint32_t v) const { return state_[v].epoch == epoch_ ? state_[v].unused : unused_; }
-
-    // Whether evaluating it does nothing but give a value.
-    bool isPure(const Node& n) const {
-        return n.kind == Kind::Literal || (variable(n) != NONE ? canMove(n) : n.kind == Kind::Reg);
-    }
-
-    void backward(Lines& lines, size_t from, size_t to, bool inTry, bool ends) {
-        if (inTry) return;
-        reset(ends);
-        for (size_t i = to; i-- > from;) {
-            Node& line = *lines[i];
-            if (line.kind != Kind::Line || line.kids.empty()) continue;
-            if (js::endsFlow(line)) {
-                const Kind last = line.kids.back()->kind;
-                reset(last == Kind::Return || last == Kind::Throw);
+    class Live {
+    public:
+        explicit Live(size_t variables) : words_((variables + 63) / 64) {}
+        bool has(uint32_t v) const { return words_[v / 64] >> (v % 64) & 1; }
+        void add(uint32_t v) { if (v != NONE) words_[v / 64] |= uint64_t{1} << (v % 64); }
+        void remove(uint32_t v) { if (v != NONE) words_[v / 64] &= ~(uint64_t{1} << (v % 64)); }
+        bool add(const Live& other) {  // whether that adds any
+            uint64_t added = 0;
+            for (size_t i = 0; i < words_.size(); i++) {
+                added |= other.words_[i] & ~words_[i];
+                words_[i] |= other.words_[i];
             }
-            const bool explained = hasComment(line);
-            for (size_t k = line.kids.size(); k-- > 0;) {
-                const Node& s = *line.kids[k];
-                const uint32_t target = assigned(s);
-                if (target != NONE && !explained && isUnused(target) && isPure(*s.kids[0]->kids[1]) &&
-                    (isNumbered(target) || !paramsAliased_)) {
-                    line.kids.erase(line.kids.begin() + static_cast<std::ptrdiff_t>(k));
-                    continue;
-                }
-                // Other statements may not get to write.
-                if (s.kind == Kind::Expression)
-                    visit(s, [&](const Node& n) { set(variable(n), true); }, [](const Node&) {});
-                visit(s, [](const Node&) {}, [&](const Node& n) { read(n); });
-            }
+            return added != 0;
         }
+
+    private:
+        std::vector<uint64_t> words_;
+    };
+    Live none() const { return Live(ids_.size()); }
+
+    // Where `break` and `continue` lead.
+    struct Scope {
+        const std::string& label;
+        const Live* atBreak;
+        const Live* atContinue;  // nullptr if not a loop
+        bool        isPlain;     // a block, which only a `break` with its label leaves
+    };
+    const Live& atJump(const Node& jump) const {
+        const bool isBreak = jump.kind == Kind::Break;
+        for (size_t i = scopes_.size(); i-- > 0;) {
+            const Scope& s = scopes_[i];
+            if (jump.text.empty() ? !s.isPlain && (isBreak || s.atContinue) : s.label == jump.text)
+                return isBreak ? *s.atBreak : *s.atContinue;
+        }
+        throw std::logic_error("jump out of the function");
     }
 
-    void read(const Node& n) {
-        if (n.kind != Kind::Comment) { set(variable(n), false); return; }
+    Live inScope(Lines& body, const Live& after, Scope scope) {
+        scopes_.push_back(scope);
+        Live before = flow(body, after);
+        scopes_.pop_back();
+        return before;
+    }
+
+    void addReads(const Node& n, Live& live) const {
+        visit(n, [](const Node&) {}, [&](const Node& r) { read(r, live); });
+    }
+    void read(const Node& n, Live& live) const {
+        if (n.kind != Kind::Comment) { live.add(variable(n)); return; }
         for (size_t i = 0; i < n.text.size();) {
             size_t end = i;
             while (end < n.text.size() && n.text[end] != ' ') end++;
             const auto it = ids_.find(n.text.substr(i, end - i));
-            if (it != ids_.end()) set(it->second, false);
+            if (it != ids_.end()) live.add(it->second);
             i = end + 1;
         }
     }
+    void canThrow(Live& live) const {
+        if (atCatch_) live.add(*atCatch_);
+    }
+    // An expression evaluated on its own: the test of an `if`, for example.
+    void evaluate(const Node& n, Live& live) const {
+        addReads(n, live);
+        canThrow(live);
+    }
 
-    struct State { uint32_t epoch = 0; bool unused = false; };
+    Live flow(Lines& lines, Live live) {
+        for (size_t i = lines.size(); i-- > 0;) {
+            Node& n = *lines[i];
+            if (n.kind == Kind::Note) continue;
+            if (n.kind != Kind::Line) { live = structured(n, live, NO_LABEL); continue; }
+            const bool explained = hasComment(n);
+            for (size_t k = n.kids.size(); k-- > 0;)
+                if (!statement(*n.kids[k], live, explained)) n.kids.erase(n.kids.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+        return live;
+    }
+
+    // Whether evaluating it does nothing but give a value. Not so for a function: it is
+    // code that the reader would not see anywhere else.
+    bool isPure(const Node& n) const {
+        auto allPure = [&] {
+            for (const auto& k : n.kids) if (!isPure(*k)) return false;
+            return true;
+        };
+        switch (n.kind) {
+            case Kind::Literal:
+            case Kind::Captured: return true;
+            case Kind::Reg: return variable(n) == NONE || canMove(n);
+            case Kind::Name: return n.number == CAUGHT || (variable(n) != NONE && canMove(n));
+            case Kind::Paren:
+            case Kind::Array:
+            case Kind::Object:
+            case Kind::TypeIs:
+            case Kind::Conditional: return allPure();
+            case Kind::Call: return n.kids[0]->kind == Kind::Name && n.kids[0]->text == "Symbol.for";  // see emptyValue()
+            case Kind::Property: return (n.text.empty() || n.kids[0]->kind == Kind::Literal) && isPure(*n.kids[1]);
+            case Kind::Unary: return (n.text == "!" || n.text == "typeof ") && allPure();
+            case Kind::Binary: return (n.text == "===" || n.text == "!==") && allPure();
+            default: return false;
+        }
+    }
+
+    // Whether `n;` is a statement worth writing, and is not taken for a declaration or
+    // a block.
+    static bool standsAlone(const Node& n) {
+        if (n.kind == Kind::Yield || n.kind == Kind::New) return true;
+        if (n.kind == Kind::Unary) return n.text == "await ";
+        if (n.kind != Kind::Call) return false;
+        const Node* first = &n;
+        while (first->kind == Kind::Call || first->kind == Kind::Member || first->kind == Kind::Index) first = first->kids[0].get();
+        switch (first->kind) {
+            case Kind::Reg: case Kind::Name: case Kind::Literal: case Kind::Captured: case Kind::Paren: case Kind::New: return true;
+            default: return false;
+        }
+    }
+
+    // False if it is to be removed.
+    bool statement(Node& s, Live& live, bool explained) {
+        switch (s.kind) {
+            case Kind::Return:
+            case Kind::Throw:
+                live = none();
+                evaluate(s, live);
+                return true;
+            case Kind::Break:
+            case Kind::Continue:
+                live = atJump(s);
+                return true;
+            case Kind::If: {  // on one line
+                Live then = live;
+                statement(*s.kids[1], then, true);
+                if (s.kids.size() > 2) statement(*s.kids[2], live, true);
+                live.add(then);
+                evaluate(*s.kids[0], live);
+                return true;
+            }
+            case Kind::Expression: break;
+            default: evaluate(s, live); return true;  // it may not get to write
+        }
+        const uint32_t target = assigned(s);
+        const bool pure = target != NONE && isPure(*s.kids[0]->kids[1]);
+        if (target != NONE && !explained && !live.has(target) && (isNumbered(target) || !paramsAliased_)) {
+            if (pure) return !prune_;
+            if (NodePtr& value = s.kids[0]->kids[1]; standsAlone(*value)) {
+                evaluate(*value, live);
+                if (prune_) s.kids[0] = std::exchange(value, nullptr);
+                return true;
+            }
+        }
+        visit(s, [&](const Node& n) { live.remove(variable(n)); }, [](const Node&) {});
+        addReads(s, live);
+        if (!pure) canThrow(live);
+        return true;
+    }
+
+    // What is live where the turns of a loop start, as far as known.
+    Live& atLoop(const Node& loop) { return atLoop_.try_emplace(&loop, none()).first->second; }
+
+    static bool isForever(const Node& test) { return test.kind == Kind::Literal && test.text == "true"; }
+
+    Live structured(Node& n, const Live& after, const std::string& label) {
+        Live before = none();
+        switch (n.kind) {
+            case Kind::Labeled: return structured(*n.kids[0], after, n.text);
+            case Kind::Block: return inScope(n.kids, after, {label, &after, nullptr, true});
+            case Kind::If:
+                before = flow(n.kids[1]->kids, after);
+                before.add(n.kids.size() > 2 ? flow(n.kids[2]->kids, after) : after);
+                evaluate(*n.kids[0], before);
+                return before;
+            case Kind::While: {
+                const Live start = atLoop(n);
+                before = inScope(n.kids[1]->kids, start, {label, &after, &start, false});
+                if (!isForever(*n.kids[0])) before.add(after);
+                evaluate(*n.kids[0], before);
+                changed_ |= atLoop(n).add(before);
+                return before;
+            }
+            case Kind::DoWhile: {
+                Live atTest = atLoop(n);
+                if (!isForever(*n.kids[1])) atTest.add(after);
+                evaluate(*n.kids[1], atTest);
+                before = inScope(n.kids[0]->kids, atTest, {label, &after, &atTest, false});
+                changed_ |= atLoop(n).add(before);
+                return before;
+            }
+            case Kind::For: {
+                const Live start = atLoop(n);
+                before = inScope(n.kids[2]->kids, start, {label, &after, &start, false});
+                before.remove(variable(*n.kids[0]));
+                before.add(after);
+                canThrow(before);
+                changed_ |= atLoop(n).add(before);
+                evaluate(*n.kids[1], before);
+                return before;
+            }
+            case Kind::Try: {
+                Live handler = flow(n.kids[1]->kids, after);
+                const auto caught = ids_.find(n.text);
+                if (caught != ids_.end()) handler.remove(caught->second);
+                const Live* outside = std::exchange(atCatch_, &handler);
+                before = flow(n.kids[0]->kids, after);
+                atCatch_ = outside;
+                return before;
+            }
+            case Kind::Switch: {
+                Live next = after;  // the case below, reached by falling through
+                bool hasDefault = false;
+                for (size_t i = n.kids.size(); i-- > 1;) {
+                    next = inScope(n.kids[i]->kids.back()->kids, next, {label, &after, nullptr, false});
+                    before.add(next);
+                    hasDefault |= !n.kids[i]->text.empty();
+                }
+                if (!hasDefault) before.add(after);
+                evaluate(*n.kids[0], before);
+                return before;
+            }
+            default: throw std::logic_error("not a statement with blocks");
+        }
+    }
+
+    // ---- What is left --------------------------------------------------------
+
+    static bool isLineNote(const Node& n) { return n.kind == Kind::Note && n.text.rfind("line ", 0) == 0; }
+
+    // Removes the lines and the blocks that have nothing in them any more.
+    void tidy(Lines& lines) {
+        Lines kept;
+        kept.reserve(lines.size());
+        for (auto& n : lines) {
+            if (n->kind == Kind::Line ? n->kids.empty() : n->kind != Kind::Note && !keep(*n)) continue;
+            if (isLineNote(*n) && !kept.empty() && isLineNote(*kept.back())) kept.pop_back();
+            kept.push_back(std::move(n));
+        }
+        if (!kept.empty() && isLineNote(*kept.back())) kept.pop_back();
+        lines = std::move(kept);
+    }
+
+    bool keep(Node& n) {
+        for (auto& k : n.kids) {
+            if (k->kind == Kind::Block) tidy(k->kids);
+            else if (k->kind == Kind::Case) tidy(k->kids.back()->kids);
+        }
+        switch (n.kind) {
+            case Kind::Labeled: return n.kids[0]->kind == Kind::Block ? !n.kids[0]->kids.empty() : keep(*n.kids[0]);
+            case Kind::Try: return !n.kids[0]->kids.empty();
+            case Kind::If:
+                if (n.kids.size() > 2 && n.kids[2]->kids.empty()) n.kids.pop_back();
+                if (!n.kids[1]->kids.empty()) return true;
+                if (n.kids.size() > 2) {
+                    n.kids[0] = js::negate(std::move(n.kids[0]));
+                    n.kids.erase(n.kids.begin() + 1);
+                    return true;
+                }
+                if (!isPure(*n.kids[0])) return true;
+                removed_ = true;  // with what its test reads
+                return false;
+            default: return true;
+        }
+    }
+
+    inline static const std::string NO_LABEL;
 
     const CleanupFacts& facts_;
     std::unordered_map<std::string, uint32_t> ids_;  // name -> variable; a register is its index
@@ -295,9 +517,12 @@ private:
     std::vector<NodePtr> values_;                    // what each variable can be read as
     std::vector<std::vector<uint32_t>> copies_;      // the variables that may be read as this one
     std::vector<uint32_t> known_;                    // the ones that the two above have something for
-    std::vector<State> state_;                       // valid if of this epoch, else `unused_`
-    uint32_t epoch_ = 0;
-    bool unused_ = false;
+    std::vector<Scope> scopes_;
+    const Live* atCatch_ = nullptr;                  // for an exception, if anything here catches it
+    std::unordered_map<const Node*, Live> atLoop_;
+    bool changed_ = false;                           // one of these grew
+    bool prune_ = false;                             // everything is known: change the code
+    bool removed_ = false;                           // a test went away: other things may be unused now
 };
 
 void collectRegisters(const Node& n, std::set<uint32_t>& out) {
@@ -309,7 +534,7 @@ void collectRegisters(const Node& n, std::set<uint32_t>& out) {
 } // namespace
 
 void cleanUp(Lines& code, const CleanupFacts& facts) {
-    Cleanup(code, facts).lines(code, false, true);
+    Cleanup(code, facts).run(code);
 }
 
 std::string registersIn(const Lines& code) {

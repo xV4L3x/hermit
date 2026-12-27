@@ -17,7 +17,7 @@ namespace hbc::js {
 enum class Kind : uint8_t {
     // Expressions. `text` and `kids` hold:
     Reg,          // register `number`; text: how it is written (r1, param_0, module_2.App)
-    Name,         // text: a variable, or a path that has no side effects (Reflect.apply)
+    Name,         // text: a variable, or a path that has no side effects (Reflect.apply); `number`: maybe CAUGHT
     Literal,      // text: a constant, or a regular expression
     Captured,     // `number`: which captured variable; text: its name
     Code,         // text: the source of a function or class, on one line
@@ -68,6 +68,9 @@ enum class Kind : uint8_t {
     Switch,       // value, Case...
     Case,         // labels..., Block; text: "default" if it is that one too
 };
+
+// `number` of a Name that is the parameter of the `catch` around it.
+inline constexpr uint32_t CAUGHT = 1;
 
 struct Node;
 using NodePtr = std::unique_ptr<Node>;

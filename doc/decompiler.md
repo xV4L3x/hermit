@@ -41,13 +41,14 @@ r3 = param_1;             // default
 param_0 = 3;
 if (r3 > param_0) {
 
-r3 = param_1;             // clean
-param_0 = 3;
-if (param_1 > 3) {
+if (param_1 > 3) {        // clean
 ```
 
-It works on straight-line code only. The two assignments above are still there
-because the code after the test could read them: nothing looks beyond the block yet.
+A value moves only within straight-line code: in the block after the test, a register
+set before it is still read by its name. Whether an assignment is needed is decided on
+the whole function. If its value does something, such as a call, that stays without
+the assignment. A function that nothing uses is kept: it is code that would not be
+seen anywhere else.
 
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the
@@ -179,10 +180,11 @@ the functions that Babel makes of a class, and that is what hermit shows.
    the outer one, and a captured variable is a node that says which variable it is.
    Before printing, `decompiler/loop_scopes.cpp` finds where to declare the variables
    that are new at each turn of a loop. The clean view is one more pass over the
-   tree of each function (`decompiler/cleanup.cpp`). An assignment inside a `try` always
-   stays, since the `catch` may read the register, and in sloppy functions that use
-   `arguments` the parameters are not moved: in JavaScript the two are tied, in Hermes
-   they are not.
+   tree of each function (`decompiler/cleanup.cpp`). It first moves the values, then follows
+   every way through the function backwards (jumps, turns of a loop, and exceptions
+   from any statement that can throw) to find the assignments that nothing reads. In
+   sloppy functions that use `arguments` the parameters are not moved: in JavaScript
+   the two are tied, in Hermes they are not.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.

@@ -1159,6 +1159,17 @@ CLEAN_SAMPLES = {
     "constant_operands": (
         "function f(a) { var n = -5, s = 'x-y', z = 0; return [a - n, -n, (7).toFixed(1), s.length, s[z], 2 ** n,"
         " typeof s, a[s], [n][z], `${z}`, void z]; }", ["1", "{'x-y': 3}"]),
+    "unused_results": (
+        "function f(a) { var log = [], o = {get x() { log.push('x'); return 1; }}, p = o.x; p = log.push('call');"
+        " p = new (function () { log.push('new'); })(); p = {}; p = `${{toString() { log.push('text'); return ''; }}}`;"
+        " if (a) { p = o.x; } else { p = 3; } return log; }", ["0", "1"]),
+    "read_by_a_later_turn": (
+        "function f(n) { var a = 1, b = 2, c = 3, out = []; for (var i = 0; i < n; i++) { out.push(c); c = b; b = a; a = i * 7;"
+        " if (i === 3) { a = 'skipped'; continue; } if (i === 6) { b = 'left'; break; } } return [out, b]; }", ["0", "2", "9"]),
+    "written_before_a_throw": (
+        "function f(g) { var at = 'start', n = 0; for (var i = 0; i < 4; i++) { try { at = 'a' + i; if (i === 1) g.x.y;"
+        " try { at = 'b' + i; null.z; } catch (e) { at = 'c' + i; if (i === 2) throw e; at = 'd' + i; } }"
+        " catch (e) { n += at.length; g = {x: at}; } } return [at, n, g]; }", ["0", "{}", "{x: 1}"]),
     "conditional": ("function f(a) { var r = 1; if (a) r = 2; var s = r; r = 3; return [r, s]; }", ["0", "1"]),
 }
 
@@ -1169,6 +1180,8 @@ CLEAN_SAMPLES = {
 @pytest.mark.parametrize("version", VERSIONS)
 def test_clean_view(version, sample, opt, nested, tmp_path):
     source, calls = CLEAN_SAMPLES[sample]
+    if sample == "unused_results" and not nested:
+        pytest.skip("has inner functions, which only the nested mode writes")
     if sample == "sloppy_arguments":  # Hermes never ties `arguments` to the parameters
         source = source.replace("{", "{ 'use strict';", 1)
     _check(version, opt, source, calls, tmp_path, nested=nested)

@@ -17,10 +17,10 @@ struct CleanupFacts {
 };
 
 // Writes constants and copies of a register in place of the registers that hold them,
-// and removes the assignments this leaves without a use. Only within straight-line
-// code: what holds at the end of one block is not carried into the next, and an
-// assignment stays if code outside its block could need it. Functions inside this one
-// are left alone: their registers are other variables.
+// only within straight-line code: what holds at the end of one block is not carried
+// into the next. Then removes the assignments that nothing in the function can read,
+// keeping what their value does. Functions inside this one are left alone: their
+// registers are other variables. The code must not be isUnstructured().
 void cleanUp(js::Lines& code, const CleanupFacts& facts);
 
 // `r0, r1, ...`: the registers that `code` mentions, without the functions inside it.

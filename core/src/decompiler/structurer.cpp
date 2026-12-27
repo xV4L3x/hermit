@@ -1376,7 +1376,7 @@ private:
             param = regName(ctx_, caught);
             if (usedOutside(caught, before)) {
                 param = "caught";
-                handler.insert(handler.begin(), js::line(js::expression(js::assign(reg(caught), js::name(param)))));
+                handler.insert(handler.begin(), js::line(js::expression(js::assign(reg(caught), js::node(js::Kind::Name, param, {}, js::CAUGHT)))));
             }
         }
         out.push_back(js::node(js::Kind::Try, param, js::list(js::block(std::move(body)), js::block(std::move(handler)))));
