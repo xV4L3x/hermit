@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace hbc {
@@ -23,8 +24,8 @@ constexpr int64_t ACTION_THROW = 1, ACTION_RETURN = 2;          // the first arg
 
 struct GiveUp {};
 
-bool isLong(const std::string& mn) { return mn.size() > 4 && mn.compare(mn.size() - 4, 4, "Long") == 0; }
-std::string shortName(const std::string& mn) { return isLong(mn) ? mn.substr(0, mn.size() - 4) : mn; }
+bool isLong(std::string_view mn) { return mn.size() > 4 && mn.compare(mn.size() - 4, 4, "Long") == 0; }
+std::string shortName(std::string_view mn) { return std::string(isLong(mn) ? mn.substr(0, mn.size() - 4) : mn); }
 
 std::optional<int64_t> loadedInteger(const Instruction& i) {
     if (i.mnemonic == "LoadConstZero") return 0;
@@ -116,7 +117,7 @@ std::optional<Creation> creationOf(const HBCFile& self, uint32_t step) {
     Creation c{*env, {}, {}};
     std::map<uint32_t, std::vector<Instruction>> holds;  // register -> code that computes it
     for (const auto& i : code) {
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         if (isClosureOrGenerator(mn) && !isClosureCreation(mn)) return c;
         if (!mn.empty() && mn[0] == 'J') return std::nullopt;
         if (auto s = stores.find(i.offset); s != stores.end()) {
@@ -174,7 +175,7 @@ protected:
     // Can run before the body, or more than once, without anyone noticing, and
     // never throws.
     static bool harmless(const Instruction& i) {
-        const std::string& m = i.mnemonic;
+        std::string_view m = i.mnemonic;
         return isMove(m) || m.rfind("LoadConst", 0) == 0 || m.rfind("LoadParam", 0) == 0 || isEnvLoad(m) ||
                isEnvStore(m) || m == "StrictEq" || m == "StrictNeq" || m == "GetGlobalObject" ||
                m == "GetBuiltinClosure" ||
@@ -210,7 +211,7 @@ protected:
         std::vector<uint32_t> out;
         if (i.mnemonic == "ResumeGenerator") return out;
         if (i.mnemonic == "YieldStar") return {i.operands.at(2).u32};
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") return out;
         // Environments aren't kept in registers here: see run().
         const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
@@ -882,7 +883,7 @@ private:
 
     // Applies `i` to `st`, and writes what is left of it to `out`.
     void run(const Instruction& i, State& st, bool dispatching, std::vector<Instruction>* out) {
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         const auto& op = i.operands;
         auto emit = [&](Instruction x) { if (out) out->push_back(std::move(x)); };
         auto set = [&](uint32_t r, std::optional<Known> k) {
@@ -1039,7 +1040,7 @@ private:
             if (bb.instructions.empty()) throw GiveUp{};
             bool inside = isExecuting(st);  // may be user code
             for (size_t k = 0; k < count; k++) {
-                const std::string& mn = bb.instructions[k].mnemonic;
+                std::string_view mn = bb.instructions[k].mnemonic;
                 if (inside && (mn == "Throw" || mn == "Ret")) return block;
                 if (mn == "Throw") return NO_TARGET;
                 const Instruction& i = bb.instructions[k];

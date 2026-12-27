@@ -160,7 +160,7 @@ std::optional<V> regValue(const RegState& st, const Operand& op) { return copyOf
 // Value of the destination of `instr`, from the state before it.
 std::optional<V> resultOf(const Instruction& instr, const RegState& st, const Ctx& c) {
     const auto& ops = instr.operands;
-    const std::string& mn = instr.mnemonic;
+    std::string_view mn = instr.mnemonic;
     auto r = [&](size_t i) { return i < ops.size() ? findValue(st, ops[i]) : nullptr; };
 
     if (isMove(mn)) return copyOf(r(1));
@@ -315,7 +315,7 @@ std::optional<ObjKey> objectKey(const std::optional<V>& v) {
 }
 
 // Stores with the name in the instruction: object, value, ..., name.
-bool isPutById(const std::string& mn) {
+bool isPutById(std::string_view mn) {
     return mn == "PutById" || mn == "PutByIdLong" || mn == "PutNewOwnById" ||
            mn == "PutNewOwnByIdShort" || mn == "PutNewOwnByIdLong" ||
            mn == "PutNewOwnNEById" || mn == "PutNewOwnNEByIdLong" ||
@@ -325,13 +325,13 @@ bool isPutById(const std::string& mn) {
 }
 
 // Stores with the name in a register: object, name, value ...
-bool isPutByVal(const std::string& mn) {
+bool isPutByVal(std::string_view mn) {
     return mn == "PutByVal" || mn == "PutByValLoose" || mn == "PutByValStrict";
 }
 // ... and object, value, name.
-bool isPutOwnByVal(const std::string& mn) { return mn == "PutOwnByVal" || mn == "DefineOwnByVal"; }
+bool isPutOwnByVal(std::string_view mn) { return mn == "PutOwnByVal" || mn == "DefineOwnByVal"; }
 
-bool isNewObjectWithBuffer(const std::string& mn) {
+bool isNewObjectWithBuffer(std::string_view mn) {
     return mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong";
 }
 
@@ -392,7 +392,7 @@ FunctionRun runFunction(uint32_t f, const Ctx& c) {
 
     replayBlocks(cfg, in, [&](const Instruction& instr, RegState& st) {
         const auto& ops = instr.operands;
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
 
         InstrValues iv;
         iv.offset = instr.offset;

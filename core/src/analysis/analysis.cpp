@@ -284,7 +284,7 @@ MetroModules computeModules(const HBCFile& self) {
     auto is = [](const RegValue* v, RegValue::Kind k) { return v && v->kind == k; };
 
     auto apply = [&](const Instruction& instr, RegState& regs) {
-        const std::string& mn  = instr.mnemonic;
+        std::string_view mn  = instr.mnemonic;
         const auto&        ops = instr.operands;
         if (mn == "Catch") regs.clear();
         // Transfer function: the modelled value of the destination is computed
@@ -350,7 +350,7 @@ MetroModules computeModules(const HBCFile& self) {
 
     replayBlocks(cfg, forwardDataflow(cfg, RegState{}, eachInstruction(apply), intersectEqual<RegState>),
                  [&](const Instruction& instr, RegState& regs) {
-        const std::string& mn  = instr.mnemonic;
+        std::string_view mn  = instr.mnemonic;
         const auto&        ops = instr.operands;
         // Calls of __d / __r. Call4: dst, callee, this, a1, a2, a3.
         if ((mn == "Call4" && ops.size() == 6) || (mn == "Call2" && ops.size() == 4) ||

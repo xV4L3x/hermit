@@ -10,13 +10,14 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hbc {
 
 FrameArgs frameArgs(const Instruction& instr) {
     const auto& ops = instr.operands;
-    const std::string& mn = instr.mnemonic;
+    std::string_view mn = instr.mnemonic;
     if (ops.size() < 3) return {};
     if (mn == "Call" || mn == "CallLong" || mn == "Construct" || mn == "ConstructLong")
         return {true, ops[2].u32, true};
@@ -28,7 +29,7 @@ FrameArgs frameArgs(const Instruction& instr) {
 
 namespace {
 
-bool startsWith(const std::string& s, const char* prefix) { return s.rfind(prefix, 0) == 0; }
+bool startsWith(std::string_view s, std::string_view prefix) { return s.rfind(prefix, 0) == 0; }
 
 bool readsRegister(const Instruction& instr, uint32_t reg, int64_t thisReg) {
     const auto written = writtenRegisters(instr);
@@ -140,7 +141,7 @@ void annotateCalls(const CFGData& cfg, int64_t thisReg,
         for (size_t i = 0; i < bb.instructions.size(); ++i) {
             const Instruction& instr = bb.instructions[i];
             const auto& ops = instr.operands;
-            const std::string& mn = instr.mnemonic;
+            std::string_view mn = instr.mnemonic;
             Value result;
             result.source = &instr;
             result.at = i;
@@ -246,7 +247,7 @@ void annotateUninitialized(const CFGData& cfg, std::unordered_map<uint32_t, Inst
 
     using Known = std::map<uint32_t, bool>;  // register -> is it empty; absent: it may be
     auto apply = [&](const Instruction& i, Known& known) {
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         if (mn == "Catch") known.clear();  // entered from anywhere in the `try`
         std::optional<bool> value = false;
         if (mn == "LoadConstEmpty") value = true;
@@ -279,8 +280,8 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
     const FormatVersion* format = formatForVersion(self.version());
     if (!format || !format->objectLiteralUsesShapeTable()) return;
 
-    auto isLiteral = [](const std::string& mn) { return startsWith(mn, "NewObjectWithBuffer"); };
-    auto isSlotPut = [](const std::string& mn) { return startsWith(mn, "PutOwnBySlotIdx"); };
+    auto isLiteral = [](std::string_view mn) { return startsWith(mn, "NewObjectWithBuffer"); };
+    auto isSlotPut = [](std::string_view mn) { return startsWith(mn, "PutOwnBySlotIdx"); };
     bool any = false;
     for (const auto& bb : cfg.blocks)
         for (const auto& i : bb.instructions) any |= isLiteral(i.mnemonic);
@@ -360,7 +361,7 @@ void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersio
         if (a && a->apply && inList(a->apply->list)) return true;
         if (a && a->spread && (a->spread->source == reg || a->spread->base == reg ||
                                (a->spread->list && inList(*a->spread->list)))) return true;
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         const int64_t argument = thisReg - static_cast<int64_t>(reg);  // 0: `this`
         if (mn == "CreateThisForSuper") return false;
         if (mn == "SelectObject" && a && a->selectsNew) return i.operands[2].u32 == reg;
@@ -409,7 +410,7 @@ void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersio
         for (const auto& bb : cfg.blocks)
             for (size_t k = 0; k < bb.instructions.size(); k++) {
                 const Instruction& i = bb.instructions[k];
-                const std::string& mn = i.mnemonic;
+                std::string_view mn = i.mnemonic;
                 if (const InstrAnnot* a = annotOf(i); a && a->drop) continue;
                 if (mn != "GetNewTarget" && mn != "LoadParentNoTraps" && mn != "CreateThisForSuper" &&
                     mn != "LoadConstEmpty" && !startsWith(mn, "Mov") && !isEnvLoad(mn) &&
@@ -420,7 +421,7 @@ void annotateConstructor(const CFGData& cfg, int64_t thisReg, const FormatVersio
     }
 }
 
-bool isAccessorDefinition(const std::string& mn) {
+bool isAccessorDefinition(std::string_view mn) {
     return mn == "PutOwnGetterSetterByVal" || mn == "DefineOwnGetterSetterByVal";
 }
 
@@ -462,7 +463,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
                        const FormatVersion* format, bool definesFields,
                        std::unordered_map<uint32_t, InstrAnnot>& annots) {
     using Kind = AbstractValue::Kind;
-    auto hasParent = [](const std::string& mn) {
+    auto hasParent = [](std::string_view mn) {
         return mn == "NewObjectWithParent" || mn == "NewObjectWithBufferAndParent";
     };
     auto setsParent = [&](const Instruction& i) {
@@ -478,7 +479,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
         return id < strings.size() ? std::optional<std::string>(strings[id]) : std::nullopt;
     };
     auto ownStore = [&](const Instruction& instr) -> OwnStore {
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         const auto& ops = instr.operands;
         if (ops.size() < 3) return {};
         if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") {
@@ -525,7 +526,7 @@ void annotateAccessors(const CFGData& cfg, const std::vector<InstrValues>& value
     };
     auto apply = [&](const Instruction& instr, State& st) {
         const auto& ops = instr.operands;
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         if (isAccessorDefinition(mn) && ops.size() >= 5) {
             auto obj = st.holds.find(ops[0].u32);
             if (obj != st.holds.end()) st.accessors[obj->second].insert(constantKey(operand(instr, 1)));
@@ -605,7 +606,7 @@ void annotateTemplates(const CFGData& cfg, int64_t thisReg, const FormatVersion*
     using State = std::map<uint32_t, int64_t>;  // register -> string id or boolean it holds
     auto apply = [](const Instruction& instr, State& st) {
         std::optional<int64_t> v;
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         if (mn == "LoadConstTrue") v = TRUE_VALUE;
         else if (mn == "LoadConstFalse") v = FALSE_VALUE;
         else if (startsWith(mn, "LoadConstString") && instr.operands.size() >= 2) v = instr.operands[1].u32;
@@ -779,7 +780,7 @@ private:
     // Can't run user code nor throw, and gives the same value wherever user code
     // runs: a captured variable doesn't.
     bool isPureAt(size_t k) const {
-        const std::string& mn = bb_->instructions[k].mnemonic;
+        std::string_view mn = bb_->instructions[k].mnemonic;
         // An element of the array, or its index, both computed from constants.
         auto it = annots_.find(bb_->instructions[k].offset);
         if (it != annots_.end() && (it->second.drop || (mn == "Add" && it->second.lastArg))) return true;
@@ -838,7 +839,7 @@ private:
 
         for (size_t at = 0; at < bb.instructions.size(); ++at) {
             const Instruction& instr = bb.instructions[at];
-            const std::string& mn = instr.mnemonic;
+            std::string_view mn = instr.mnemonic;
             const auto& ops = instr.operands;
             const std::string builtin = calledBuiltin(instr, format_);
             const FrameArgs args = frameArgs(instr);
@@ -904,7 +905,7 @@ private:
     // `[a, b]`: the next element of an array being built.
     bool elementStore(size_t at) {
         const Instruction& instr = bb_->instructions[at];
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         const auto& ops = instr.operands;
         std::optional<uint32_t> index;
         if (ops.size() < 3) return false;
@@ -928,7 +929,7 @@ private:
 
     // Stores that leave `{...o}` a faithful copy of a plain object literal.
     bool propertyStore(const Instruction& instr) const {
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         const auto& ops = instr.operands;
         if (ops.size() < 3) return false;
         if (startsWith(mn, "PutNewOwn")) return !startsWith(mn, "PutNewOwnNE");

@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -289,7 +290,7 @@ private:
         for (size_t steps = 0; steps < nodes_.size(); steps++) {
             const Node& n = nodes_[b];
             for (const Instruction* i : n.ins) {
-                const std::string& m = i->mnemonic;
+                std::string_view m = i->mnemonic;
                 if (m == "Ret") return holds.count(i->operands.at(0).u32) != 0;
                 if (m == "CompleteGenerator" || m == "Jmp" || m == "JmpLong") continue;
                 if (m == "IteratorClose" && i->operands.size() >= 2 && !i->operands[1].u32) {
@@ -473,7 +474,7 @@ private:
 
     // No effect and no exception: may run before or after the iterator is touched.
     static bool isPure(const Instruction& i) {
-        const std::string& m = i.mnemonic;
+        std::string_view m = i.mnemonic;
         return m.rfind("Mov", 0) == 0 || m.rfind("LoadConst", 0) == 0 || m.rfind("LoadParam", 0) == 0 ||
                m == "NewArray" || m == "NewObject" || m == "CreateEnvironment" || m == "GetEnvironment" ||
                m == "GetParentEnvironment" || m == "GetGlobalObject" || m == "Ret" || m == "CompleteGenerator" ||
@@ -820,7 +821,7 @@ private:
             for (const Instruction* in : n.ins) {
                 const auto w = writtenRegisters(*in);
                 // An environment is never written as a register.
-                const std::string& mn = in->mnemonic;
+                std::string_view mn = in->mnemonic;
                 const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
                                  : createsFunction(mn) ? capturedEnvOperand(mn) : SIZE_MAX;
                 const bool onlyEnv = createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment";
@@ -1051,7 +1052,7 @@ private:
     // inside a try it is not covered by.
     static bool cannotThrow(const Node& n) {
         return std::all_of(n.ins.begin(), n.ins.end(), [](const Instruction* i) {
-            const std::string& m = i->mnemonic;
+            std::string_view m = i->mnemonic;
             return m == "Ret" || m.rfind("Mov", 0) == 0 || m.rfind("LoadConst", 0) == 0 ||
                    m.rfind("LoadFromEnvironment", 0) == 0 || m.rfind("LoadParam", 0) == 0 ||
                    m == "CompleteGenerator";

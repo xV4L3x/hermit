@@ -12,47 +12,48 @@
 // Pick the one that matches the pass; they are NOT interchangeable.
 
 #include <string>
+#include <string_view>
 
 namespace hbc {
 
-inline bool isMove(const std::string& mn) { return mn == "Mov" || mn == "MovLong"; }
+inline bool isMove(std::string_view mn) { return mn == "Mov" || mn == "MovLong"; }
 
-inline bool isPlainClosure(const std::string& mn) {
+inline bool isPlainClosure(std::string_view mn) {
     return mn == "CreateClosure" || mn == "CreateClosureLongIndex";
 }
 
-inline bool isClosureCreation(const std::string& mn) {
+inline bool isClosureCreation(std::string_view mn) {
     return isPlainClosure(mn) ||
            mn == "CreateGeneratorClosure" || mn == "CreateGeneratorClosureLongIndex" ||
            mn == "CreateAsyncClosure" || mn == "CreateAsyncClosureLongIndex";
 }
 
-inline bool isClosureOrGenerator(const std::string& mn) {
+inline bool isClosureOrGenerator(std::string_view mn) {
     return isClosureCreation(mn) ||
            mn == "CreateGenerator" || mn == "CreateGeneratorLongIndex";
 }
 
 // `class` (v98+): makes the constructor and its `.prototype`, in two registers.
-inline bool isClassCreation(const std::string& mn) {
+inline bool isClassCreation(std::string_view mn) {
     return mn == "CreateBaseClass" || mn == "CreateBaseClassLongIndex" ||
            mn == "CreateDerivedClass" || mn == "CreateDerivedClassLongIndex";
 }
 
 // Anything that makes a function object, and which operands of it are the function
 // and the environment it captures.
-inline bool createsFunction(const std::string& mn) {
+inline bool createsFunction(std::string_view mn) {
     return isClosureOrGenerator(mn) || isClassCreation(mn);
 }
-inline size_t createdFunctionOperand(const std::string& mn) {
+inline size_t createdFunctionOperand(std::string_view mn) {
     return !isClassCreation(mn) ? 2 : mn.rfind("CreateBase", 0) == 0 ? 3 : 4;
 }
-inline size_t capturedEnvOperand(const std::string& mn) { return isClassCreation(mn) ? 2 : 1; }
+inline size_t capturedEnvOperand(std::string_view mn) { return isClassCreation(mn) ? 2 : 1; }
 
-inline bool isEnvLoad(const std::string& mn) {
+inline bool isEnvLoad(std::string_view mn) {
     return mn == "LoadFromEnvironment" || mn == "LoadFromEnvironmentL";
 }
 
-inline bool isEnvStore(const std::string& mn) {
+inline bool isEnvStore(std::string_view mn) {
     return mn == "StoreToEnvironment" || mn == "StoreToEnvironmentL" ||
            mn == "StoreNPToEnvironment" || mn == "StoreNPToEnvironmentL";
 }
@@ -60,22 +61,22 @@ inline bool isEnvStore(const std::string& mn) {
 // Jumps (Jmp*, J<compare>*) and SwitchImm have no line of their own: the
 // if/while/try structure already expresses them. Every HBC jump mnemonic
 // starts with 'J'.
-inline bool isBranchMnemonic(const std::string& mn) {
+inline bool isBranchMnemonic(std::string_view mn) {
     return !mn.empty() && mn[0] == 'J';
 }
 
 // Switches with a table after the bytecode. UIntSwitchImm (v98+) is SwitchImm
 // under another name; the table of StringSwitchImm (v98+) also holds the labels.
-inline bool isTableSwitch(const std::string& mn) {
+inline bool isTableSwitch(std::string_view mn) {
     return mn == "SwitchImm" || mn == "UIntSwitchImm" || mn == "StringSwitchImm";
 }
 
-inline bool createsEnvironment(const std::string& mn) {
+inline bool createsEnvironment(std::string_view mn) {
     return mn == "CreateEnvironment" || mn == "CreateInnerEnvironment" ||
            mn == "CreateFunctionEnvironment" || mn == "CreateTopLevelEnvironment";
 }
 
-inline bool isGetById(const std::string& mn) {
+inline bool isGetById(std::string_view mn) {
     return mn == "GetById" || mn == "GetByIdShort" || mn == "GetByIdLong" ||
            mn == "TryGetById" || mn == "TryGetByIdLong";
 }
@@ -104,7 +105,7 @@ struct CallArgInfo {
     uint32_t fixedArgs     = 0;   // numArgsIncludingThis
 };
 
-inline CallArgInfo callArgInfo(const std::string& mn) {
+inline CallArgInfo callArgInfo(std::string_view mn) {
     if (mn == "Call1") return {true, 1};
     if (mn == "Call2") return {true, 2};
     if (mn == "Call3") return {true, 3};
@@ -116,7 +117,7 @@ inline CallArgInfo callArgInfo(const std::string& mn) {
 // arguments in registers counted from the top of the frame, so those registers are
 // only right for the frameSize the function was compiled with. (CallRequire, v98+,
 // has its argument in the instruction.)
-inline bool readsArgsFromFrameTop(const std::string& mn) {
+inline bool readsArgsFromFrameTop(std::string_view mn) {
     return mn == "Call" || mn == "CallLong" || mn == "Construct" || mn == "ConstructLong" ||
            mn == "CallDirect" || mn == "CallDirectLongIndex" ||
            mn == "CallBuiltin" || mn == "CallBuiltinLong" ||

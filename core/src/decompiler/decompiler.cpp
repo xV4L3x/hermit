@@ -21,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -285,7 +286,7 @@ std::string mentionedRegisters(const std::vector<Instruction>& instrs,
                              const std::vector<std::string>& regNames, int64_t thisReg) {
     std::set<uint32_t> regs;
     for (const auto& instr : instrs) {
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         if (createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment") continue;
         const size_t env = isEnvStore(mn) ? 0 : isEnvLoad(mn) ? 1
                          : createsFunction(mn) ? capturedEnvOperand(mn) : SIZE_MAX;
@@ -318,7 +319,7 @@ std::set<uint32_t> scopesInLoops(const CFGData& cfg) {
 // Whether an arrow function would find another `this`, `arguments` or `new.target`.
 bool usesOwnThis(const std::vector<Instruction>& instrs) {
     return std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
-        const std::string& mn = i.mnemonic;
+        std::string_view mn = i.mnemonic;
         return loadedParam(i) == std::optional<uint32_t>(0) || mn.rfind("LoadThis", 0) == 0 ||
                mn.find("Arguments") != std::string::npos || mn == "GetNewTarget" ||
                (isClosureOrGenerator(mn) && !isClosureCreation(mn));  // passes both on
@@ -432,7 +433,7 @@ std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionI
         Contents c;
         if (f >= funcs.size() || !funcs[f].exceptionHandlers.empty()) return std::nullopt;
         for (const auto& i : self.disasm(f)) {
-            const std::string& mn = i.mnemonic;
+            std::string_view mn = i.mnemonic;
             if (isClosureOrGenerator(mn) && i.operands.size() >= 3) {
                 const uint32_t made = i.operands[2].u32;
                 const bool isBody = !isClosureCreation(mn);
@@ -650,7 +651,7 @@ void annotateValues(const FunctionCode& code, ValueNames& names, Annotations& an
         for (size_t k = 0; k < iv.operands.size(); ++k)
             if (iv.operands[k] && !(k == 0 && writesOp0))
                 an.operandNames[k] = names.inPlaceOf(*iv.operands[k]);
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         if ((isAccessorDefinition(mn) || mn == "ToPropertyKey") && iv.operands.size() >= 2 &&
             iv.operands[1] && iv.operands[1]->kind == K::String &&
             !inexact(iv.operands[1]->name))

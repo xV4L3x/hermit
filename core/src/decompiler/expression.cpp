@@ -12,6 +12,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -926,9 +927,9 @@ NodePtr emitInstruction(const Instruction& instr, const DecompileContext& ctx) {
 
 NodePtr condition(const Instruction& instr, const DecompileContext& ctx) {
     const auto& op = instr.operands;
-    const std::string& mn = instr.mnemonic;
+    std::string_view mn = instr.mnemonic;
     auto reg = [&](size_t i) { return js::reg(op[i].u32, regName(ctx, op[i].u32)); };
-    auto unknown = [&] { return js::raw("/* " + mn + " */true"); };
+    auto unknown = [&] { return js::raw("/* " + std::string(mn) + " */true"); };
 
     if (op.size() < 2) return unknown();
 
@@ -944,7 +945,7 @@ NodePtr condition(const Instruction& instr, const DecompileContext& ctx) {
     if (mn == "JmpTypeOfIs") return js::typeIs(reg(1), op[2].u32);
 
     // The "Long" variants (Addr32 target) have the same semantics.
-    std::string base = mn;
+    std::string base(mn);
     if (base.size() > 4 && base.compare(base.size() - 4, 4, "Long") == 0)
         base = base.substr(0, base.size() - 4);
 

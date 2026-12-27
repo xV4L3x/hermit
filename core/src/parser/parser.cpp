@@ -19,6 +19,7 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #include "parser/section_layout.h"
 #include "parser/string_table.h"
@@ -414,7 +415,7 @@ const std::vector<ResolvedCall>& HBCFile::resolved_calls(uint32_t functionIndex)
     std::vector<ResolvedCall> out;
     const size_t n = functions().size();
     for (const auto& instr : disasm(functionIndex)) {
-        const std::string& mn = instr.mnemonic;
+        std::string_view mn = instr.mnemonic;
         const bool isConstruct = mn.rfind("Construct", 0) == 0;
         if (!(mn.rfind("Call", 0) == 0 || isConstruct) || mn.rfind("CallBuiltin", 0) == 0 ||
             mn.rfind("CallDirect", 0) == 0)

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -39,7 +40,7 @@ void annotateObjectLiterals(const HBCFile& self, const CFGData& cfg,
 
 // Defines an accessor: object, key, getter or undefined, setter or undefined,
 // enumerable flag.
-bool isAccessorDefinition(const std::string& mnemonic);
+bool isAccessorDefinition(std::string_view mnemonic);
 
 // HermesBuiltin.copyRestArgs(from): an array of the caller's arguments starting
 // at the 0-based index `from`, `this` excluded.

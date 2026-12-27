@@ -21,6 +21,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hbc {
@@ -30,7 +31,7 @@ inline bool isRegisterOperand(const Operand& op) {
 }
 
 // Instructions whose first register operand is read, not written.
-inline bool firstRegisterIsRead(const std::string& mn) {
+inline bool firstRegisterIsRead(std::string_view mn) {
     return mn.rfind("Put", 0) == 0 || mn.rfind("TryPut", 0) == 0 ||
            mn.rfind("DefineOwn", 0) == 0 || mn == "UIntSwitchImm" || mn == "StringSwitchImm" ||
            mn.rfind("Store", 0) == 0 || mn.rfind("J", 0) == 0 ||
@@ -57,7 +58,7 @@ private:
 inline WrittenRegisters writtenRegisters(const Instruction& instr) {
     WrittenRegisters out;
     const auto& ops = instr.operands;
-    const std::string& mn = instr.mnemonic;
+    std::string_view mn = instr.mnemonic;
     auto add = [&](size_t i) {
         if (i < ops.size() && isRegisterOperand(ops[i])) out.push_back(ops[i].u32);
     };

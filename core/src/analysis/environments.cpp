@@ -27,6 +27,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string_view>
 
 namespace hbc {
 
@@ -89,7 +90,7 @@ bool joinEnv(EnvState& into, const EnvState& from) {
     return changed;
 }
 
-bool isRelevant(const std::string& mn) {
+bool isRelevant(std::string_view mn) {
     return createsFunction(mn) || isEnvLoad(mn) || isEnvStore(mn) ||
            createsEnvironment(mn) || mn == "GetEnvironment" || mn == "GetParentEnvironment" ||
            mn == "GetClosureEnvironment";
@@ -106,7 +107,7 @@ std::optional<size_t> parentOperand(const Instruction& instr) {
 
 void applyEnv(const Instruction& instr, EnvState& st) {
     const auto& ops = instr.operands;
-    const std::string& mn = instr.mnemonic;
+    std::string_view mn = instr.mnemonic;
     std::optional<EnvRef> v;
     if (createsEnvironment(mn)) {
         v = EnvRef{EnvRef::Kind::Own, instr.offset};
