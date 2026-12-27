@@ -471,7 +471,7 @@ def js_to_ansi_rows(code: str) -> list[str]:
     return rows
 
 
-def decompiled_function_rows(hbc, func, nested: bool = False) -> list[str]:
+def decompiled_function_rows(hbc, func, nested: bool = False, clean: bool = False) -> list[str]:
     """`decompile` view of one function: the preserved source under an alert
     when the function carries it ("show source"), otherwise the decompiled body
     without decompile()'s `//` banner. A decompiler failure becomes a red row."""
@@ -479,7 +479,8 @@ def decompiled_function_rows(hbc, func, nested: bool = False) -> list[str]:
         return (["\x1b[1;33mORIGINAL SOURCE - NOT decompiled\x1b[0m"]
                 + js_to_ansi_rows(func.preservedSource))
     try:
-        code = hbc.decompile(func.index, nested=True) if nested else hbc.decompile(func.index)
+        options = {name: True for name, on in (("nested", nested), ("clean", clean)) if on}
+        code = hbc.decompile(func.index, **options)
     except Exception as exc:
         return [f"\x1b[31mdecompile failed:\x1b[0m {exc}"]
     lines = code.split("\n")

@@ -20,17 +20,34 @@ bytecode**. Readability comes second, and is still limited.
 In the REPL:
 
 ```
-decompile func:<N|name> [--nested]
-decompile module:<id>
-decompile all [--output=<dir>]
+decompile func:<N|name> [--nested] [--clean]
+decompile module:<id> [--clean]
+decompile all [--output=<dir>] [--clean]
 ```
 
-In Python: `HBCFile.decompile(func_index, nested=False)`.
+In Python: `HBCFile.decompile(func_index, nested=False, clean=False)`.
 
 | Mode | Inner functions | Variables | Use |
 |---|---|---|---|
 | default | named, not shown | not declared | reading one function |
 | nested | written in place | registers and captured variables declared | running the code, or reading a function with its closures |
+
+Both show one line per instruction, which is what to read when patching. The clean
+view, in either mode, writes constants and copies of a register in the place where
+they are used, and leaves out the assignments that nothing reads any more:
+
+```js
+r3 = param_1;             // default
+param_0 = 3;
+if (r3 > param_0) {
+
+r3 = param_1;             // clean
+param_0 = 3;
+if (param_1 > 3) {
+```
+
+It works on straight-line code only. The two assignments above are still there
+because the code after the test could read them: nothing looks beyond the block yet.
 
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the
@@ -161,7 +178,11 @@ the functions that Babel makes of a class, and that is what hermit shows.
    indentation. With `--nested`, a function inside another one is part of the tree of
    the outer one, and a captured variable is a node that says which variable it is.
    Before printing, `decompiler/loop_scopes.cpp` finds where to declare the variables
-   that are new at each turn of a loop.
+   that are new at each turn of a loop. The clean view is one more pass over the
+   tree of each function (`decompiler/cleanup.cpp`). An assignment inside a `try` always
+   stays, since the `catch` may read the register, and in sloppy functions that use
+   `arguments` the parameters are not moved: in JavaScript the two are tied, in Hermes
+   they are not.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.
@@ -216,6 +237,9 @@ the Hermes VM of that version. Results, and the order of side effects, must matc
 | `tests/integration/decompiler/test_language.py` | one small program per construct of the language |
 | `tests/integration/decompiler/test_decompiled_semantics.py` | the hard cases: iterators that throw, `return` out of loops, accessors that log, classes |
 | `tests/fuzz/decompiler_fuzz.py` | random programs; not part of the pytest suite |
+| `tests/unit/decompiler/test_cleanup.cpp` | the clean view, on small trees made by hand |
+
+The samples of `test_decompiled_semantics.py` and the fuzzer run the clean view too.
 
 `UNSUPPORTED` in `test_language.py` lists what doesn't work yet. Those tests are
 expected to fail, and one that starts to pass must be taken off the list.

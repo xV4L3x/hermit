@@ -6,6 +6,9 @@ The release workflow publishes the section of the version being released.
 
 ### Decompiler
 
+- `decompile --clean`, and `decompile(..., clean=True)` in Python: constants and copies
+  are written where they are used, instead of one line per instruction. For now only
+  within straight-line code. The default output is the same as before.
 - HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable
   whose name begins with `return`, `break` or `continue`, such as `returnCode`: the
   code of both branches ran. Such names come from the debug info.

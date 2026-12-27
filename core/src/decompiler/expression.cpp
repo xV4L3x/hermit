@@ -784,10 +784,10 @@ std::optional<Statements> Writer::iteration() const {
     // for-in, when the loop itself could not be rebuilt (see Structurer::findForIn).
     if (mn_ == "GetPNameList" && op_.size() >= 4)
         return statements(store(reg(0), js::conditional(js::binary(reg(1), "==", js::literal("null")), js::undefined(), js::array({}))),
-                          js::raw("for (%1 in %2) %3.push(%1);", js::list(plain(op_[2].u32), reg(1), reg(0))));
+                          js::node(js::Kind::Raw, "for (%1 in %2) %3.push(%1);", js::list(plain(op_[2].u32), reg(1), reg(0)), 1));
     if (mn_ == "GetNextPName" && op_.size() >= 5)
-        return statements(js::raw("do { %1 = %2?.shift(); } while (%1 !== undefined && !(%1 in Object(%3)));",
-                                  js::list(reg(0), reg(1), reg(2))));
+        return statements(js::node(js::Kind::Raw, "do { %1 = %2?.shift(); } while (%1 !== undefined && !(%1 in Object(%3)));",
+                                   js::list(reg(0), reg(1), reg(2)), 1));
     // The iterator protocol, spelled out where no for-of was found (see
     // Structurer::findForOf), e.g. in array destructuring. `undefined` in the
     // iterator register means "done", as in the VM. The register that holds the

@@ -380,9 +380,11 @@ NodePtr negate(NodePtr c) {
     return unary("!", paren(std::move(c)));
 }
 
-bool leaves(const Lines& lines) {
-    if (lines.empty() || lines.back()->kind != Kind::Line) return false;
-    switch (lines.back()->kids.back()->kind) {
+bool leaves(const Lines& lines) { return !lines.empty() && endsFlow(*lines.back()); }
+
+bool endsFlow(const Node& line) {
+    if (line.kind != Kind::Line || line.kids.empty()) return false;
+    switch (line.kids.back()->kind) {
         case Kind::Return: case Kind::Throw: case Kind::Break: case Kind::Continue: return true;
         default: return false;
     }

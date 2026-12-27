@@ -1,0 +1,29 @@
+// Private header: the clean view, which moves values to where they are used.
+#pragma once
+
+#include "decompiler/ast.h"
+
+#include <string>
+#include <vector>
+
+namespace hbc {
+
+// What cleanUp() has to know about the function.
+struct CleanupFacts {
+    const std::vector<std::string>& regNames;    // see DecompileContext
+    const std::vector<std::string>& paramNames;
+    bool isStrict;            // else `arguments` follows assignments to the parameters, and back
+    bool derivedConstructor;  // `this` can't be read before super()
+};
+
+// Writes constants and copies of a register in place of the registers that hold them,
+// and removes the assignments this leaves without a use. Only within straight-line
+// code: what holds at the end of one block is not carried into the next, and an
+// assignment stays if code outside its block could need it. Functions inside this one
+// are left alone: their registers are other variables.
+void cleanUp(js::Lines& code, const CleanupFacts& facts);
+
+// `r0, r1, ...`: the registers that `code` mentions, without the functions inside it.
+std::string registersIn(const js::Lines& code);
+
+} // namespace hbc

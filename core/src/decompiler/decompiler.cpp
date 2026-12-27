@@ -2,6 +2,7 @@
 // structurer and the expression emitter. Uses only HBCFile's public API.
 
 #include "decompiler/decompiler.h"
+#include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
 #include "decompiler/local_facts.h"
 #include "decompiler/loop_scopes.h"
@@ -477,21 +478,22 @@ std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionI
 // `creationVisible`: false for a function that no code can see, only its calls.
 // `lowered`: `functionIndex` is the body of this generator or async function.
 // `heritage`: it is the constructor of this class.
+// `clean`: see cleanUp(); also for the functions inside it.
 // Returns an expression for an inner function, else a Block with the whole output;
 // nullptr if it can't be written as one function.
-NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest, bool clean,
                               bool creationVisible = true, const LoweredParts* lowered = nullptr,
                               const Heritage* heritage = nullptr);
 
 } // namespace
 
-std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
+std::string HBCFile::decompile(uint32_t functionIndex, bool nested, bool clean) const {
     NodePtr code;
     if (nested) {
         NestedScopes scopes(*this, functionIndex);
-        code = decompileFunction(*this, functionIndex, &scopes);
+        code = decompileFunction(*this, functionIndex, &scopes, clean);
     } else {
-        code = decompileFunction(*this, functionIndex, nullptr);
+        code = decompileFunction(*this, functionIndex, nullptr, clean);
     }
     return js::printLines(code->kids, 0);
 }
@@ -773,7 +775,7 @@ ParameterList parameterList(const std::vector<std::string>& names, uint32_t coun
     return list;
 }
 
-NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest, bool clean,
                           bool creationVisible, const LoweredParts* lowered, const Heritage* heritage) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
@@ -786,7 +788,7 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
     if (!lowered)
         if (const auto parts = loweredParts(self, functionIndex);
             parts && !(funcs[functionIndex].hasPreservedSource && !funcs[functionIndex].sourceIsHidden && !isInner)) {
-            NodePtr code = decompileFunction(self, parts->body, nest, creationVisible, &*parts);
+            NodePtr code = decompileFunction(self, parts->body, nest, clean, creationVisible, &*parts);
             // Not if something does read a variable of the functions left out.
             if (code &&
                 (!nest || (nest->declaredBy(parts->function).empty() && nest->declaredBy(parts->shell).empty())))
@@ -884,7 +886,7 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
             if (at.mnemonic.rfind("CreateDerivedClass", 0) == 0)
                 heritage = {at.operands[3].u32, regName(ctx, at.operands[3].u32)};
             const bool isClass = isClassCreation(at.mnemonic);
-            NodePtr made = decompileFunction(self, child, nest, isClass || isClosureCreation(at.mnemonic), nullptr,
+            NodePtr made = decompileFunction(self, child, nest, clean, isClass || isClosureCreation(at.mnemonic), nullptr,
                                              isClass ? &heritage : nullptr);
             nest->standsFor.resize(outside);
             return made;
@@ -932,6 +934,8 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
     }
     if (lowered && resumedWithFlag) return nullptr;
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
+    if (clean && !isUnstructured(code, false))
+        cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
 
     const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
     const auto [params, simpleParams] =
@@ -952,7 +956,7 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
         }
         declared = nest->declaredBy(functionIndex) + lastScopes;
         if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
-        const std::string registers = mentionedRegisters(instrs, regNames, thisReg);
+        const std::string registers = clean ? registersIn(code) : mentionedRegisters(instrs, regNames, thisReg);
         if (!registers.empty()) body.push_back(js::line(js::node(js::Kind::Var, registers)));
         if (sharedScope)
             body.push_back(js::note("note: a captured scope is created once per iteration, shown here as shared"));

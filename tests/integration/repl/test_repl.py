@@ -242,6 +242,15 @@ def test_decompile_bad_usage_prints_message():
     r._dispatch("decompile")
 
 
+def test_decompile_all_clean(tmp_path):
+    r = _repl()
+    r._dispatch(f"decompile all --clean --output={tmp_path}")
+    hbc = r.project.hbc
+    written = {p.name.split("_")[1]: p.read_text() for p in tmp_path.iterdir()}
+    assert written == {str(f.index): hbc.decompile(f.index, clean=True) for f in hbc.functions()}
+    assert any(written[str(f.index)] != hbc.decompile(f.index) for f in hbc.functions())
+
+
 def test_decompile_all_writes_files(tmp_path):
     r = _repl()
     out_dir = tmp_path / "decompiled"

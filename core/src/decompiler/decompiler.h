@@ -148,7 +148,7 @@ js::Lines structureCFG(
     BodyKind                                  kind = {},
     bool*                                     resumedWithFlag = nullptr);
 
-// Whether some function in `code`, also an inner one, was dumped that way.
-bool isUnstructured(const js::Lines& code);
+// Whether the function in `code` was dumped that way, or one inside it if `inner`.
+bool isUnstructured(const js::Lines& code, bool inner = true);
 
 } // namespace hbc

@@ -8,12 +8,13 @@ from cli import modules_view
 
 class DecompileCommand:
     def cmd_decompile(self, args: list[str]) -> None:
-        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place)"""
+        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]; all take --clean  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place; --clean: constants and copies written where they are used)"""
         proj = self._require_project()
         if not args:
             self.console.print("Usage: decompile func:<N|name> [--nested]  |  decompile module:<id>  |  "
-                               "decompile all [--output=<dir>]")
+                               "decompile all [--output=<dir>]  (each also with --clean)")
             return
+        clean = "--clean" in args[1:]
 
         if args[0] == "all":
             output_dir = next(
@@ -27,7 +28,7 @@ class DecompileCommand:
             written = 0
             for f in funcs:
                 try:
-                    code = proj.hbc.decompile(f.index)
+                    code = proj.hbc.decompile(f.index, clean=clean)
                 except Exception as exc:
                     self.console.print(f"[red]func {f.index} ({f.name}) failed:[/] {exc}")
                     continue
@@ -50,12 +51,12 @@ class DecompileCommand:
                 if rows:
                     rows.append("")
                 rows.append(modules_view.module_function_separator(all_funcs[idx], mod))
-                rows += display.decompiled_function_rows(proj.hbc, all_funcs[idx])
+                rows += display.decompiled_function_rows(proj.hbc, all_funcs[idx], clean=clean)
             title = f"decompile  module #{mod.module_id}  {len(indices)} functions"
             self._show_rows(rows, title, full_screen=True)
             return
 
         func  = self._resolve_func_arg(args[0])
-        rows  = display.decompiled_function_rows(proj.hbc, func, nested="--nested" in args[1:])
+        rows  = display.decompiled_function_rows(proj.hbc, func, nested="--nested" in args[1:], clean=clean)
         title = f"decompile  func:{func.index} ({func.name})"
         self._show_rows(rows, title, full_screen=True)

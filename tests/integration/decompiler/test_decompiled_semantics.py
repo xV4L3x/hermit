@@ -675,13 +675,13 @@ def _run_js(exe, code, calls, path):
     return r.stdout.splitlines()
 
 
-def _decompile(exe, source, opt, tmp_path, nested=False, flags=()):
+def _decompile(exe, source, opt, tmp_path, nested=False, flags=(), clean=False):
     src, hbc = tmp_path / "sample.js", tmp_path / "sample.hbc"
     src.write_text(source + "\nglobalThis.f = f;\n")
     subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(src)], check=True, timeout=60)
     f = _libhbc.HBCFile.open(str(hbc))
     index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
-    return f.decompile(index, nested=nested)
+    return f.decompile(index, nested=nested, clean=clean)
 
 
 def _check(version, opt, source, calls, tmp_path, nested=False, prelude="", flags=()):
@@ -691,6 +691,8 @@ def _check(version, opt, source, calls, tmp_path, nested=False, prelude="", flag
     expected = _run_js(exe, prelude + source, calls, tmp_path / "original.js")
     assert len(expected) == len(calls)
     assert _run_js(exe, prelude + code, calls, tmp_path / "decompiled.js") == expected, code
+    clean = _decompile(exe, source, opt, tmp_path, nested, flags, clean=True)
+    assert _run_js(exe, prelude + clean, calls, tmp_path / "clean.js") == expected, clean
     return code
 
 
@@ -797,13 +799,15 @@ def _run_both(version, opt, source, calls, tmp_path, flags, run_flags):
     js.write_text(source + "\nglobalThis.f = f;\n")
     subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
     f = _libhbc.HBCFile.open(str(hbc))
-    code = f.decompile(next(i for i, fn in enumerate(f.functions()) if fn.name == "f"), nested=True)
+    index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
+    code, clean = f.decompile(index, nested=True), f.decompile(index, nested=True, clean=True)
     out = []
-    for text, how in ((source, flags), (code, run_flags)):
+    for text, how in ((source, flags), (code, run_flags), (clean, run_flags)):
         js.write_text(text + f"\nglobalThis.f = f; print(JSON.stringify([{', '.join(calls)}]));")
         out.append(subprocess.run([exe, "-O0", *how, str(js)], capture_output=True, text=True, timeout=5).stdout)
     assert out[0]
-    return out, code
+    assert out[2] == out[1], clean
+    return out[:2], code
 
 
 # Functions made in a loop that keep the variables of their own turn.
@@ -1137,3 +1141,34 @@ def test_control_character_in_a_regexp(version, nested, tmp_path):
     source = "function f(a) { return /^\x01$/.test(a); }"
     assert "\x01" in source
     _check(version, "-O", source, ['"\\x01"', '"1"'], tmp_path, nested=nested)
+
+
+# What the clean view must not get wrong: values that change between the place where
+# a register gets them and the one where it is used.
+CLEAN_SAMPLES = {
+    "swapped": ("function f(a, b) { var t = a; a = b; b = t; return [a, b, t]; }", ["1, 2"]),
+    "changed_by_the_loop": (
+        "function f(n) { var last = 0, all = []; while (n > 0) { var old = last; last = n; n--; all.push(old, last); }"
+        " return all; }", ["0", "3"]),
+    "used_in_the_catch": (
+        "function f(g) { var at = 'start'; try { at = 'one'; g && g.x.y; at = 'two'; null.z; at = 'three'; }"
+        " catch (e) { return at; } return at; }", ["0", "{}", "{x: 1}"]),
+    "sloppy_arguments": (
+        "function f(a) { var before = a; arguments[0] = 'new'; var x = a; a = 'last'; return [before, arguments[0], a]; }",
+        ["1", ""]),
+    "constant_operands": (
+        "function f(a) { var n = -5, s = 'x-y', z = 0; return [a - n, -n, (7).toFixed(1), s.length, s[z], 2 ** n,"
+        " typeof s, a[s], [n][z], `${z}`, void z]; }", ["1", "{'x-y': 3}"]),
+    "conditional": ("function f(a) { var r = 1; if (a) r = 2; var s = r; r = 3; return [r, s]; }", ["0", "1"]),
+}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("sample", CLEAN_SAMPLES)
+@pytest.mark.parametrize("version", VERSIONS)
+def test_clean_view(version, sample, opt, nested, tmp_path):
+    source, calls = CLEAN_SAMPLES[sample]
+    if sample == "sloppy_arguments":  # Hermes never ties `arguments` to the parameters
+        source = source.replace("{", "{ 'use strict';", 1)
+    _check(version, opt, source, calls, tmp_path, nested=nested)

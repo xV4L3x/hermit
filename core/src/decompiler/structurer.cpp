@@ -1593,9 +1593,10 @@ private:
 
 } // namespace
 
-bool isUnstructured(const Lines& code) {
-    return std::any_of(code.begin(), code.end(), [](const NodePtr& n) {
-        return (n->kind == js::Kind::Note && n->number == UNSTRUCTURED) || isUnstructured(n->kids);
+bool isUnstructured(const Lines& code, bool inner) {
+    return std::any_of(code.begin(), code.end(), [&](const NodePtr& n) {
+        if (n->kind == js::Kind::Function && !inner) return false;
+        return (n->kind == js::Kind::Note && n->number == UNSTRUCTURED) || isUnstructured(n->kids, inner);
     });
 }
 

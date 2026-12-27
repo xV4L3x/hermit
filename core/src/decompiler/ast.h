@@ -42,7 +42,8 @@ enum class Kind : uint8_t {
     Paren,        // operand: parentheses kept where the printer would not need them
     Yield,        // operand; text: "yield " or "yield* "
     Raw,          // text: code with %1..%9 where the kids go, for what has no kind; %a..%i
-                  // where a kid is the whole of an expression, and needs no parentheses
+                  // where a kid is the whole of an expression, and needs no parentheses;
+                  // `number`: mask of the kids that are assigned
     // Statements. Raw is also one, printed without a semicolon.
     Expression,   // the expression
     Return,       // value, or nothing
@@ -163,6 +164,7 @@ NodePtr negate(NodePtr c);
 // Whether the code after `lines` is not reached from their end: the last one is a
 // `return`, `throw`, `break` or `continue`.
 bool leaves(const Lines& lines);
+bool endsFlow(const Node& line);  // the same, of one line
 
 // Whether `word` is anywhere in the code, comments and strings included.
 bool mentions(const Node& n, const std::string& word);

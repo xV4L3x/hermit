@@ -3,7 +3,8 @@
 
 Generates random JS functions, compiles them, decompiles the bytecode and runs
 both forms on the Hermes VM of that version: the results and the log of side
-effects must be equal. Not part of the pytest suite.
+effects must be equal. The decompiled code is run in its two views, by register and
+clean. Not part of the pytest suite.
 
     .venv/bin/python tests/fuzz/decompiler_fuzz.py                  # every version
     .venv/bin/python tests/fuzz/decompiler_fuzz.py -v 94 -n 2000 --seed 7
@@ -737,28 +738,32 @@ def fuzz_with(flags, version, opt, seed, indices):
                       + "\n".join(f"globalThis.t{i} = t{i};" for i in sources), encoding="utf-8")
         subprocess.run([exe, f"-{opt}", "-w", *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
         f = _libhbc.HBCFile.open(str(hbc))
-        decompiled = {}
+        decompiled, clean = {}, {}
         for n, function in enumerate(f.functions()):
             m = re.fullmatch(r"t(\d+)", function.name)
             if m and int(m[1]) not in decompiled:  # a generator's body has the same name
                 decompiled[int(m[1])] = f.decompile(n, nested=True)
+                clean[int(m[1])] = f.decompile(n, nested=True, clean=True)
         left_out = {i: why for i, code in decompiled.items() if (why := incomplete(code))}
         expected = run(exe, opt, {i: s for i, s in sources.items() if i not in left_out}, tmp / "original.js", flags)
         no_reference = [i for i, out in expected.items() if out.startswith("VM ")]
         for i in no_reference:
             del expected[i]
         # Always -O0: the optimizer of Hermes 94/95 miscompiles some decompiled code.
-        actual = run(exe, "O0", {i: decompiled[i] for i in expected if i in decompiled}, tmp / "decompiled.js",
-                     BLOCK_SCOPING if version >= 98 else [])
-    wrong = [(i, out, actual.get(i, "MISSING")) for i, out in sorted(expected.items()) if actual.get(i) != out]
+        wrong = {}  # by index: the clean view only if the other one is right
+        for view, codes in (("clean", clean), ("by register", decompiled)):
+            actual = run(exe, "O0", {i: codes[i] for i in expected if i in codes}, tmp / "decompiled.js",
+                         BLOCK_SCOPING if version >= 98 else [])
+            wrong |= {i: (i, out, actual.get(i, "MISSING"), view) for i, out in expected.items() if actual.get(i) != out}
+    wrong = [wrong[i] for i in sorted(wrong)]
     # How much runs before the stack ends depends on the size of the frames, which is
     # not the same (nor is it between -O and -O0 of the original).
-    overflow = [i for i, out, got in wrong if STACK_OVERFLOW in out and STACK_OVERFLOW in got]
+    overflow = [i for i, out, got, _ in wrong if STACK_OVERFLOW in out and STACK_OVERFLOW in got]
     wrong = [w for w in wrong if w[0] not in overflow]
     return {"version": version, "opt": opt, "equal": len(expected) - len(wrong) - len(overflow), "wrong": wrong,
             "overflow": len(overflow),
             "left_out": Counter(left_out.values()), "no_reference": len(no_reference),
-            "sources": sources, "decompiled": decompiled}
+            "sources": sources, "decompiled": decompiled, "clean": clean}
 
 
 def excerpt(a, b):
@@ -800,10 +805,11 @@ def main():
                 notes += f", {r['overflow']} not compared (stack overflow)"
             print(f"v{r['version']} -{r['opt']}: {r['equal']} equal, {len(r['wrong'])} WRONG{notes}", flush=True)
             failed |= bool(r["wrong"])
-            for i, expected, actual in r["wrong"][:5]:
-                print(f"   {name} --seed {seed} --index {i}\n{excerpt(expected, actual)}")
+            for i, expected, actual, view in r["wrong"][:5]:
+                print(f"   {name} --seed {seed} --index {i}  ({view})\n{excerpt(expected, actual)}")
             if args.index is not None:
-                print(r["sources"][args.index], r["decompiled"].get(args.index, "not found"), sep="\n\n")
+                print(r["sources"][args.index], r["decompiled"].get(args.index, "not found"),
+                      r["clean"].get(args.index, ""), sep="\n\n")
     return int(failed)
 
 
