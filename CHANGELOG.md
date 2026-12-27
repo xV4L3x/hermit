@@ -13,6 +13,8 @@ The release workflow publishes the section of the version being released.
 - HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable
   whose name begins with `return`, `break` or `continue`, such as `returnCode`: the
   code of both branches ran. Such names come from the debug info.
+- `decompile --nested` of a large bundle takes about half the time: for each function it
+  went through the captured variables of all the others.
 - A regular expression with the character U+0001 in it was written with a line break
   instead, which is not valid code.
 

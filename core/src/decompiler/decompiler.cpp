@@ -155,7 +155,9 @@ struct NestedScopes {
     // Name of a variable accessed by the function being written.
     std::string access(const EnvKey& env, uint32_t slot) {
         const EnvKey e = actual(env);
-        used.insert({e, slot});
+        const auto [it, isNew] = used.try_emplace(e);
+        it->second.insert(slot);
+        if (isNew && self.environment_holder(e)) held.insert(e);
         return name(e, slot);
     }
 
@@ -168,8 +170,10 @@ struct NestedScopes {
     std::vector<LoopVariable> variables(const EnvKey& env) {
         const std::string f = "f" + std::to_string(env.function) + "_";
         std::vector<LoopVariable> out;
-        for (auto it = used.lower_bound({env, 0}); it != used.end() && it->first == env; ++it) {
-            LoopVariable v{variable(env, it->second), name(env, it->second), ""};
+        const auto it = used.find(env);
+        if (it == used.end()) return out;
+        for (uint32_t slot : it->second) {
+            LoopVariable v{variable(env, slot), name(env, slot), ""};
             v.property = v.name;
             for (const std::string& prefix : {f + "env" + std::to_string(env.offset) + "_", f})
                 if (v.name.rfind(prefix, 0) == 0) { v.property = v.name.substr(prefix.size()); break; }
@@ -191,14 +195,17 @@ struct NestedScopes {
     }
 
     std::string declaredBy(uint32_t function) const {
+        // This runs for every function of the tree: only the environments that can be
+        // declared here are looked at.
+        std::set<EnvKey> envs;
+        auto add = [&](const EnvKey& env) {
+            if (!declaredInLoop.count(env) && declaringFunction(env) == function) envs.insert(env);
+        };
+        for (auto it = used.lower_bound({function, 0}); it != used.end() && it->first.function == function; ++it) add(it->first);
+        for (const auto& env : held) add(env);
         std::string out;
-        const EnvKey* last = nullptr;  // `used` is sorted by environment
-        bool here = false;
-        for (const auto& [env, slot] : used) {
-            if (!last || !(*last == env)) here = !declaredInLoop.count(env) && declaringFunction(env) == function;
-            last = &env;
-            if (here) out += (out.empty() ? "" : ", ") + name(env, slot);
-        }
+        for (const auto& env : envs)
+            for (uint32_t slot : used.at(env)) out += (out.empty() ? "" : ", ") + name(env, slot);
         return out;
     }
 
@@ -266,7 +273,8 @@ private:
 
     std::set<uint32_t> tree;
     std::set<std::pair<EnvKey, uint32_t>> slots;  // every slot the tree reads or writes
-    std::set<std::pair<EnvKey, uint32_t>> used;   // the ones written so far
+    std::map<EnvKey, std::set<uint32_t>> used;    // the ones written so far
+    std::set<EnvKey> held;                        // of these, the ones with an environment_holder()
     std::map<std::pair<EnvKey, uint32_t>, uint32_t> variableIds;
     std::map<std::string, uint32_t> uses;
     std::set<std::string> globalVars;  // written as `var` in the global function
