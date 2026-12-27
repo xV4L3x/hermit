@@ -1170,6 +1170,15 @@ CLEAN_SAMPLES = {
         "function f(g) { var at = 'start', n = 0; for (var i = 0; i < 4; i++) { try { at = 'a' + i; if (i === 1) g.x.y;"
         " try { at = 'b' + i; null.z; } catch (e) { at = 'c' + i; if (i === 2) throw e; at = 'd' + i; } }"
         " catch (e) { n += at.length; g = {x: at}; } } return [at, n, g]; }", ["0", "{}", "{x: 1}"]),
+    "constants_around_loops": (
+        "function f(n) { var k = 'k', step = 2, seen = [], x = n; do { if (x === 5) { x = 1; step = 3; continue; }"
+        " var y = x; x -= step; seen.push(k + y); if (x < -4) { k = 'end'; break; } } while (x > 0);"
+        " for (var p in {a: 1, b: 2}) { var q = p; p = k; seen.push(q, p, step); } return [seen, k, x, y]; }",
+        ["0", "5", "8", "-9"]),
+    "copies_in_a_switch": (
+        "function f(a, b) { var x = b, y = 'y'; switch (a) { case 0: x = 'zero'; case 1: y = x; b = 1; break;"
+        " case 2: return [x, y]; case 3: y = 3; default: x = y; } return [a, b, x, y]; }",
+        ["0, 9", "1, 9", "2, 9", "3, 9", "4, 9"]),
     "conditional": ("function f(a) { var r = 1; if (a) r = 2; var s = r; r = 3; return [r, s]; }", ["0", "1"]),
 }
 

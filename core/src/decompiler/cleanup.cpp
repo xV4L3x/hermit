@@ -3,8 +3,10 @@
 #include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -91,6 +93,11 @@ private:
                 visit(*n.kids[1], write, read);
                 return;
             case Kind::Postfix: target(*n.kids[0]); read(*n.kids[0]); return;
+            case Kind::For:
+                target(*n.kids[0]);
+                visit(*n.kids[1], write, read);
+                visit(*n.kids[2], write, read);
+                return;
             default:
                 for (size_t i = 0; i < n.kids.size(); i++) {
                     visit(*n.kids[i], write, read);
@@ -101,26 +108,67 @@ private:
 
     // ---- Forward: write each value where it is used --------------------------
 
+    //
+    // What each variable can be read as holds on every way to the code being looked at.
+    // Going into a block takes it along; after a statement with blocks, what they
+    // assign is forgotten, unless the end of the block is not reached.
+
+    using Value = std::shared_ptr<const Node>;
+    using Known = std::vector<std::pair<uint32_t, Value>>;
+
     void forgetAll() {
         for (uint32_t v : known_) { values_[v].reset(); copies_[v].clear(); }
         known_.clear();
     }
 
-    void remember(uint32_t v, const Node& value) {
-        values_[v] = js::clone(value);
+    void remember(uint32_t v, Value value) {
         known_.push_back(v);
-        if (const uint32_t source = variable(value); source != NONE) {
+        if (const uint32_t source = variable(*value); source != NONE) {
             copies_[source].push_back(v);
             known_.push_back(source);
         }
+        values_[v] = std::move(value);
     }
 
+    // `v` gets another value.
     void forget(uint32_t v) {
         if (v >= values_.size()) return;
+        assigned_.push_back(v);
         values_[v].reset();
         for (uint32_t c : copies_[v])
             if (values_[c] && variable(*values_[c]) == v) values_[c].reset();
         copies_[v].clear();
+    }
+
+    Known known() {
+        std::sort(known_.begin(), known_.end());
+        known_.erase(std::unique(known_.begin(), known_.end()), known_.end());
+        Known out;
+        for (uint32_t v : known_)
+            if (values_[v]) out.emplace_back(v, values_[v]);
+        return out;
+    }
+    void goBackTo(const Known& known) {
+        forgetAll();
+        for (const auto& [v, value] : known) remember(v, value);
+    }
+
+    // Forgets what was assigned while assigned_ went from one size to another.
+    void forgetAssigned(size_t from, size_t to) {
+        for (size_t i = from; i < to; i++) forget(uint32_t{assigned_[i]});
+    }
+    // Forgets what `n` assigns anywhere, for code that can run after some of it.
+    void forgetAssignedIn(const Node& n) {
+        visit(n, [&](const Node& t) { forget(variable(t)); forget(t.number); }, [](const Node&) {});
+        forgetParameters(n);
+    }
+    void forgetParameters(const Node& n) {
+        if (n.kind == Kind::Function || n.kind == Kind::Line) return;
+        if (n.kind == Kind::Try) forgetNamed(n.text);
+        for (const auto& k : n.kids) forgetParameters(*k);
+    }
+    void forgetNamed(const std::string& name) {
+        if (const auto it = ids_.find(name); it != ids_.end()) forget(it->second);
     }
 
     bool isConstant(const Node& n) const { return n.kind == Kind::Literal && n.text[0] != '/'; }  // not a regexp: a new object
@@ -208,7 +256,7 @@ private:
             const Node* value = to == NONE ? nullptr : s->kids[0]->kids[1].get();
             if (value && variable(*value) == to) continue;  // r1 = r1
             visit(*s, [&](const Node& n) { forget(variable(n)); forget(n.number); }, [](const Node&) {});
-            if (value && !explained && canStandFor(*value, to)) remember(to, *value);
+            if (value && !explained && canStandFor(*value, to)) remember(to, js::clone(*value));
             line.kids[kept++] = std::move(s);
         }
         line.kids.resize(kept);
@@ -216,26 +264,126 @@ private:
     }
 
     void forwardAll(Lines& lines) {
-        forgetAll();
         for (auto& n : lines) {
             if (n->kind == Kind::Line) forward(*n);
-            else if (n->kind != Kind::Note) enter(*n);
+            else if (n->kind != Kind::Note) enter(*n, NO_LABEL);
         }
-        forgetAll();
     }
 
-    void enter(Node& n) {
-        switch (n.kind) {
-            case Kind::Labeled: enter(*n.kids[0]); return;
-            case Kind::If:
-            case Kind::Switch: replace(n.kids[0]); break;
-            case Kind::For:    replace(n.kids[1]); break;
-            default: break;  // the test of a loop is evaluated at each turn
+    // Whether the code after `lines` can be reached from their end.
+    static bool fallsThrough(const Lines& lines) {
+        for (size_t i = lines.size(); i-- > 0;) {
+            const Node& n = *lines[i];
+            if (n.kind == Kind::Note) continue;
+            if (n.kind == Kind::If && n.kids.size() > 2) return fallsThrough(n.kids[1]->kids) || fallsThrough(n.kids[2]->kids);
+            return !js::endsFlow(n);
         }
-        if (n.kind == Kind::Block) { forwardAll(n.kids); return; }
-        for (auto& k : n.kids)
-            if (k->kind == Kind::Block || k->kind == Kind::Case) enter(*k);
-        forgetAll();
+        return true;
+    }
+
+    // Whether `n`, in the body of a loop, has a `continue` of that loop.
+    static bool continues(const Node& n, const std::string& label, bool inOtherLoop = false) {
+        if (n.kind == Kind::Function) return false;
+        if (n.kind == Kind::Continue) return n.text.empty() ? !inOtherLoop : n.text == label;
+        const bool isLoop = n.kind == Kind::While || n.kind == Kind::DoWhile || n.kind == Kind::For;
+        for (const auto& k : n.kids)
+            if (continues(*k, label, inOtherLoop || isLoop)) return true;
+        return false;
+    }
+
+    void enter(Node& n, const std::string& label) {
+        const size_t start = assigned_.size();
+        inside(n, label, start);
+        // Each variable once, or the list would double at each level.
+        const auto from = assigned_.begin() + static_cast<std::ptrdiff_t>(start);
+        std::sort(from, assigned_.end());
+        assigned_.erase(std::unique(from, assigned_.end()), assigned_.end());
+    }
+
+    void inside(Node& n, const std::string& label, size_t start) {
+        switch (n.kind) {
+            case Kind::Labeled: enter(*n.kids[0], n.text); return;
+            case Kind::Block: {
+                const Known before = known();
+                forwardAll(n.kids);
+                goBackTo(before);  // a `break` can come from anywhere in it
+                forgetAssigned(start, assigned_.size());
+                return;
+            }
+            case Kind::If: {
+                replace(n.kids[0]);
+                const Known before = known();
+                forwardAll(n.kids[1]->kids);
+                const size_t middle = assigned_.size();
+                goBackTo(before);
+                if (n.kids.size() > 2) forwardAll(n.kids[2]->kids);
+                const size_t end = assigned_.size();
+                goBackTo(before);
+                if (fallsThrough(n.kids[1]->kids)) forgetAssigned(start, middle);
+                if (n.kids.size() > 2 && fallsThrough(n.kids[2]->kids)) forgetAssigned(middle, end);
+                return;
+            }
+            // What no turn of a loop assigns is known in all of it, and after it.
+            case Kind::While: {
+                forgetAssignedIn(n);
+                replace(n.kids[0]);
+                const Known always = known();
+                forwardAll(n.kids[1]->kids);
+                goBackTo(always);
+                return;
+            }
+            case Kind::DoWhile: {
+                forgetAssignedIn(n);
+                const Known always = known();
+                Lines& body = n.kids[0]->kids;
+                forwardAll(body);
+                if (!fallsThrough(body) || continues(*n.kids[0], label)) goBackTo(always);
+                replace(n.kids[1]);
+                goBackTo(always);
+                return;
+            }
+            case Kind::For: {
+                replace(n.kids[1]);  // once, before the first turn
+                forgetAssignedIn(n);
+                const Known always = known();
+                forwardAll(n.kids[2]->kids);
+                goBackTo(always);
+                return;
+            }
+            case Kind::Try: {
+                const Known before = known();
+                forwardAll(n.kids[0]->kids);
+                const size_t middle = assigned_.size();
+                goBackTo(before);
+                forgetAssigned(start, middle);  // any part of it may have run
+                forgetNamed(n.text);
+                forwardAll(n.kids[1]->kids);
+                const size_t end = assigned_.size();
+                goBackTo(before);
+                const bool handled = fallsThrough(n.kids[1]->kids);
+                if (handled || fallsThrough(n.kids[0]->kids)) forgetAssigned(start, middle);
+                if (handled) forgetAssigned(middle, end);
+                return;
+            }
+            case Kind::Switch: {
+                replace(n.kids[0]);
+                const Known before = known();
+                size_t falling = start;  // from here on, assigned by the cases that lead to this one
+                for (size_t i = 1; i < n.kids.size(); i++) {
+                    goBackTo(before);
+                    const size_t end = assigned_.size();
+                    forgetAssigned(falling, end);
+                    Lines& body = n.kids[i]->kids.back()->kids;
+                    forwardAll(body);
+                    if (!fallsThrough(body)) falling = assigned_.size();
+                }
+                const size_t end = assigned_.size();
+                goBackTo(before);
+                forgetAssigned(start, end);
+                return;
+            }
+            default: throw std::logic_error("not a statement with blocks");
+        }
     }
 
     // ---- Backward: remove what nothing reads ---------------------------------
@@ -514,9 +662,10 @@ private:
     std::unordered_map<std::string, uint32_t> ids_;  // name -> variable; a register is its index
     uint32_t registers_ = 0;
     bool paramsAliased_ = false;
-    std::vector<NodePtr> values_;                    // what each variable can be read as
+    std::vector<Value> values_;                      // what each variable can be read as
     std::vector<std::vector<uint32_t>> copies_;      // the variables that may be read as this one
     std::vector<uint32_t> known_;                    // the ones that the two above have something for
+    std::vector<uint32_t> assigned_;                 // what forget() was called on, see enter()
     std::vector<Scope> scopes_;
     const Live* atCatch_ = nullptr;                  // for an exception, if anything here catches it
     std::unordered_map<const Node*, Live> atLoop_;

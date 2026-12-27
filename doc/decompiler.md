@@ -44,9 +44,9 @@ if (r3 > param_0) {
 if (param_1 > 3) {        // clean
 ```
 
-A value moves only within straight-line code: in the block after the test, a register
-set before it is still read by its name. Whether an assignment is needed is decided on
-the whole function. If its value does something, such as a call, that stays without
+A value also goes into branches and loops, as long as nothing on the way assigns the
+register, or the one it is a copy of. Whether an assignment is needed is decided on the
+whole function. If its value does something, such as a call, that stays without
 the assignment. A function that nothing uses is kept: it is code that would not be
 seen anywhere else.
 

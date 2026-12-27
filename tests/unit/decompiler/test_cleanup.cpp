@@ -44,7 +44,7 @@ TEST_CASE("clean view: a value is not used after its source changed", "[decompil
 TEST_CASE("clean view: what other blocks may need stays", "[decompiler]") {
     auto then = node(Kind::If, "", list(r(0), block(list(use(r(0))))));
     CHECK(clean(list(set(0, literal("1")), std::move(then), ret(r(0)))) ==
-          "r0 = 1;\nif (1) {\n  f(r0);\n}\nreturn r0;\n");
+          "if (1) {\n  f(1);\n}\nreturn 1;\n");
     auto loop = node(Kind::While, "", list(r(0), block(list(set(0, literal("0")))))) ;
     CHECK(clean(list(set(0, literal("1")), std::move(loop))) == "r0 = 1;\nwhile (r0) {\n  r0 = 0;\n}\n");
     // Any call can throw: the `catch` reads what was there before it.
@@ -132,4 +132,55 @@ TEST_CASE("clean view: exceptions", "[decompiler]") {
     auto caught = node(Kind::Name, "caught", {}, CAUGHT);
     CHECK(clean(list(node(Kind::Try, "caught", list(block(list(use(r(2)))), block(list(set(0, std::move(caught)))))))) ==
           "try {\n  f(r2);\n} catch (caught) {\n}\n");
+}
+
+TEST_CASE("clean view: values go into other blocks", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    auto when = [](Lines then) { return node(Kind::If, "", list(r(4), block(std::move(then)))); };
+    auto leave = [](Kind kind, const char* label = "") { return line(node(kind, label)); };
+
+    // After an `if` that assigns it, unless that branch does not come back.
+    CHECK(clean(list(set(0, literal("1")), when(list(set(0, g()))), ret(r(0)))) ==
+          "r0 = 1;\nif (r4) {\n  r0 = g();\n}\nreturn r0;\n");
+    CHECK(clean(list(set(0, literal("1")), when(list(set(0, g()), ret(r(0)))), ret(r(0)))) ==
+          "if (r4) {\n  r0 = g();\n  return r0;\n}\nreturn 1;\n");
+    // What a branch learns is not known after it; nor is a copy whose source it assigns.
+    CHECK(clean(list(set(0, g()), when(list(set(0, literal("1")), use(r(0)))), ret(r(0)))) ==
+          "r0 = g();\nif (r4) {\n  r0 = 1;\n  f(1);\n}\nreturn r0;\n");
+    CHECK(clean(list(set(0, r(1)), when(list(set(1, g()), use(r(1)))), ret(r(0)))) ==
+          "r0 = r1;\nif (r4) {\n  r1 = g();\n  f(r1);\n}\nreturn r0;\n");
+
+    // In a loop: only what no turn assigns, also in the test.
+    CHECK(clean(list(set(0, literal("1")), set(2, literal("2")),
+                     node(Kind::While, "", list(binary(r(0), "<", r(2)), block(list(use(r(0)), set(0, g()))))), ret(r(2)))) ==
+          "r0 = 1;\nwhile (r0 < 2) {\n  f(r0);\n  r0 = g();\n}\nreturn 2;\n");
+    CHECK(clean(list(set(1, literal("1")), node(Kind::For, "of", list(r(1), r(1), block(list(use(r(1)))))), ret(r(1)))) ==
+          "r1 = 1;\nfor (r1 of 1) {\n  f(r1);\n}\nreturn r1;\n");
+    // The test of a do-while follows the end of the body, or a `continue`.
+    auto repeat = [&](Lines first) {
+        first.push_back(set(0, literal("1")));
+        return node(Kind::DoWhile, "", list(block(std::move(first)), binary(r(2), "<", r(0))));
+    };
+    CHECK(clean(list(repeat(list(use(r(1)))))) == "do {\n  f(r1);\n} while (r2 < 1);\n");
+    CHECK(clean(list(repeat(list(when(list(set(0, g()), leave(Kind::Continue))))))) ==
+          "do {\n  if (r4) {\n    r0 = g();\n    continue;\n  }\n  r0 = 1;\n} while (r2 < r0);\n");
+
+    // A `break` brings along what was assigned before it.
+    CHECK(clean(list(set(0, literal("1")), node(Kind::Labeled, "L1", list(block(list(
+              when(list(set(0, g()), leave(Kind::Break, "L1"))), use(r(0)))))), ret(r(0)))) ==
+          "r0 = 1;\nL1: {\n  if (r4) {\n    r0 = g();\n    break L1;\n  }\n  f(1);\n}\nreturn r0;\n");
+
+    // The `catch` can start after any part of the `try`, and hides its parameter.
+    CHECK(clean(list(set(0, literal("1")), set(2, literal("2")), node(Kind::Try, "e", list(
+              block(list(use(r(0)), set(0, g()), use(r(0)))), block(list(ret(binary(r(0), "+", r(2)))))))  )) ==
+          "r0 = 1;\ntry {\n  f(1);\n  r0 = g();\n  f(r0);\n} catch (e) {\n  return r0 + 2;\n}\n");
+    CHECK(clean(list(set(0, literal("1")), node(Kind::Try, "r0", list(block(list(use(r(0)))), block(list(use(r(0)))))))) ==
+          "try {\n  f(1);\n} catch (r0) {\n  f(r0);\n}\n");
+
+    // A case can be reached from the one above.
+    auto oneCase = [](const char* value, Lines body) { return node(Kind::Case, "", list(literal(value), block(std::move(body)))); };
+    CHECK(clean(list(set(0, literal("1")), node(Kind::Switch, "", list(r(1),
+              oneCase("1", list(set(0, g()))), oneCase("2", list(use(r(0)), leave(Kind::Break))),
+              oneCase("3", list(use(r(0)))))))) ==
+          "r0 = 1;\nswitch (r1) {\n  case 1:\n    r0 = g();\n  case 2:\n    f(r0);\n    break;\n  case 3:\n    f(1);\n}\n");
 }
