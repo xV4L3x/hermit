@@ -36,6 +36,7 @@ VERSIONS = [94, 95, 96, 98, 99]
 OPTS = ["O", "O0"]
 BATCH = 50      # programs per VM run
 TIMEOUT = 20    # seconds per VM run
+STACK_OVERFLOW = "Maximum call stack size exceeded"
 
 # Shared by both forms. `tick` bounds every loop. Hermes words the error for a
 # value that isn't iterable in two ways, so J makes them equal before cutting.
@@ -750,7 +751,12 @@ def fuzz_with(flags, version, opt, seed, indices):
         actual = run(exe, "O0", {i: decompiled[i] for i in expected if i in decompiled}, tmp / "decompiled.js",
                      BLOCK_SCOPING if version >= 98 else [])
     wrong = [(i, out, actual.get(i, "MISSING")) for i, out in sorted(expected.items()) if actual.get(i) != out]
-    return {"version": version, "opt": opt, "equal": len(expected) - len(wrong), "wrong": wrong,
+    # How much runs before the stack ends depends on the size of the frames, which is
+    # not the same (nor is it between -O and -O0 of the original).
+    overflow = [i for i, out, got in wrong if STACK_OVERFLOW in out and STACK_OVERFLOW in got]
+    wrong = [w for w in wrong if w[0] not in overflow]
+    return {"version": version, "opt": opt, "equal": len(expected) - len(wrong) - len(overflow), "wrong": wrong,
+            "overflow": len(overflow),
             "left_out": Counter(left_out.values()), "no_reference": len(no_reference),
             "sources": sources, "decompiled": decompiled}
 
@@ -790,6 +796,8 @@ def main():
             notes = "".join(f", {n} not compared ({why})" for why, n in r["left_out"].most_common())
             if r["no_reference"]:
                 notes += f", {r['no_reference']} original not runnable"
+            if r["overflow"]:
+                notes += f", {r['overflow']} not compared (stack overflow)"
             print(f"v{r['version']} -{r['opt']}: {r['equal']} equal, {len(r['wrong'])} WRONG{notes}", flush=True)
             failed |= bool(r["wrong"])
             for i, expected, actual in r["wrong"][:5]:
