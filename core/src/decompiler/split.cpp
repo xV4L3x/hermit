@@ -9,11 +9,11 @@
 #include "decompiler/split.h"
 
 #include "decompiler/variables.h"
+#include "decompiler/walk.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <map>
-#include <stdexcept>
 #include <utility>
 
 namespace hbc {
@@ -40,7 +40,9 @@ void renameInComment(std::string& text, Rename rename) {
     text = std::move(out);
 }
 
-class Splitter {
+class Splitter : private Walk<Splitter> {
+    friend class Walk<Splitter>;
+
 public:
     explicit Splitter(const CleanupFacts& facts) : facts_(facts), variables_(facts) {}
 
@@ -96,9 +98,6 @@ private:
 
     // ---- Values --------------------------------------------------------------
 
-    // The number that each of these variables has; empty: this place is not reached.
-    using State = std::vector<uint32_t>;
-
     // A new number; `slot`: of the variable, NONE for a meeting of others.
     uint32_t created(uint32_t slot) {
         parent_.push_back(static_cast<uint32_t>(parent_.size()));
@@ -152,7 +151,7 @@ private:
         const uint32_t r = registerOf(n);
         if (const uint32_t s = slotOf(r); s != NONE) uses_.push_back({&n, now_[s], r});
     }
-    void write(Node& n) {
+    void assign(Node& n) {
         const uint32_t r = registerOf(n);
         const uint32_t s = slotOf(r);
         if (s == NONE) return;
@@ -161,7 +160,7 @@ private:
     }
 
     // Reads come before writes. `always`: false if it may stop before it writes.
-    void evaluate(Node& n, bool always = true) {
+    void evaluate(Node& n, bool always) {
         targets_.clear();
         bool both = false;  // something is read and written by the same node
         const size_t first = uses_.size();
@@ -174,7 +173,7 @@ private:
             const uint32_t s = slotOf(registerOf(*t));
             if (s == NONE) continue;
             const uint32_t before = now_[s];
-            write(*t);
+            assign(*t);
             if (!always) {
                 const uint32_t after = now_[s];
                 now_[s] = created(NONE);
@@ -189,53 +188,11 @@ private:
                 if (uses_[i].reg == uses_[k].reg) same(uses_[i].value, uses_[k].value);
     }
 
-    // ---- The ways through the code --------------------------------------------
-
-    struct Scope {
-        const std::string& label;
-        bool               isLoop, isPlain;  // plain: a block, which only a `break` with its label leaves
-        State              atBreak, atContinue;
-    };
-
-    void jump(const Node& n) {
-        const bool isBreak = n.kind == Kind::Break;
-        for (size_t i = scopes_.size(); i-- > 0;) {
-            Scope& s = scopes_[i];
-            if (n.text.empty() ? s.isPlain || !(isBreak || s.isLoop) : s.label != n.text) continue;
-            State& to = isBreak ? s.atBreak : s.atContinue;
-            to = meet(std::move(to), now_);
-            now_.clear();
-            return;
-        }
-        throw std::logic_error("jump out of the function");
-    }
-
-    void statement(Node& s) {
-        switch (s.kind) {
-            case Kind::Return:
-            case Kind::Throw: evaluate(s); now_.clear(); return;
-            case Kind::Break:
-            case Kind::Continue: jump(s); return;
-            case Kind::If: {  // on one line
-                evaluate(*s.kids[0]);
-                const State before = now_;
-                statement(*s.kids[1]);
-                State then = std::exchange(now_, before);
-                if (s.kids.size() > 2) statement(*s.kids[2]);
-                now_ = meet(std::move(now_), then);
-                return;
-            }
-            case Kind::Expression: evaluate(s); return;
-            default: evaluate(s, false);
-        }
-    }
+    // ---- The ways through the code: see Walk ----------------------------------
 
     void line(Node& n) {
         const size_t first = parent_.size();
-        for (auto& s : n.kids) {
-            if (now_.empty()) now_ = start_;
-            statement(*s);
-        }
+        Walk::line(n);
         // The steps of one instruction: a variable for each would only make it longer.
         if (std::count_if(assigned_.begin() + static_cast<std::ptrdiff_t>(first), assigned_.end(),
                           [](uint32_t s) { return s != NONE; }) < 2) return;
@@ -247,124 +204,36 @@ private:
         }
     }
 
-    void lines(Lines& all) {
-        for (auto& n : all) {
-            if (n->kind == Kind::Note) continue;
-            if (now_.empty()) now_ = start_;  // not reached: any value will do
-            if (n->kind == Kind::Line) line(*n);
-            else structured(*n, NO_LABEL);
-        }
-    }
-
     // The variables that a loop assigns can have at each turn what the turn before left.
-    using Turns = std::vector<std::pair<uint32_t, uint32_t>>;  // slot, value
-    Turns startLoop(Node& n) {
+    void enterLoop(Node& n) {
         std::vector<uint32_t> slots;
         auto add = [&](uint32_t v) { if (const uint32_t s = slotOf(v); s != NONE) slots.push_back(s); };
         visitRegisters(n, [&](const Node& t) { add(registerOf(t)); }, [](const Node&) {});
         addCatches(n, add);
         std::sort(slots.begin(), slots.end());
         slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
-        Turns out;
+        turns_.emplace_back();
         for (uint32_t s : slots) {
             const uint32_t m = created(NONE);
             comesFrom(m, now_[s]);
             now_[s] = m;
-            out.emplace_back(s, m);
-        }
-        return out;
-    }
-    void turn(const Turns& turns) {
-        if (now_.empty()) return;
-        for (const auto& [s, m] : turns) comesFrom(m, now_[s]);
-    }
-
-    Scope inScope(Lines& body, const std::string& label, bool isLoop, bool isPlain = false) {
-        scopes_.push_back({label, isLoop, isPlain, {}, {}});
-        lines(body);
-        Scope s = std::move(scopes_.back());
-        scopes_.pop_back();
-        return s;
-    }
-
-    static bool isForever(const Node& test) { return test.kind == Kind::Literal && test.text == "true"; }
-
-    void structured(Node& n, const std::string& label) {
-        switch (n.kind) {
-            case Kind::Labeled: structured(*n.kids[0], n.text); return;
-            case Kind::Block: {
-                const Scope s = inScope(n.kids, label, false, true);
-                now_ = meet(std::move(now_), s.atBreak);
-                return;
-            }
-            case Kind::If: {
-                evaluate(*n.kids[0]);
-                const State before = now_;
-                lines(n.kids[1]->kids);
-                State then = std::exchange(now_, before);
-                if (n.kids.size() > 2) lines(n.kids[2]->kids);
-                now_ = meet(std::move(now_), then);
-                return;
-            }
-            case Kind::While: {
-                const Turns turns = startLoop(n);
-                evaluate(*n.kids[0]);
-                State after = isForever(*n.kids[0]) ? State{} : now_;
-                const Scope s = inScope(n.kids[1]->kids, label, true);
-                now_ = meet(std::move(now_), s.atContinue);
-                turn(turns);
-                now_ = meet(std::move(after), s.atBreak);
-                return;
-            }
-            case Kind::DoWhile: {
-                const Turns turns = startLoop(n);
-                const Scope s = inScope(n.kids[0]->kids, label, true);
-                now_ = meet(std::move(now_), s.atContinue);
-                if (!now_.empty()) evaluate(*n.kids[1]);
-                else { now_ = start_; evaluate(*n.kids[1]); now_.clear(); }
-                turn(turns);
-                if (isForever(*n.kids[1])) now_.clear();
-                now_ = meet(std::move(now_), s.atBreak);
-                return;
-            }
-            case Kind::For: {
-                evaluate(*n.kids[1]);
-                const Turns turns = startLoop(n);
-                State after = now_;
-                write(*n.kids[0]);
-                const Scope s = inScope(n.kids[2]->kids, label, true);
-                now_ = meet(std::move(now_), s.atContinue);
-                turn(turns);
-                now_ = meet(std::move(after), s.atBreak);
-                return;
-            }
-            case Kind::Try: tryCatch(n); return;
-            case Kind::Switch: {
-                evaluate(*n.kids[0]);
-                const State before = now_;
-                now_.clear();
-                bool hasDefault = false;
-                scopes_.push_back({label, false, false, {}, {}});
-                for (size_t i = 1; i < n.kids.size(); i++) {
-                    now_ = meet(std::move(now_), before);
-                    lines(n.kids[i]->kids.back()->kids);
-                    hasDefault |= !n.kids[i]->text.empty();
-                }
-                if (!hasDefault) now_ = meet(std::move(now_), before);
-                now_ = meet(std::move(now_), scopes_.back().atBreak);
-                scopes_.pop_back();
-                return;
-            }
-            default: throw std::logic_error("not a statement with blocks");
+            turns_.back().emplace_back(s, m);
         }
     }
+    void turn() {
+        for (const auto& [s, m] : turns_.back()) comesFrom(m, now_[s]);
+    }
+    void leaveLoop() { turns_.pop_back(); }
+    void leave(State&) {}
 
-    void tryCatch(Node& n) {
-        State handler = now_;
-        const size_t first = parent_.size();
-        lines(n.kids[0]->kids);
-        State after = std::move(now_);
-        // Any of the assignments in it may be the last one before the exception.
+    State startTry() {
+        tries_.push_back(parent_.size());
+        return now_;
+    }
+    // Any of the assignments in it may be the last one before the exception.
+    void endTry(State& handler) {
+        const size_t first = tries_.back();
+        tries_.pop_back();
         std::map<uint32_t, uint32_t> meetings;
         for (size_t d = first, end = parent_.size(); d < end; d++) {
             const uint32_t s = assigned_[d];
@@ -377,17 +246,20 @@ private:
             }
             comesFrom(it->second, static_cast<uint32_t>(d));
         }
-        now_ = std::move(handler);
+    }
+    // The parameter is a variable only in the handler.
+    void startCatch(Node& n) {
         const uint32_t caught = variables_.named(n.text);
         const uint32_t s = slotOf(caught);
-        const uint32_t outside = s == NONE ? NONE : now_[s];
-        if (s != NONE) {
-            now_[s] = created(s);
-            uses_.push_back({&n, now_[s], caught});
-        }
-        lines(n.kids[1]->kids);
-        if (s != NONE && !now_.empty()) now_[s] = outside;  // the parameter is only in the block
-        now_ = meet(std::move(now_), after);
+        catches_.emplace_back(s, s == NONE ? NONE : now_[s]);
+        if (s == NONE) return;
+        now_[s] = created(s);
+        uses_.push_back({&n, now_[s], caught});
+    }
+    void endCatch() {
+        const auto [s, outside] = catches_.back();
+        catches_.pop_back();
+        if (s != NONE && !now_.empty()) now_[s] = outside;
     }
 
     // ---- The new variables -----------------------------------------------------
@@ -449,15 +321,12 @@ private:
             });
     }
 
-    inline static const std::string NO_LABEL;
-
     struct Edge { uint32_t value, next; };
 
     const CleanupFacts& facts_;
     const Variables variables_;
     std::vector<uint32_t> slot_;      // by register: its index in the states, or NONE
     std::vector<uint32_t> register_;  // the opposite
-    State start_, now_;
     std::vector<uint32_t> parent_;    // the values joined so far
     std::vector<uint32_t> assigned_;  // by value: the slot that an assignment writes
     std::vector<uint32_t> first_;     // by value: of a meeting, its first edge
@@ -466,22 +335,22 @@ private:
     std::map<Node*, std::map<std::string, uint32_t>> commentUses_;
     std::vector<Node*> targets_;
     std::map<uint32_t, uint32_t> perSlot_;
-    std::vector<Scope> scopes_;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> turns_;  // of each loop around: slot, meeting
+    std::vector<size_t> tries_;                                      // the first value made in each `try` around
+    std::vector<std::pair<uint32_t, uint32_t>> catches_;             // slot, what it is outside
 };
 
 } // namespace
 
 SplitRegisters splitRegisters(Lines& code, const CleanupFacts& facts) { return Splitter(facts).run(code); }
 
-std::string nameRegisters(Lines& code, const CleanupFacts& facts, const SplitRegisters& registers) {
+void nameRegisters(Lines& code, const CleanupFacts& facts, const SplitRegisters& registers) {
     const Variables variables(facts);
-    std::vector<uint32_t> seen;
     std::vector<std::string> names(registers.names.size());  // the ones seen
     std::vector<uint32_t> last(registers.names.size());
     auto nameOf = [&](uint32_t v) -> const std::string& {
         if (!names[v].empty()) return names[v];
         const uint32_t r = registers.from[v];
-        seen.push_back(v);
         names[v] = "r" + std::to_string(r);
         if (++last[r] > 1) names[v] += "_" + std::to_string(last[r]);
         return names[v];
@@ -505,12 +374,6 @@ std::string nameRegisters(Lines& code, const CleanupFacts& facts, const SplitReg
         for (auto& k : n.kids) self(self, *k);
     };
     for (auto& n : code) visit(visit, *n);
-
-    // The ones of a register are already in order.
-    std::stable_sort(seen.begin(), seen.end(), [&](uint32_t a, uint32_t b) { return registers.from[a] < registers.from[b]; });
-    std::string out;
-    for (uint32_t v : seen) out.append(out.empty() ? "" : ", ").append(names[v]);
-    return out;
 }
 
 } // namespace hbc

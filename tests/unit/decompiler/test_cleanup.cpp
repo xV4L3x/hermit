@@ -2,6 +2,8 @@
 #include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
 
+#include <regex>
+
 using namespace hbc;
 using namespace hbc::js;
 
@@ -15,9 +17,14 @@ NodePtr set(uint32_t to, NodePtr value) { return line(expression(assign(r(to), s
 NodePtr use(NodePtr value) { return line(expression(call(name("f"), list(std::move(value))))); }
 NodePtr ret(NodePtr value) { return line(node(Kind::Return, "", list(std::move(value)))); }
 
-std::string clean(Lines code, bool strict = true, bool derived = false) {
+std::string cleanDeclared(Lines code, bool strict = true, bool derived = false) {
     cleanUp(code, {NAMES, PARAMS, strict, derived});
     return printLines(code, 0);
+}
+// Without the declarations, which have a test of their own.
+std::string clean(Lines code, bool strict = true, bool derived = false) {
+    static const std::regex ALONE(" *let r[^=\\n]*;\\n"), WITH_VALUE("(const|let) (?=[r\\[])");
+    return std::regex_replace(std::regex_replace(cleanDeclared(std::move(code), strict, derived), ALONE, ""), WITH_VALUE, "");
 }
 
 } // namespace
@@ -481,4 +488,54 @@ TEST_CASE("clean view: a variable for each use of a register", "[decompiler]") {
     CHECK(clean(list(use(r(3)), set(3, get("a")), twice(3))) == "f(param_0);\nr3 = a();\nf([r3, r3]);\n");
     auto byDefault = node(Kind::If, "", list(r(1), block(list(set(3, get("a"))))));
     CHECK(clean(list(std::move(byDefault), twice(3))) == "if (r1) {\n  param_0 = a();\n}\nf([param_0, param_0]);\n");
+}
+
+TEST_CASE("clean view: declarations", "[decompiler]") {
+    auto get = [](const char* what) { return call(name(what), {}); };
+    auto twice = [](uint32_t i) { return use(array(list(r(i), r(i)))); };
+    auto test = [] { return name("param_1"); };
+    auto when = [&](Lines then, Lines otherwise = {}) {
+        auto n = node(Kind::If, "", list(test(), block(std::move(then))));
+        if (!otherwise.empty()) n->kids.push_back(block(std::move(otherwise)));
+        return n;
+    };
+    auto forever = [](Lines body) { return node(Kind::While, "", list(literal("true"), block(std::move(body)))); };
+
+    CHECK(cleanDeclared(list(set(0, get("a")), twice(0))) == "const r0 = a();\nf([r0, r0]);\n");
+    CHECK(cleanDeclared(list(set(0, get("a")), when(list(set(0, get("b")))), twice(0))) ==
+          "let r0 = a();\nif (param_1) {\n  r0 = b();\n}\nf([r0, r0]);\n");
+    // In the block with all the uses, before the first.
+    CHECK(cleanDeclared(list(use(literal("1")), note("line 2"), when(list(set(0, get("a"))), list(set(0, get("b")))), twice(0))) ==
+          "f(1);\nlet r0;\n// line 2\nif (param_1) {\n  r0 = a();\n} else {\n  r0 = b();\n}\nf([r0, r0]);\n");
+    CHECK(cleanDeclared(list(when(list(set(0, get("a")), twice(0))))) == "if (param_1) {\n  const r0 = a();\n  f([r0, r0]);\n}\n");
+    // The value is read before: it can't be in its own declaration.
+    CHECK(cleanDeclared(list(set(0, call(name("a"), list(r(0)))), twice(0))) .rfind("let r0;\n", 0) == 0);
+
+    // In a loop, a variable that is new at each turn is declared inside.
+    CHECK(cleanDeclared(list(forever(list(when(list(set(0, get("a"))), list(set(0, get("b")))), twice(0))))) ==
+          "while (true) {\n  let r0;\n  if (param_1) {\n    r0 = a();\n  } else {\n    r0 = b();\n  }\n  f([r0, r0]);\n}\n");
+    // It can have the value of the turn before.
+    CHECK(cleanDeclared(list(forever(list(when(list(set(0, get("a")))), twice(0))))) ==
+          "let r0;\nwhile (true) {\n  if (param_1) {\n    r0 = a();\n  }\n  f([r0, r0]);\n}\n");
+    // Out of the loop that keeps it, and no further.
+    CHECK(cleanDeclared(list(forever(list(use(literal("1")), forever(list(when(list(line(node(Kind::Break)))), when(list(set(0, get("a")))), twice(0))))))) ==
+          "let r0;\nwhile (true) {\n  f(1);\n  while (true) {\n    if (param_1) {\n      break;\n    }\n    if (param_1) {\n"
+          "      r0 = a();\n    }\n    f([r0, r0]);\n  }\n}\n");
+    CHECK(cleanDeclared(list(forever(list(set(0, get("b")), forever(list(when(list(line(node(Kind::Break)))), twice(0), set(0, get("a")))))))) ==
+          "while (true) {\n  let r0 = b();\n  while (true) {\n    if (param_1) {\n      break;\n    }\n    f([r0, r0]);\n"
+          "    r0 = a();\n  }\n}\n");
+    // The test of a do-while is not in the block.
+    CHECK(cleanDeclared(list(node(Kind::DoWhile, "", list(block(list(set(0, get("a")), twice(0))), r(0))))) ==
+          "let r0;\ndo {\n  r0 = a();\n  f([r0, r0]);\n} while (r0);\n");
+
+    auto each = [&](Lines body) { return node(Kind::For, "of", list(r(0), r(3), block(std::move(body)))); };
+    CHECK(cleanDeclared(list(each(list(twice(0))))) == "for (const r0 of param_0) {\n  f([r0, r0]);\n}\n");
+    CHECK(cleanDeclared(list(each(list(when(list(set(0, get("a")))), twice(0))))).rfind("for (let r0 of param_0)", 0) == 0);
+    CHECK(cleanDeclared(list(each(list(use(literal("1")))), twice(0))).rfind("let r0;\nfor (r0 of param_0)", 0) == 0);
+
+    // The parameter of a `catch` is declared by it.
+    CHECK(cleanDeclared(list(node(Kind::Try, "r0", list(block(list(use(literal("1")))), block(list(twice(0))))))) ==
+          "try {\n  f(1);\n} catch (r0) {\n  f([r0, r0]);\n}\n");
+    auto both = line(expression(assign(array(list(r(0), r(2))), get("a"))));
+    CHECK(cleanDeclared(list(std::move(both), twice(0), twice(2))) == "const [r0, r2] = a();\nf([r0, r0]);\nf([r2, r2]);\n");
 }

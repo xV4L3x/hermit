@@ -55,6 +55,12 @@ clean view makes a variable of each: `r5`, then `r5_2`, `r5_3`, so the name stil
 which register to look for when patching. Two assignments stay one variable if some
 read can get either of them. `param_0` is only what the caller passed.
 
+It declares them too, nested or not: `const` for what is assigned once, `let` for the
+rest, in the smallest block that has all the uses and at the first assignment if that is
+a statement of the block. A variable that may keep its value from one turn of a
+loop to the next is declared outside of the loop. Only a function that could not be put
+in blocks has its registers in a `var` at the top.
+
 Constants and copies also go into branches and loops, as long as nothing on the way assigns the
 register, or the one it is a copy of. Whether an assignment is needed is decided on the
 whole function. If its value does something, such as a call, that stays without
@@ -219,7 +225,9 @@ the functions that Babel makes of a class, and that is what hermit shows.
    expressions together: `Evaluator` lists what a statement does in the order of the
    language, and a value moves only if it can change places with all that is in between. `decompiler/destructuring.cpp` does not look for the shape of the code: it
    runs it on symbols, once for each number of items, and compares what happens with what
-   the language says. `decompiler/shapes.cpp` does the rest.
+   the language says. `decompiler/shapes.cpp` does the rest, and `decompiler/declare.cpp`
+   finds where to declare each variable. It and the step that splits the registers go
+   through the code with the same visitor (`decompiler/walk.h`).
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.

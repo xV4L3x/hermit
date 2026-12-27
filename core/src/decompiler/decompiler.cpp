@@ -943,9 +943,9 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
     }
     if (lowered && resumedWithFlag) return nullptr;
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
-    std::string registers;
+    std::string registers;  // to declare here
     if (clean && !isUnstructured(code, false))
-        registers = cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
+        cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
     else if (clean)
         registers = registersIn(code);
 

@@ -40,6 +40,16 @@ void visitRegisters(js::Node& n, Write write, Read read) {
     }
 }
 
+// Calls `use` on each word of a comment, which can be the name of a register.
+template <typename Use>
+void forEachWord(const std::string& text, Use use) {
+    for (size_t i = 0; i < text.size();) {
+        const size_t end = std::min(text.find(' ', i), text.size());
+        use(text.substr(i, end - i));
+        i = end + 1;
+    }
+}
+
 // Registers, parameters, `this` and `globalThis`, each with a number: a register its index.
 // Registers and names with the same text are the same variable.
 class Variables {

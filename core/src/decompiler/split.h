@@ -22,7 +22,7 @@ struct SplitRegisters {
 SplitRegisters splitRegisters(js::Lines& code, const CleanupFacts& facts);
 
 // Writes the final names, r5 and then r5_2, r5_3... for the variables that come from r5, in
-// the order they appear in. Gives the list of the ones to declare.
-std::string nameRegisters(js::Lines& code, const CleanupFacts& facts, const SplitRegisters& registers);
+// the order they appear in.
+void nameRegisters(js::Lines& code, const CleanupFacts& facts, const SplitRegisters& registers);
 
 } // namespace hbc

@@ -199,6 +199,7 @@ public:
                 break;
             case Kind::Var:     out_.append("var ").append(n.text).append(";"); break;
             case Kind::Let:     out_.append("let ").append(n.text).append(";"); break;
+            case Kind::Declaration: declaration(n); out_ += ';'; break;
             case Kind::NewScope: break;
             case Kind::Comment: out_.append("/* ").append(n.text).append(" */"); break;
             case Kind::Break:
@@ -269,7 +270,7 @@ private:
                 break;
             case Kind::For:
                 out_ += "for (";
-                print(*n.kids[0]);
+                n.kids[0]->kind == Kind::Declaration ? declaration(*n.kids[0]) : print(*n.kids[0]);
                 out_.append(" ").append(n.text).append(" ");
                 print(*n.kids[1], ASSIGNMENT);
                 out_ += ") ";
@@ -292,6 +293,14 @@ private:
             default: print(n); break;
         }
         out_ += '\n';
+    }
+
+    void declaration(const Node& n) {
+        out_ += n.text;
+        for (const auto& k : n.kids) {
+            out_ += k == n.kids.front() ? " " : ", ";
+            print(*k);
+        }
     }
 
     void body(const Node& block, int level, const std::string& comment = {}) {

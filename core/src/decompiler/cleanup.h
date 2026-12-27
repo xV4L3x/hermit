@@ -24,8 +24,8 @@ struct CleanupFacts {
 // joins expressions and improves
 // the shapes (see joinExpressions() and improveShapes()). Functions inside this one are left alone: their
 // registers are other variables. The code must not be isUnstructured().
-// Gives the registers that the code mentions, to declare: `r0, r1, r1_2`.
-std::string cleanUp(js::Lines& code, const CleanupFacts& facts);
+// Last, it declares the registers, see declareRegisters().
+void cleanUp(js::Lines& code, const CleanupFacts& facts);
 
 // `r0, r1, ...`: the registers that `code` mentions, without the functions inside it.
 std::string registersIn(const js::Lines& code);

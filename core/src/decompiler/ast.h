@@ -53,6 +53,7 @@ enum class Kind : uint8_t {
                   // `else if`; text: a comment after the first `{`, with its `//`
     Var,          // text: the names
     Let,          // text: the names
+    Declaration,  // Assign or Reg...; text: "const" or "let"; also the left of a For
     NewScope,     // `number`: which environment; marks where it is made, see declareInLoop()
     Comment,      // text: without its delimiters
     Break,        // text: the label, or ""
@@ -175,6 +176,9 @@ inline NodePtr yield(std::string op, NodePtr operand) {
 }
 
 inline NodePtr expression(NodePtr e) { return node(Kind::Expression, {}, list(std::move(e))); }
+inline NodePtr declaration(bool isConst, std::vector<NodePtr> all) {
+    return node(Kind::Declaration, isConst ? "const" : "let", std::move(all));
+}
 inline NodePtr comment(std::string text) { return node(Kind::Comment, std::move(text)); }
 inline NodePtr throwStatement(NodePtr value) { return node(Kind::Throw, {}, list(std::move(value))); }
 inline NodePtr line(NodePtr statement) { return node(Kind::Line, {}, list(std::move(statement))); }

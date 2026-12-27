@@ -1,6 +1,7 @@
 // Decompiler: the clean view.
 
 #include "decompiler/cleanup.h"
+#include "decompiler/declare.h"
 #include "decompiler/destructuring.h"
 #include "decompiler/expression.h"
 #include "decompiler/join.h"
@@ -383,12 +384,7 @@ private:
             live.add(v);
             return;
         }
-        for (size_t i = 0; i < n.text.size();) {
-            size_t end = i;
-            while (end < n.text.size() && n.text[end] != ' ') end++;
-            live.add(variables_.named(n.text.substr(i, end - i)));
-            i = end + 1;
-        }
+        forEachWord(n.text, [&](const std::string& word) { live.add(variables_.named(word)); });
     }
     void canThrow(Live& live) const {
         if (atCatch_) live.add(*atCatch_);
@@ -630,7 +626,7 @@ void collectRegisters(const Node& n, std::set<uint32_t>& out) {
 
 } // namespace
 
-std::string cleanUp(Lines& code, const CleanupFacts& facts) {
+void cleanUp(Lines& code, const CleanupFacts& facts) {
     const bool usesArguments = !facts.isStrict && std::any_of(code.begin(), code.end(), [](const NodePtr& n) {
         return Variables::mentionsArguments(*n);
     });
@@ -638,7 +634,8 @@ std::string cleanUp(Lines& code, const CleanupFacts& facts) {
         code, {facts.regNames, facts.paramNames, facts.isStrict, facts.derivedConstructor, usesArguments});
     const CleanupFacts split{registers.names, facts.paramNames, facts.isStrict, facts.derivedConstructor, usesArguments};
     Cleanup(split).run(code);
-    return nameRegisters(code, split, registers);
+    declareRegisters(code, split);
+    nameRegisters(code, split, registers);
 }
 
 std::string registersIn(const Lines& code) {

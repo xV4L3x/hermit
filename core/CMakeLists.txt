@@ -25,6 +25,7 @@ add_library(hbc STATIC
     src/analysis/values.cpp
     src/decompiler/ast.cpp
     src/decompiler/cleanup.cpp
+    src/decompiler/declare.cpp
     src/decompiler/destructuring.cpp
     src/decompiler/join.cpp
     src/decompiler/split.cpp
