@@ -200,3 +200,56 @@ class TestEveryVersion:
         out.write_bytes(bytes(m.serialize()))
         r = subprocess.run([hermes, str(out)], capture_output=True, text=True, timeout=30)
         assert (r.returncode, r.stdout) == (0, "called\nkept\n"), r.stderr
+
+
+# What the call prints when its arguments are where it looks for them.
+FRAME_TOP_CALLS = {
+    "Call": ("globalThis.t = function (f) { 'use strict'; return f(1, 2, 3, 4, 5, 6); };"
+             "print(t(function (a, b, c, d, e, g) { return [a, b, c, d, e, g].join(); }));",
+             "1,2,3,4,5,6\n"),
+    "Construct": ("globalThis.t = function (F) { 'use strict'; return new F('x', 'y'); };"
+                  "print(t(function (a, b) { this.v = a + b; }).v);",
+                  "xy\n"),
+    "CallBuiltin": ("globalThis.t = function (a) { 'use strict'; return [0, ...a]; };"
+                    "print(t([1, 2]).join());",
+                    "0,1,2\n"),
+}
+
+
+@pytest.mark.parametrize("version", [94, 95, 96, 98, 99])
+@pytest.mark.parametrize("mnemonic", FRAME_TOP_CALLS)
+class TestCallsThatReadTheFrameTop:
+    """These calls find their arguments counting from frameSize: with a larger one
+    they read other registers, and the function gives wrong results without an error."""
+
+    @staticmethod
+    def _function(version, mnemonic, tmp_path):
+        source, expected = FRAME_TOP_CALLS[mnemonic]
+        hermes, f = TestEveryVersion._compile(version, source, tmp_path)
+        t = next(x for x in f.functions() if x.index
+                 and any(i.mnemonic == mnemonic for i in f.disasm(x.index)))
+        body = [(i.opcode, [float(o.f64 if o.type == _libhbc.OperandType.Double else o.u32)
+                            for o in i.operands], -1, -1, i.offset) for i in f.disasm(t.index)]
+        op = {d.mnemonic: d.opcode for d in _libhbc.opcode_table(version)}
+        return hermes, f, t, body, op, expected
+
+    def test_larger_frame_is_refused(self, version, mnemonic, tmp_path):
+        _, f, t, body, op, _ = self._function(version, mnemonic, tmp_path)
+        m = _libhbc.Module.from_hbcfile(f)
+        # Asked for, needed by a new register, needed by an inserted call.
+        new_register = (op["LoadConstUndefined"], [float(t.frameSize)], -1, -1, -1)
+        new_call = (op["Call1"], [float(t.frameSize - 1)] * 3, -1, -1, -1)
+        for ir, size in ((body, t.frameSize + 1), ([new_register] + body, t.frameSize),
+                         ([new_call] + body, t.frameSize)):
+            with pytest.raises(RuntimeError, match="arguments from the top of the frame"):
+                m.set_function_body(t.index, ir, size)
+
+    def test_same_frame_still_runs(self, version, mnemonic, tmp_path):
+        hermes, f, t, body, op, expected = self._function(version, mnemonic, tmp_path)
+        m = _libhbc.Module.from_hbcfile(f)
+        inserted = (op["LoadConstUndefined"], [0.0], -1, -1, -1)
+        m.set_function_body(t.index, [inserted] + body, t.frameSize)
+        out = tmp_path / "patched.hbc"
+        out.write_bytes(bytes(m.serialize()))
+        r = subprocess.run([hermes, str(out)], capture_output=True, text=True, timeout=30)
+        assert (r.returncode, r.stdout) == (0, expected), r.stderr

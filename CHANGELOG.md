@@ -2,6 +2,15 @@
 
 The release workflow publishes the section of the version being released.
 
+## Unreleased
+
+### Patcher
+
+- An edit that needs more registers is refused in a function with a `Call`,
+  `Construct`, `CallBuiltin`, `CallDirect` or `CallWithNewTarget`. These take their
+  arguments from the top of the frame: the edit was accepted, and the calls then got
+  the wrong arguments without any error.
+
 ## 0.5.0
 
 ### Decompiler

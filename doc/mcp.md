@@ -322,6 +322,10 @@ See also the [core limitations](../README.md#limitations).
   inserted.
 - **Register count + exception handler.** Increasing the register count of a
   function with an exception handler is rejected: it crashes the Hermes runtime.
+- **Register count + calls.** It is also rejected on a function with a `Call`,
+  `Construct`, `CallBuiltin`, `CallDirect` or `CallWithNewTarget` (or a `Long` form):
+  they take their arguments from the top of the frame, and would read the wrong
+  registers. Use registers the function already has.
 - **New strings are ASCII only.** A string cannot grow from the small to the
   overflow format, and non-BMP characters cannot be written into UTF-16 strings.
 - **New functions have fixed metadata:** one parameter (`this`), strict mode, no

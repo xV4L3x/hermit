@@ -3,7 +3,7 @@
 #include "hbc/format.h"
 #include "hbc/format_version.h"        // formatForVersion() per-version module
 #include "format/opcodes.h"            // OpcodeInfo, getOpcodeTable, operandSize, JumpKind
-#include "format/opcode_categories.h"  // callArgInfo
+#include "format/opcode_categories.h"  // callArgInfo, readsArgsFromFrameTop
 #include "disasm/disasm.h"      // disassemble()
 #include "parser/section_layout.h"  // alignUp()
 #include "util/sha1.h"
@@ -375,6 +375,21 @@ void Module::set_function_body(uint32_t funcIdx, std::vector<AsmInstr> ir,
                 "handler (function " + std::to_string(ehIdx) + ") - the inserted "
                 "instruction must use only registers < " +
                 std::to_string(fsRef.origFrameSize));
+
+        // A call kept from the original body would look for its arguments higher up
+        // than the instructions before it put them. An inserted one (origByteOffset
+        // == -1) is the caller's to lay out for the new frameSize.
+        for (const AsmInstr& a : ir)
+            if (a.origByteOffset >= 0 && readsArgsFromFrameTop(table[a.opcode].mnemonic))
+                throw std::runtime_error(
+                    "Module: cannot increase frameSize from " +
+                    std::to_string(fsRef.origFrameSize) + " to " +
+                    std::to_string(effectiveFrameSize) + ": the " + table[a.opcode].mnemonic +
+                    " at offset " + std::to_string(a.origByteOffset) + " of function " +
+                    std::to_string(funcIdx) + " takes its arguments from the top of the frame, "
+                    "and would read the wrong registers - use only registers < " +
+                    std::to_string(fsRef.origFrameSize) + ", and no new Call1..Call4 that "
+                    "needs a larger frame");
     }
 
     fsRef.dirty              = true;

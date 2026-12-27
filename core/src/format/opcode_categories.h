@@ -112,4 +112,15 @@ inline CallArgInfo callArgInfo(const std::string& mn) {
     return {};
 }
 
+// The other Call-family opcodes: the instructions before the call put its
+// arguments in registers counted from the top of the frame, so those registers are
+// only right for the frameSize the function was compiled with. (CallRequire, v98+,
+// has its argument in the instruction.)
+inline bool readsArgsFromFrameTop(const std::string& mn) {
+    return mn == "Call" || mn == "CallLong" || mn == "Construct" || mn == "ConstructLong" ||
+           mn == "CallDirect" || mn == "CallDirectLongIndex" ||
+           mn == "CallBuiltin" || mn == "CallBuiltinLong" ||
+           mn == "CallWithNewTarget" || mn == "CallWithNewTargetLong";
+}
+
 } // namespace hbc

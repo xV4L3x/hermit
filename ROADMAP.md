@@ -92,9 +92,10 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   compiled to is undone first (`core/src/decompiler/step_generator.cpp`); one that
   isn't understood is written as the state machine it is.
   `yield*`, a loop in the bytecode, is recognised on every version.
-  Remaining: `[a, b] = o` sugar, `for-of` inside v98/v99 generators, and a tagged
-  template in a `finally`: Hermes compiles the `finally` once per way out, and each
-  copy written out gets a strings object of its own, where the source has one.
+  Remaining: `[a, b] = o` sugar, a `for-of` whose first turn the compiler moved out
+  of the loop, and a tagged template in a `finally`: Hermes compiles the `finally`
+  once per way out, and each copy written out gets a strings object of its own, where
+  the source has one.
 - **[done]** Runnable output: `decompile(f, nested=True)` and `decompile func:<N>
   --nested` write inner functions in place and declare registers and captured
   variables, so the result can be executed. Calls carry the right `this`
@@ -158,8 +159,11 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   (`bufferIdx` past 65535).
 - **[planned]** `B38` route new string storage past the 8 MB / 23-bit offset limit.
 - **[planned]** `B39` preserve isolated UTF-16 surrogates when editing strings.
-- **[planned]** `B26` fix the latent `frameSize`-growth bug (breaks the Call/Construct
-  argument window).
+- **[wip]** `B26` let `frameSize` grow in a function with calls. `Call`, `Construct`
+  and the others that take their arguments from the top of the frame look for them
+  relative to `frameSize`: with a larger one they read the wrong registers, and the
+  function silently gives wrong results. Done: such an edit is refused. Remaining:
+  move the registers of the arguments, so that it can be accepted.
 - **[planned]** `B36` `create` / `inject-stub`: build an HBC from scratch or inject a stub.
 - **[planned]** `B6` persist patches across sessions (currently in-memory only).
 
@@ -197,8 +201,11 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
 
 ## Integration & tooling
 
-- **[planned]** `B14` MCP server + AI-assisted symbol renaming on top of the
-  deterministic decompiler.
+- **[wip]** `B14` MCP server + AI-assisted symbol renaming on top of the
+  deterministic decompiler. Done: the MCP server (`hermit mcp`, shipped in 0.5.0) to
+  read and patch `.hbc` files from an MCP client, see [`doc/mcp.md`](doc/mcp.md).
+  Remaining: AI-assisted renaming of the symbols in the decompiled code
+  (`rename_identifier` renames identifiers in the bytecode, one at a time).
 - **[planned]** `B15` validation on real shipped apps as case studies.
 - **[planned]** `B32` generate ready-to-use Frida instrumentation scripts.
 - **[planned]** `B46` submit the formula to homebrew-core once the project clears

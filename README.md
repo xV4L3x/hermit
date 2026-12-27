@@ -443,6 +443,10 @@ see [`doc/hbc-format/bytecode-versions.md`](doc/hbc-format/bytecode-versions.md)
   be edited, and those opcodes cannot be inserted.
 - Increasing the register count of a function with an exception handler is
   rejected: it crashes the Hermes runtime.
+- So is increasing it on a function with a `Call`, `Construct`, `CallBuiltin`,
+  `CallDirect` or `CallWithNewTarget` (or a `Long` form): they take their arguments
+  from the top of the frame, and would read the wrong registers. Use registers the
+  function already has.
 - New strings are ASCII only. A string cannot grow from the small to the
   overflow format, and non-BMP characters cannot be written into UTF-16 strings.
 - A new function has fixed metadata: one parameter (`this`), no name, strict
