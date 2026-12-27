@@ -5,12 +5,15 @@
 #include "decompiler/cleanup.h"
 #include "decompiler/split.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace hbc {
+
+class Variables;
 
 // A set of names, by hash: two that share one only make a name look taken.
 class NameSet {
@@ -20,12 +23,15 @@ public:
     void addFrom(std::string_view code);
     // What `code` mentions, without the functions inside it and the registers of `facts`.
     void addFrom(const js::Lines& code, const CleanupFacts& facts);
+    // What one node mentions, without its kids.
+    void addFrom(const js::Node& node, const Variables& variables);
     void add(const NameSet& other);
     bool has(std::string_view name) const;  // after sort()
     void sort();
 
 private:
     std::vector<size_t> hashes_;
+    std::array<size_t, 64> recent_{};  // some of the last ones added: code repeats its names
 };
 
 // Writes the final names of the registers. One whose value says what it is takes the name

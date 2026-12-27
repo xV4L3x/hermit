@@ -121,23 +121,28 @@ std::string usable(std::string name) {
     return name;
 }
 
+// Whether the first kid is a key and not a variable.
+bool hasPlainKey(const Node& n) { return (n.kind == Kind::Property || n.kind == Kind::Method) && n.text.empty(); }
+
 // ---- The names of a function -----------------------------------------------------
 
 class Namer {
 public:
-    Namer(const CleanupFacts& facts, const SplitRegisters& registers, const NameSet& taken)
-        : variables_(facts), registers_(registers), taken_(taken), found_(registers.names.size()), names_(registers.names.size()),
+    Namer(const CleanupFacts& facts, const SplitRegisters& registers, NameSet& taken)
+        : variables_(facts), registers_(registers), taken_(taken), found_(registers.names.size()),
           last_(registers.names.size()) {}
 
     void run(Lines& code) {
         for (const auto& n : code) look(*n);
+        taken_.sort();
         for (auto& n : code) write(*n);
     }
 
 private:
     struct Found {
         std::string name;
-        bool        isClear = true;  // no assignment says something else
+        bool        isClear = true;   // no assignment says something else
+        bool        isFinal = false;  // `name` is the one to write
     };
 
     // ---- Which name the assignments of each variable suggest
@@ -147,19 +152,25 @@ private:
         return variables_.isNumbered(v) ? &found_[v] : nullptr;
     }
     void suggest(const Node& target, std::string name) {
-        Found* f = foundOf(target);
-        if (!f || !f->isClear) return;
+        if (Found* f = foundOf(target)) suggest(*f, std::move(name));
+    }
+    static void suggest(Found& found, std::string name) {
+        Found* f = &found;
+        if (!f->isClear) return;
         if (name.empty() || (!f->name.empty() && f->name != name)) f->isClear = false;
         else f->name = std::move(name);
     }
+    // Also adds what the code mentions to the names that are taken.
     void look(const Node& n) {
+        taken_.addFrom(n, variables_);
         switch (n.kind) {
             case Kind::Function: return;
             case Kind::Assign: {
                 const Node& target = *n.kids[0];
                 const Node& value = *n.kids[1];
                 if (target.kind == Kind::Array) for (const auto& t : target.kids) suggest(*t, "");
-                else if (!saysNothing(value, target)) suggest(target, usable(nameOfValue(value)));
+                else if (Found* f = foundOf(target); f && f->isClear && !saysNothing(value, target))
+                    suggest(*f, usable(nameOfValue(value)));
                 break;
             }
             case Kind::For: {
@@ -172,7 +183,7 @@ private:
                 break;
             default: break;
         }
-        for (const auto& k : n.kids) look(*k);
+        for (size_t i = hasPlainKey(n) ? 1 : 0; i < n.kids.size(); i++) look(*n.kids[i]);
     }
     // A constant or a new value in the place of the one that has a name.
     bool saysNothing(const Node& value, const Node& target) const {
@@ -185,15 +196,17 @@ private:
     // ---- The final names
 
     const std::string& nameOf(uint32_t v) {
-        std::string& name = names_[v];
-        if (!name.empty()) return name;
-        const Found& found = found_[v];
-        if (found.isClear && !found.name.empty()) {
-            for (uint32_t& n = used_[found.name];;) {
-                name = ++n == 1 ? found.name : found.name + "_" + std::to_string(n);
-                if (!taken_.has(name) && (n == 1 || !used_.count(name))) break;
-            }
-            if (name != found.name) used_[name]++;
+        Found& found = found_[v];
+        std::string& name = found.name;
+        if (found.isFinal) return name;
+        found.isFinal = true;
+        if (found.isClear && !name.empty()) {
+            const std::string first = name;
+            uint32_t n = ++used_[first];
+            if (n > 1) name = first + "_" + std::to_string(n);
+            while (taken_.has(name) || (n > 1 && used_.count(name))) name = first + "_" + std::to_string(++n);
+            used_[first] = n;
+            if (n > 1) used_[name]++;
             return name;
         }
         const uint32_t r = registers_.from[v];
@@ -229,16 +242,21 @@ private:
 
     const Variables variables_;
     const SplitRegisters& registers_;
-    const NameSet& taken_;
-    std::vector<Found> found_;        // by variable, like the names
-    std::vector<std::string> names_;  // the ones seen so far
-    std::vector<uint32_t> last_;      // by register: how many variables are named after it
+    NameSet& taken_;
+    std::vector<Found> found_;    // by variable
+    std::vector<uint32_t> last_;  // by register: how many variables are named after it
     std::unordered_map<std::string, uint32_t> used_;  // name: how many variables have it, with a number after
 };
 
 } // namespace
 
-void NameSet::add(std::string_view name) { hashes_.push_back(std::hash<std::string_view>{}(name)); }
+void NameSet::add(std::string_view name) {
+    const size_t hash = std::hash<std::string_view>{}(name);
+    size_t& recent = recent_[hash % recent_.size()];
+    if (recent == hash) return;
+    recent = hash;
+    hashes_.push_back(hash);
+}
 void NameSet::add(const NameSet& other) { hashes_.insert(hashes_.end(), other.hashes_.begin(), other.hashes_.end()); }
 
 void NameSet::addFrom(std::string_view code) {
@@ -252,26 +270,26 @@ void NameSet::addFrom(std::string_view code) {
     }
 }
 
+void NameSet::addFrom(const Node& n, const Variables& variables) {
+    switch (n.kind) {
+        case Kind::Reg: if (!variables.isNumbered(variables.of(n))) addFrom(n.text); return;
+        case Kind::Name:
+        case Kind::Captured:
+        case Kind::Code:
+        case Kind::Raw:
+        case Kind::Var:
+        case Kind::Let:
+        case Kind::Try: addFrom(n.text); return;
+        default: return;
+    }
+}
+
 void NameSet::addFrom(const Lines& code, const CleanupFacts& facts) {
     const Variables variables(facts);
     auto look = [&](auto&& self, const Node& n) -> void {
-        switch (n.kind) {
-            case Kind::Function: return;
-            case Kind::Reg: if (!variables.isNumbered(variables.of(n))) addFrom(n.text); return;
-            case Kind::Name:
-            case Kind::Captured:
-            case Kind::Code:
-            case Kind::Raw:
-            case Kind::Var:
-            case Kind::Let:
-            case Kind::Try: addFrom(n.text); break;
-            case Kind::Property:
-            case Kind::Method:
-                if (n.text.empty()) { self(self, *n.kids[1]); return; }  // the key is not a variable
-                break;
-            default: break;
-        }
-        for (const auto& k : n.kids) self(self, *k);
+        if (n.kind == Kind::Function) return;
+        addFrom(n, variables);
+        for (size_t i = hasPlainKey(n) ? 1 : 0; i < n.kids.size(); i++) self(self, *n.kids[i]);
     };
     for (const auto& n : code) look(look, *n);
 }
@@ -285,8 +303,6 @@ bool NameSet::has(std::string_view name) const {
 }
 
 void nameRegisters(Lines& code, const CleanupFacts& facts, const SplitRegisters& registers, NameSet& taken) {
-    taken.addFrom(code, facts);
-    taken.sort();
     Namer(facts, registers, taken).run(code);
 }
 
