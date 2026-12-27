@@ -24,7 +24,7 @@ enum class Kind : uint8_t {
     Code,         // text: the source of a function or class, on one line
     Function,     // Block; text: up to the `{` and the comment after it; `number`: 1 for a function*
     Class,        // Function (the constructor), and optionally the class it extends; text: "class" and its name
-    Member,       // object; text: the property, any string
+    Member,       // object; text: the property, any string; `number`: maybe HARMLESS
     Index,        // object, key
     Call,         // callee, arguments...; `number`: maybe EXPLICIT_THIS
     New,          // callee, arguments...
@@ -78,6 +78,8 @@ inline constexpr uint32_t CHANGES = 3;  // a variable that other functions can a
 // `number` of a Call written `f.call(o, ...)` because its `this` is not where f comes from.
 inline constexpr uint32_t EXPLICIT_THIS = 1;
 
+// `number` of a Member that runs no other code: the length of an array.
+inline constexpr uint32_t HARMLESS = 1;
 // `number` of an Assign to a property that makes one of the object itself: no setter runs.
 inline constexpr uint32_t DEFINES = 1;
 // `number` of an Array or Object with each element on a line of its own.
@@ -86,6 +88,7 @@ inline constexpr uint32_t ON_LINES = 1;
 // `mark` of a Reg, set by cleanUp():
 inline constexpr uint8_t LAST_READ = 1;    // nothing reads this value after here, a `catch` included
 inline constexpr uint8_t CATCH_READS = 2;  // assigned here, and a `catch` around may read it
+inline constexpr uint8_t UNUSED = 4;       // assigned here, and nothing reads it
 
 struct Node;
 using NodePtr = std::unique_ptr<Node>;
@@ -120,6 +123,9 @@ inline NodePtr undefined() { return literal("undefined"); }
 
 inline NodePtr member(NodePtr object, std::string property) {
     return node(Kind::Member, std::move(property), list(std::move(object)));
+}
+inline NodePtr lengthOf(NodePtr array) {
+    return node(Kind::Member, "length", list(std::move(array)), HARMLESS);
 }
 inline NodePtr index(NodePtr object, NodePtr key) {
     return node(Kind::Index, {}, list(std::move(object), std::move(key)));

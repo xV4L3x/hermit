@@ -1,6 +1,7 @@
 // Decompiler: the clean view.
 
 #include "decompiler/cleanup.h"
+#include "decompiler/destructuring.h"
 #include "decompiler/expression.h"
 #include "decompiler/join.h"
 #include "decompiler/shapes.h"
@@ -424,6 +425,13 @@ private:
         for (size_t i = lines.size(); i-- > 0;) {
             Node& n = *lines[i];
             if (n.kind == Kind::Note) continue;
+            if (prune_)
+                if (const size_t next = rebuildDestructuring(
+                        lines, i, variables_, [&](uint32_t v) { return live.has(v); },
+                        [&](uint32_t v) { return atCatch_ && atCatch_->has(v); })) {
+                    i = next;  // these are the ones to look at now
+                    continue;
+                }
             if (n.kind != Kind::Line) { live = structured(n, live, NO_LABEL); continue; }
             const bool explained = hasComment(n);
             for (size_t k = n.kids.size(); k-- > 0;)
@@ -450,6 +458,7 @@ private:
             case Kind::TypeIs:
             case Kind::Conditional: return allPure();
             case Kind::Call: return n.kids[0]->kind == Kind::Name && n.kids[0]->text == "Symbol.for";  // see emptyValue()
+            case Kind::Member: return n.number == js::HARMLESS && allPure();
             case Kind::Property: return (n.text.empty() || n.kids[0]->kind == Kind::Literal) && isPure(*n.kids[1]);
             case Kind::Unary: return (n.text == "!" || n.text == "typeof ") && allPure();
             case Kind::Binary: return (n.text == "===" || n.text == "!==") && allPure();
@@ -506,7 +515,8 @@ private:
         }
         visit(s, [&](Node& n) {
             const uint32_t v = variable(n);
-            if (n.kind == Kind::Reg) n.mark = v != NONE && atCatch_ && atCatch_->has(v) ? js::CATCH_READS : 0;
+            if (n.kind == Kind::Reg && v != NONE)
+                n.mark = (atCatch_ && atCatch_->has(v) ? js::CATCH_READS : 0) | (live.has(v) ? 0 : js::UNUSED);
             live.remove(v);
         }, [](const Node&) {});
         addReads(s, live);

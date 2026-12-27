@@ -72,7 +72,8 @@ The clean view also writes `else if`, and tests without needless negations: `a !
 for `!(a === b)`, but `!(a < b)` stays, because `a >= b` is not the same with `NaN`. An
 `if` with a negative test and an `else` has its branches swapped. Three or more tests
 of one variable with `===` in a row become a `switch`: Hermes compiles a short one to
-the same instructions as the `if`s.
+the same instructions as the `if`s. `[a, b] = o` and the spreads that the default view
+spells out, as in `f(...a, ...b)`, are written as in the language.
 
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the
@@ -210,7 +211,9 @@ the functions that Babel makes of a class, and that is what hermit shows.
    sloppy functions that use `arguments` the parameters are not moved: in JavaScript
    the two are tied, in Hermes they are not. Last, `decompiler/join.cpp` puts the
    expressions together: `Evaluator` lists what a statement does in the order of the
-   language, and a value moves only if it can change places with all that is in between.
+   language, and a value moves only if it can change places with all that is in between. `decompiler/destructuring.cpp` does not look for the shape of the code: it
+   runs it on symbols, once for each number of items, and compares what happens with what
+   the language says. `decompiler/shapes.cpp` does the rest.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.
@@ -252,7 +255,8 @@ written. The type of the error doesn't.
   `r1.a = r2` for a property of an object literal, which would call it. The clean view
   writes the literal, except for what is added out of order.
 - Destructuring and object rest are spelled out rather than written as
-  `[a, b] = o` and `{a, ...rest} = o`.
+  `[a, b] = o` and `{a, ...rest} = o`. The clean view writes the first one, if its
+  targets are variables and it has no default values, no `...rest` and no pattern inside.
 - Expressions are joined together, and object and array literals written as such, only
   in the clean view. Accessors and computed keys are defined after the literal.
 

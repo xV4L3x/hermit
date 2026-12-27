@@ -37,5 +37,7 @@ std::string jsStringLiteral(const std::string& s);
 std::string builtinRef(const DecompileContext& ctx, uint32_t id);
 std::string propAccess(const std::string& objExpr, const std::string& propName);
 extern const char* const DELEGATE_WITH_FLAG;
+// Raw that adds the elements of %2 to the array %1 from index %3 on, and gives the next index.
+extern const char* const SPREAD_INTO;
 
 } // namespace hbc

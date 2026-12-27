@@ -29,6 +29,27 @@ const char* oppositeOf(const Node& n) {
     return "";
 }
 
+// The call that a builtin makes with an array of arguments, if they are known one by one.
+void unpackArguments(Node& n) {
+    if (n.kind != Kind::Call || n.kids.back()->kind != Kind::Array || n.kids[0]->kind != Kind::Name) return;
+    const bool isNew = n.kids[0]->text == "Reflect.construct" && n.kids.size() == 3;
+    if (!isNew && (n.kids[0]->text != "Reflect.apply" || n.kids.size() != 4)) return;
+    NodePtr& callee = n.kids[1];
+    if (!isNew) {
+        const Node& self = *n.kids[2];
+        const bool isProperty = callee->kind == Kind::Member || callee->kind == Kind::Index;
+        const bool isMethod = isProperty && self.kind == Kind::Reg && callee->kids[0]->kind == Kind::Reg &&
+                              callee->kids[0]->text == self.text;
+        if (!isMethod) {
+            if (self.kind != Kind::Literal || self.text != "undefined") return;
+            if (isProperty || (callee->kind == Kind::Name && callee->text == "eval"))
+                callee = js::paren(js::node(Kind::Sequence, "", js::list(js::literal("0"), std::move(callee))));
+        }
+    }
+    std::vector<NodePtr> args = std::move(n.kids.back()->kids);
+    n = std::move(*js::call(std::move(callee), std::move(args), 0, isNew ? Kind::New : Kind::Call));
+}
+
 constexpr size_t MAX_LITERAL = 80;  // characters, about, on one line
 
 // `"a": 1` to `a: 1`.
@@ -55,6 +76,7 @@ size_t simplify(NodePtr& n) {
     // A long array of plain values stays on one line.
     if (width > MAX_LITERAL && n->kids.size() > 1 && (n->kind == Kind::Object || (n->kind == Kind::Array && nested)))
         n->number = js::ON_LINES;
+    unpackArguments(*n);
     if (!isNot(*n)) return width;
     if (n->kids[0]->kind == Kind::Paren) n->kids[0] = std::move(n->kids[0]->kids[0]);
     if (const std::string opposite = oppositeOf(*n->kids[0]); !opposite.empty()) {

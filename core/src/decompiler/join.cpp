@@ -149,7 +149,7 @@ private:
         if (several) {
             does(ACTS);  // takes the value apart
             for (auto& t : target.kids) {
-                if (t->kind != Kind::Reg) out_->opaque = true;
+                if (t->kind != Kind::Reg && t->kind != Kind::Captured && t->kind != Kind::Name) out_->opaque = true;
                 write(*t);
             }
         } else {
@@ -200,7 +200,7 @@ private:
             case Kind::Member:
             case Kind::Index:
                 for (auto& k : n.kids) operand(k, &n);
-                does(ACTS);
+                does(n.kind == Kind::Member && n.number == js::HARMLESS ? READS : ACTS);
                 return;
             case Kind::Call: call(n); return;
             case Kind::New:
@@ -318,6 +318,8 @@ public:
                 Target target{&s, nullptr, &n};
                 join(target, {lines, i, k});
                 intoLiteral(target, {lines, i, k - (before - n.kids.size())});
+                if (spreadIntoLiteral(target, {lines, i, k - (before - n.kids.size())}))
+                    join(target, {lines, i, k - (before - n.kids.size())});
                 k -= before - n.kids.size();  // those of the same line that went into it
             }
         }
@@ -523,6 +525,68 @@ private:
                 return;
             }
         }
+    }
+
+    // ---- `r1 = [1]; r2 = <SPREAD_INTO r1, r3, 1>;` to `r1 = [1, ...r3];` ---------
+
+    bool spreadIntoLiteral(Target& target, Position at) {
+        Node& s = *target.statement;
+        if (variables_.assigned(s) == NONE || s.kids[0]->kids[1]->kind != Kind::Raw || hasComment(*target.line)) return false;
+        Node& spread = *s.kids[0]->kids[1];
+        if (spread.text != SPREAD_INTO) return false;
+        const uint32_t v = variables_.of(*spread.kids[0]);
+        if (v == NONE || !variables_.isPlain(v)) return false;
+        evaluator_.of(spread.kids[1], moved_);
+        if (moved_.opaque || moved_.suspends || variables_.assigned(s) == v) return false;
+        for (const Step& step : moved_.steps)
+            if (step.type == Step::WRITE || (step.type == Step::READ && step.variable == v)) return false;
+
+        const Node* from = spread.kids[2].get();
+        while (from->kind == Kind::Paren) from = from->kids[0].get();
+        const uint32_t length = from->mark & js::LAST_READ ? variables_.of(*from) : NONE;
+        bool isLength = false;  // `length` was seen to be that of the array
+        std::vector<Move> removed;
+        startLooking();
+        for (size_t i = at.line + 1; i-- > 0;) {
+            Node& line = *at.lines[i];
+            if (line.kind == Kind::Note) continue;
+            if (line.kind != Kind::Line || hasComment(line)) return false;
+            for (size_t k = i == at.line ? at.statement : line.kids.size(); k-- > 0;) {
+                Node& made = *line.kids[k];
+                const uint32_t to = variables_.assigned(made);
+                if (to != NONE && to == length && !isLength) {
+                    const Node& value = *made.kids[0]->kids[1];
+                    if (value.kind != Kind::Member || value.text != "length" || variables_.of(*value.kids[0]) != v) return false;
+                    if (made.kids[0]->kids[0]->mark & js::CATCH_READS) return false;
+                    isLength = true;
+                    removed.push_back({nullptr, nullptr, nullptr, false, false, i, k});
+                    continue;
+                }
+                if (to != v) {
+                    if (!lookPast(made) || read_[v] == turn_ || written_[v] == turn_) return false;
+                    continue;
+                }
+                Node& creation = *made.kids[0];
+                Node& literal = *creation.kids[1];
+                if (literal.kind != Kind::Array || (creation.kids[0]->mark & js::CATCH_READS)) return false;
+                const bool isWhole = isLength || (isIndex(*from) && from->text == std::to_string(literal.kids.size()) &&
+                    std::none_of(literal.kids.begin(), literal.kids.end(), [](const NodePtr& e) { return e->kind == Kind::Spread; }));
+                if (!isWhole || (kept_statements_ && !canWait(creation.kids[1]))) return false;
+                literal.kids.push_back(js::spread(std::move(spread.kids[1])));
+                removed.push_back({nullptr, nullptr, nullptr, false, false, i, k});
+                NodePtr next = std::move(s.kids[0]->kids[0]);
+                s.kids[0] = std::move(made.kids[0]);
+                if (!(next->mark & js::UNUSED)) {
+                    NodePtr array = variables_.node(v);
+                    auto& all = target.line->kids;
+                    all.insert(all.begin() + static_cast<std::ptrdiff_t>(at.statement) + 1,
+                               js::expression(js::assign(std::move(next), js::lengthOf(std::move(array)))));
+                }
+                finish(target, at, removed);
+                return true;
+            }
+        }
+        return false;
     }
 
     static Effect effectOf(const Evaluation& e) {

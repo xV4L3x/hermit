@@ -166,6 +166,8 @@ const char* const DELEGATE_WITH_FLAG =
     "r = check(ret.call(it, v), \"iterator.return() did not return\"); } "
     "else r = check(next.call(it, v), \"iterator.next() did not return\"); } }";
 
+const char* const SPREAD_INTO = "[...%2].reduce((i, v) => (%1[i] = v, i + 1), %1.length = %3)";
+
 // Makes a generator whose yields give [value, returning] behave as usual from
 // outside. Suspended at a yield, .return() resumes it, so that its `finally` runs;
 // in any other state the native method does.
@@ -346,14 +348,14 @@ std::optional<Statements> Writer::spreadBuiltin(const std::string& builtin, std:
         if (annot_ && annot_->spread) {
             const auto& targets = annot_->spread->targets;
             NodePtr array = js::array(list(*annot_->spread->list));
-            if (targets.empty()) return setDest(js::member(std::move(array), "length"));
+            if (targets.empty()) return setDest(js::lengthOf(std::move(array)));
             return statements(storeInAll(targets, std::move(array)),
-                              store(dest(), js::member(plain(targets.front()), "length")));
+                              store(dest(), js::lengthOf(plain(targets.front()))));
         }
         // Holes before the spread count in the length even if it adds nothing, as
         // the language says. The VM forgets those after another spread when
         // `source` is an empty iterable but not an array.
-        return setDest(js::raw("[...%2].reduce((i, v) => (%1[i] = v, i + 1), %1.length = %3)",
+        return setDest(js::raw(SPREAD_INTO,
                                js::list(arg(1), arg(2), arg(3))));
     }
 

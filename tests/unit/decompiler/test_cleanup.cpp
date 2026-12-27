@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include "decompiler/cleanup.h"
+#include "decompiler/expression.h"
 
 using namespace hbc;
 using namespace hbc::js;
@@ -387,4 +388,58 @@ TEST_CASE("clean view: a chain of tests as a switch", "[decompiler]") {
     CHECK_FALSE(isSwitch(inLoop(list(node(Kind::If, "", list(r(0), block(list(leave()))))))));
     CHECK(isSwitch(inLoop(list(node(Kind::While, "", list(r(0), block(list(leave()))))))));
     CHECK(isSwitch(inLoop(list(line(node(Kind::Continue))))));
+}
+
+TEST_CASE("clean view: destructuring", "[decompiler]") {
+    // r0 = r4.next(), with r4 the iterator.
+    auto next = [](uint32_t to = 0) {
+        return node(Kind::Line, "", list(
+            expression(assign(r(to), call(member(r(4), "next"), {}))),
+            node(Kind::If, "", list(member(r(to), "done"), expression(assign(r(to), assign(r(4), undefined()))),
+                                    expression(assign(r(to), member(r(to), "value")))))));
+    };
+    auto start = [] { return set(4, call(index(r(1), name("Symbol.iterator")), {})); };
+    auto close = [] { return line(raw("%1?.return?.();", list(r(4)))); };
+    auto unlessDone = [](Lines then) { return node(Kind::If, "", list(binary(r(4), "!==", undefined()), block(std::move(then)))); };
+    auto captured = [](const char* n) { return node(Kind::Captured, n); };
+    auto store = [&](const char* n) { return line(expression(assign(captured(n), r(0)))); };
+
+    CHECK(clean(list(start(), next(), close(), ret(r(0)))) == "[r0] = r1;\nreturn r0;\n");
+    CHECK(clean(list(start(), next(), set(2, undefined()), unlessDone(list(next(2))), unlessDone(list(close())), ret(array(list(r(2), r(0)))))) ==
+          "[r0, r2] = r1;\nreturn [r2, r0];\n");
+    // Nobody reads the first; the last can't be left out.
+    CHECK(clean(list(start(), next(), unlessDone(list(next())), close(), ret(r(0)))) == "[, r0] = r1;\nreturn r0;\n");
+    CHECK(clean(list(start(), next(), set(0, undefined()), unlessDone(list(next())), close(), ret(r(0)))) == "[, r0] = r1;\nreturn r0;\n");
+    CHECK(clean(list(start(), next(), close(), ret(r(1)))) == "[,] = r1;\nreturn r1;\n");
+    // next() can see what a store did, so the order counts.
+    CHECK(clean(list(start(), next(), store("a"), set(0, undefined()), unlessDone(list(next())), store("b"), unlessDone(list(close())))) ==
+          "[a, b] = r1;\n");
+    CHECK(clean(list(start(), next(), set(2, undefined()), unlessDone(list(next(2))), store("a"), unlessDone(list(close())), ret(r(2)))).rfind("r4 =", 0) == 0);
+    // Not closed, closed too early, used after.
+    CHECK(clean(list(start(), next(), ret(r(0)))).find("[r0]") == std::string::npos);
+    CHECK(clean(list(start(), close(), next(), close(), ret(r(0)))).rfind("r4 =", 0) == 0);
+    CHECK(clean(list(start(), next(), close(), ret(r(4)))).rfind("r4 =", 0) == 0);
+    // The `catch` could see r0.
+    CHECK(clean(list(node(Kind::Try, "e", list(block(list(start(), next(), close())), block(list(ret(r(0)))))))).find("[r0]") == std::string::npos);
+}
+
+TEST_CASE("clean view: spread", "[decompiler]") {
+    auto from = [](NodePtr at) { return raw(SPREAD_INTO, list(r(0), r(1), std::move(at))); };
+    auto one = [] { return array(list(literal("1"))); };
+    CHECK(clean(list(set(0, one()), set(2, from(literal("1"))), ret(r(0)))) == "return [1, ...r1];\n");
+    CHECK(clean(list(set(0, one()), set(2, from(literal("1"))), ret(array(list(r(0), r(2)))))) ==
+          "r0 = [1, ...r1];\nreturn [r0, r0.length];\n");
+    CHECK(clean(list(set(0, array(list(spread(r(4))))), set(2, lengthOf(r(0))), set(2, from(r(2))), ret(r(0)))) == "return [...r4, ...r1];\n");
+    // Not at the end of the array.
+    CHECK(clean(list(set(0, one()), set(2, from(literal("0"))), ret(r(0)))).find("reduce") != std::string::npos);
+    CHECK(clean(list(set(0, array(list(spread(r(4))))), set(2, from(literal("1"))), ret(r(0)))).find("reduce") != std::string::npos);
+
+    auto apply = [](NodePtr callee, NodePtr self) {
+        return ret(call(name("Reflect.apply"), list(std::move(callee), std::move(self), array(list(spread(r(2)))))));
+    };
+    CHECK(clean(list(apply(r(0), undefined()))) == "return r0(...r2);\n");
+    CHECK(clean(list(apply(member(r(0), "x"), undefined()))) == "return (0, r0.x)(...r2);\n");
+    CHECK(clean(list(apply(member(r(0), "x"), r(0)))) == "return r0.x(...r2);\n");
+    CHECK(clean(list(apply(member(r(0), "x"), r(1)))) == "return Reflect.apply(r0.x, r1, [...r2]);\n");
+    CHECK(clean(list(ret(call(name("Reflect.construct"), list(r(0), array(list(r(1)))))))) == "return new r0(r1);\n");
 }

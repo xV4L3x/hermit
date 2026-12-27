@@ -9,7 +9,8 @@ The release workflow publishes the section of the version being released.
 - `decompile --clean`, and `decompile(..., clean=True)` in Python: values are
   written where they are used (`param_0.list.push(g(1))` instead of a register for each
   step), and assignments that nothing in the function reads are left out. Calls, getters
-  and exceptions stay in the same order. The default output,
+  and exceptions stay in the same order. It also writes `else if`, `switch`, object and
+  array literals, `[a, b] = o` and `f(...a, ...b)`, which the default output spells out. The default output,
   one line per instruction, is the same as before.
 - HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable
   whose name begins with `return`, `break` or `continue`, such as `returnCode`: the

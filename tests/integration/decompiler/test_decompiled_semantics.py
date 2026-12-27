@@ -1217,6 +1217,20 @@ CLEAN_SAMPLES = {
         " if (a === 0) { out.push('A'); } else if (a === 1) { out.push('B'); if (i === 3) break; } else if (a === null) { out.push('C'); }"
         " else if (a === undefined) out.push('U'); else if (a === NaN) out.push('N'); else if (a === 'x') return out; else out.push('D'); }"
         " return out; }", ["0", "1", "2", "null", "", "NaN", "'x'", "-0"]),
+    "destructuring": (
+        "function f(n, bad) { var log = [], seen; var o = {[Symbol.iterator]() { log.push('start'); var i = 0; return {next() { log.push('next', seen);"
+        " if (i === bad) throw 'bad'; return {done: i >= n, value: i++}; }, return() { log.push('return'); return {}; }}; }};"
+        " try { var [a, b] = o; log.push(a, b); var [, c, , d] = o; log.push(c, d); [a, b] = [b, a]; log.push(a, b); [seen, c] = o; log.push(seen, c);"
+        " [] = o; [,] = o; [a, , ] = o; log.push(a); var t = {}; [t.x, t[log.length]] = o; log.push(Object.values(t));"
+        " var [p, [q, r] = [8, 9], s = 5] = [1, , undefined]; log.push(p, q, r, s); var [h, ...rest] = o; log.push(h, rest);"
+        " for (var [k, v] of [[1, 2], [3]]) log.push(k, v); } catch (e) { log.push('caught', e, a, b, c); } (() => seen)(); return log; }",
+        ["0", "1", "2", "3", "9", "3, 1", "3, 0", "0, 0"]),
+    "spreads": (
+        "function f(t) { var log = [], n = 0, it = (k) => ({*[Symbol.iterator]() { log.push('it' + k); if (k === t) throw k; for (var i = 0; i < k; i++) yield ++n; }});"
+        " var o = {k: 1, m() { return [this && this.k, arguments.length, ...arguments]; }}; function C() { this.a = [...arguments]; }"
+        " try { log.push([...it(1), ...it(2), 'x'], [0, ...it(0), ...it(2)], o.m(...it(1), ...it(2)), (0, o.m).call(null, ...it(1), ...it(3)).length,"
+        " new C(...it(1), 'y', ...it(2)), Math.max(...it(3), ...it(1)), ((...z) => z)(...it(2), ...it(2)), [1, ...(t ? it(4) : [])]); o.gone(...it(1), ...it(5)); }"
+        " catch (e) { log.push(typeof e === 'number' ? e : e.name); } return log; }", ["0", "1", "2", "3", "4", "5"]),
     "loop_tests": (
         "function f(n) { var out = [], fs = [], i = 0; do { let j = i * 2; fs.push(() => j++); out.push(i); i += 1; } while (fs[i - 1]() < n);"
         " do { i--; if (i === 2) continue; out.push(-i); } while (out[out.length - 1] < 0 && i > 0);"

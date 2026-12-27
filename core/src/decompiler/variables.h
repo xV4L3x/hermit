@@ -55,6 +55,9 @@ public:
 
     bool isNumbered(uint32_t v) const { return v < numbered_.size() && numbered_[v]; }
 
+    bool isRegister(uint32_t v) const { return v < numbered_.size(); }
+    js::NodePtr node(uint32_t reg) const { return js::reg(reg, facts_.regNames[reg]); }
+
     // Whether only the assignments written in the code change it.
     bool isPlain(uint32_t v) const { return !paramsAliased_ || isNumbered(v); }
 
