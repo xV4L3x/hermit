@@ -17,7 +17,8 @@ namespace hbc::js {
 enum class Kind : uint8_t {
     // Expressions. `text` and `kids` hold:
     Reg,          // register `number`; text: how it is written (r1, param_0, module_2.App)
-    Name,         // text: a variable, or a path that has no side effects (Reflect.apply); `number`: maybe CAUGHT
+    Name,         // text: a variable, or a path that has no side effects (Reflect.apply); `number`:
+                  // CAUGHT, GLOBAL or CHANGES if it is one of those
     Literal,      // text: a constant, or a regular expression
     Captured,     // `number`: which captured variable; text: its name
     Code,         // text: the source of a function or class, on one line
@@ -25,7 +26,7 @@ enum class Kind : uint8_t {
     Class,        // Function (the constructor), and optionally the class it extends; text: "class" and its name
     Member,       // object; text: the property, any string
     Index,        // object, key
-    Call,         // callee, arguments...
+    Call,         // callee, arguments...; `number`: maybe EXPLICIT_THIS
     New,          // callee, arguments...
     Unary,        // operand; text: the operator, before it
     Postfix,      // operand; text: the operator, after it
@@ -69,8 +70,16 @@ enum class Kind : uint8_t {
     Case,         // labels..., Block; text: "default" if it is that one too
 };
 
-// `number` of a Name that is the parameter of the `catch` around it.
-inline constexpr uint32_t CAUGHT = 1;
+// `number` of a Name:
+inline constexpr uint32_t CAUGHT = 1;   // the parameter of the `catch` around it
+inline constexpr uint32_t GLOBAL = 2;   // a global variable: it may not exist, or have a getter
+inline constexpr uint32_t CHANGES = 3;  // a variable that other functions can assign
+// `number` of a Call written `f.call(o, ...)` because its `this` is not where f comes from.
+inline constexpr uint32_t EXPLICIT_THIS = 1;
+
+// `mark` of a Reg, set by cleanUp():
+inline constexpr uint8_t LAST_READ = 1;    // nothing reads this value after here, a `catch` included
+inline constexpr uint8_t CATCH_READS = 2;  // assigned here, and a `catch` around may read it
 
 struct Node;
 using NodePtr = std::unique_ptr<Node>;
@@ -78,13 +87,14 @@ using Lines = std::vector<NodePtr>;  // the statements of a block
 
 struct Node {
     Kind                 kind;
+    uint8_t              mark = 0;
     uint32_t             number = 0;
     std::string          text;
     std::vector<NodePtr> kids;
 };
 
 inline NodePtr node(Kind kind, std::string text = {}, std::vector<NodePtr> kids = {}, uint32_t number = 0) {
-    return std::make_unique<Node>(Node{kind, number, std::move(text), std::move(kids)});
+    return std::make_unique<Node>(Node{kind, 0, number, std::move(text), std::move(kids)});
 }
 
 // A vector of nodes: an initializer_list can't be moved from.
@@ -168,6 +178,11 @@ NodePtr negate(NodePtr c);
 // `return`, `throw`, `break` or `continue`.
 bool leaves(const Lines& lines);
 bool endsFlow(const Node& line);  // the same, of one line
+
+bool fallsThrough(const Lines& lines);   // not `leaves`: looks into an `if` with an `else` too
+
+// Whether `n`, in the body of a loop with this label or "", has a `continue` of that loop.
+bool continues(const Node& n, const std::string& label, bool inOtherLoop = false);
 
 // Whether `word` is anywhere in the code, comments and strings included.
 bool mentions(const Node& n, const std::string& word);

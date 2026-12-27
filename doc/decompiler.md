@@ -33,8 +33,8 @@ In Python: `HBCFile.decompile(func_index, nested=False, clean=False)`.
 | nested | written in place | registers and captured variables declared | running the code, or reading a function with its closures |
 
 Both show one line per instruction, which is what to read when patching. The clean
-view, in either mode, writes constants and copies of a register in the place where
-they are used, and leaves out the assignments that nothing reads any more:
+view, in either mode, writes values in the place where they are used, and leaves out
+the assignments that nothing reads any more:
 
 ```js
 r3 = param_1;             // default
@@ -42,13 +42,27 @@ param_0 = 3;
 if (r3 > param_0) {
 
 if (param_1 > 3) {        // clean
+
+r5 = param_0.list;        // default
+r3 = g(param_0.a);
+r3 = r5.push.call(r5, r3);
+
+param_0.list.push(g(param_0.a));  // clean
 ```
 
-A value also goes into branches and loops, as long as nothing on the way assigns the
+Constants and copies also go into branches and loops, as long as nothing on the way assigns the
 register, or the one it is a copy of. Whether an assignment is needed is decided on the
 whole function. If its value does something, such as a call, that stays without
 the assignment. A function that nothing uses is kept: it is code that would not be
 seen anywhere else.
+
+Any other expression goes into the statement that uses it if that is the only one to
+read the register, is in the same block, and the order of what the code does stays the
+same. Getters, calls, conversions that can call `valueOf`, exceptions, and reads of
+variables that other functions can assign are never swapped, and what a `catch` reads
+is there when the exception comes. Nothing moves past a `yield` or an `await`, into
+code that may not run, or where the line would get much longer than 100 characters.
+`(0, o.f)(x)` is a call of `o.f` without `this`.
 
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the
@@ -184,7 +198,9 @@ the functions that Babel makes of a class, and that is what hermit shows.
    every way through the function backwards (jumps, turns of a loop, and exceptions
    from any statement that can throw) to find the assignments that nothing reads. In
    sloppy functions that use `arguments` the parameters are not moved: in JavaScript
-   the two are tied, in Hermes they are not.
+   the two are tied, in Hermes they are not. Last, `decompiler/join.cpp` puts the
+   expressions together: `Evaluator` lists what a statement does in the order of the
+   language, and a value moves only if it can change places with all that is in between.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.
@@ -224,7 +240,8 @@ written. The type of the error doesn't.
   has a `call` property of its own.
 - Destructuring and object rest are spelled out rather than written as
   `[a, b] = o` and `{a, ...rest} = o`.
-- Expressions are not joined together: there is one assignment per instruction.
+- Expressions are joined together only in the clean view, and object and array
+  literals are filled one property at a time.
 
 `ROADMAP.md` lists what is planned about them.
 

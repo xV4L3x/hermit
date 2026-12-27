@@ -32,11 +32,11 @@ TEST_CASE("clean view: constants and copies go where they are used", "[decompile
 }
 
 TEST_CASE("clean view: a value is not used after its source changed", "[decompiler]") {
-    CHECK(clean(list(set(0, r(1)), set(1, call(name("g"), {})), ret(binary(r(0), "+", r(1))))) ==
-          "r0 = r1;\nr1 = g();\nreturn r0 + r1;\n");
+    CHECK(clean(list(set(0, r(1)), set(1, call(name("g"), {})), ret(array(list(r(0), r(1), r(1)))))) ==
+          "r0 = r1;\nr1 = g();\nreturn [r0, r1, r1];\n");
     // Swap: r1 is not read again.
-    CHECK(clean(list(set(2, r(0)), set(0, r(1)), set(1, r(2)), ret(binary(r(0), "-", r(1))))) ==
-          "r2 = r0;\nr0 = r1;\nreturn r0 - r2;\n");
+    CHECK(clean(list(set(2, r(0)), set(0, r(1)), set(1, r(2)), ret(array(list(r(0), r(1), r(0), r(1)))))) ==
+          "r2 = r0;\nr0 = r1;\nreturn [r0, r2, r0, r2];\n");
     auto step = line(expression(postfix(r(0), "++")));
     CHECK(clean(list(set(0, literal("1")), std::move(step), ret(r(0)))) == "r0 = 1;\nr0++;\nreturn r0;\n");
 }
@@ -62,7 +62,7 @@ TEST_CASE("clean view: arguments and this", "[decompiler]") {
     CHECK(clean(code(), true) == "arguments[0] = 1;\nreturn param_0;\n");
     CHECK(clean(code(), false) == "r0 = param_0;\narguments[0] = 1;\nreturn r0;\n");
     CHECK(clean(list(set(0, name("this")), ret(r(0)))) == "return this;\n");
-    CHECK(clean(list(set(0, name("this")), ret(r(0))), true, true) == "r0 = this;\nreturn r0;\n");
+    CHECK(clean(list(set(0, name("this")), ret(array(list(r(0), r(0))))), true, true) == "r0 = this;\nreturn [r0, r0];\n");
 }
 
 TEST_CASE("clean view: code with registers in its text", "[decompiler]") {
@@ -87,7 +87,7 @@ TEST_CASE("clean view: assignments that nothing reads, across blocks", "[decompi
     CHECK(clean(list(set(0, g()), node(Kind::If, "", list(r(1), block(list(ret(r(0)))))), ret(r(2)))) ==
           "r0 = g();\nif (r1) {\n  return r0;\n}\nreturn r2;\n");
     CHECK(clean(list(set(0, r(4)), node(Kind::If, "", list(r(1), block(list(set(0, g()), use(r(0)))), block(list(use(r(2)))))))) ==
-          "if (r1) {\n  r0 = g();\n  f(r0);\n} else {\n  f(r2);\n}\n");
+          "if (r1) {\n  f(g());\n} else {\n  f(r2);\n}\n");
     // What the value does stays; reading a property can run a getter.
     CHECK(clean(list(set(0, g()), set(0, member(r(1), "x")))) == "g();\nr0 = r1.x;\n");
     // A chain, and an `if` left with nothing in it.
@@ -143,12 +143,12 @@ TEST_CASE("clean view: values go into other blocks", "[decompiler]") {
     CHECK(clean(list(set(0, literal("1")), when(list(set(0, g()))), ret(r(0)))) ==
           "r0 = 1;\nif (r4) {\n  r0 = g();\n}\nreturn r0;\n");
     CHECK(clean(list(set(0, literal("1")), when(list(set(0, g()), ret(r(0)))), ret(r(0)))) ==
-          "if (r4) {\n  r0 = g();\n  return r0;\n}\nreturn 1;\n");
+          "if (r4) {\n  return g();\n}\nreturn 1;\n");
     // What a branch learns is not known after it; nor is a copy whose source it assigns.
     CHECK(clean(list(set(0, g()), when(list(set(0, literal("1")), use(r(0)))), ret(r(0)))) ==
           "r0 = g();\nif (r4) {\n  r0 = 1;\n  f(1);\n}\nreturn r0;\n");
     CHECK(clean(list(set(0, r(1)), when(list(set(1, g()), use(r(1)))), ret(r(0)))) ==
-          "r0 = r1;\nif (r4) {\n  r1 = g();\n  f(r1);\n}\nreturn r0;\n");
+          "r0 = r1;\nif (r4) {\n  f(g());\n}\nreturn r0;\n");
 
     // In a loop: only what no turn assigns, also in the test.
     CHECK(clean(list(set(0, literal("1")), set(2, literal("2")),
@@ -183,4 +183,91 @@ TEST_CASE("clean view: values go into other blocks", "[decompiler]") {
               oneCase("1", list(set(0, g()))), oneCase("2", list(use(r(0)), leave(Kind::Break))),
               oneCase("3", list(use(r(0)))))))) ==
           "r0 = 1;\nswitch (r1) {\n  case 1:\n    r0 = g();\n  case 2:\n    f(r0);\n    break;\n  case 3:\n    f(1);\n}\n");
+}
+
+TEST_CASE("clean view: expressions go into the statement that uses them", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    auto h = [] { return call(name("h"), {}); };
+    auto x = [](uint32_t of) { return member(r(of), "x"); };
+    auto store = [](NodePtr target, NodePtr value) { return line(expression(assign(std::move(target), std::move(value)))); };
+
+    CHECK(clean(list(set(0, x(1)), set(2, binary(r(0), "+", literal("1"))), ret(r(2)))) == "return r1.x + 1;\n");
+    CHECK(clean(list(set(0, g()), store(x(1), r(0)))) == "r1.x = g();\n");
+    CHECK(clean(list(set(0, binary(r(1), "<", r(2))), node(Kind::If, "", list(r(0), block(list(use(r(1)))))))) ==
+          "if (r1 < r2) {\n  f(r1);\n}\n");
+    // Read twice, or by something else later.
+    CHECK(clean(list(set(0, g()), ret(binary(r(0), "+", r(0))))) == "r0 = g();\nreturn r0 + r0;\n");
+    CHECK(clean(list(set(0, g()), use(r(0)), ret(r(0)))) == "r0 = g();\nf(r0);\nreturn r0;\n");
+
+    // Two calls: only if they stay in order.
+    auto both = [&](uint32_t first, uint32_t second) {
+        return clean(list(set(0, g()), set(2, h()), ret(call(name("f"), list(r(first), r(second))))));
+    };
+    CHECK(both(0, 2) == "return f(g(), h());\n");
+    CHECK(both(2, 0) == "r0 = g();\nreturn f(h(), r0);\n");
+    // Not past a store, nor after a register it reads changed; an object can wait.
+    CHECK(clean(list(set(0, x(1)), store(x(2), literal("1")), ret(r(0)))) == "r0 = r1.x;\nr2.x = 1;\nreturn r0;\n");
+    CHECK(clean(list(set(0, unary("!", r(1))), set(1, g()), ret(array(list(r(0), r(1), r(1)))))) ==
+          "r0 = !r1;\nr1 = g();\nreturn [r0, r1, r1];\n");
+    CHECK(clean(list(set(0, unary("!", r(1))), set(1, g()), ret(binary(r(0), "===", r(1))))) == "return !r1 === g();\n");
+    CHECK(clean(list(set(0, object({})), use(r(1)), ret(r(0)))) == "f(r1);\nreturn {};\n");
+    // A variable that others can assign: past a read of another one, not past a call.
+    auto captured = [](uint32_t which) { return node(Kind::Captured, "c" + std::to_string(which), {}, which); };
+    CHECK(clean(list(set(0, captured(1)), set(2, captured(2)), ret(array(list(r(2), r(0)))))) == "return [c2, c1];\n");
+    CHECK(clean(list(set(0, captured(1)), use(r(1)), ret(r(0)))) == "r0 = c1;\nf(r1);\nreturn r0;\n");
+    // Where it may not run.
+    CHECK(clean(list(set(0, g()), ret(conditional(r(1), r(0), r(2))))) == "r0 = g();\nreturn r1 ? r0 : r2;\n");
+    CHECK(clean(list(set(0, g()), node(Kind::While, "", list(r(0), block(list(use(r(1)))))))) ==
+          "r0 = g();\nwhile (r0) {\n  f(r1);\n}\n");
+}
+
+TEST_CASE("clean view: joined expressions keep their meaning", "[decompiler]") {
+    auto g = [] { return call(name("g"), {}); };
+    auto x = [](uint32_t of) { return member(r(of), "x"); };
+
+    // Not a method, nor a direct eval.
+    CHECK(clean(list(set(0, x(1)), ret(call(r(0), {})))) == "return (0, r1.x)();\n");
+    CHECK(clean(list(set(0, node(Kind::Name, "eval", {}, GLOBAL)), ret(call(r(0), list(r(1)))))) == "return (0, eval)(r1);\n");
+    CHECK(clean(list(set(0, x(1)), ret(construct(r(0), {})))) == "return new r1.x();\n");
+    // No error for a missing global.
+    CHECK(clean(list(set(0, node(Kind::Name, "gone", {}, GLOBAL)), ret(unary("typeof ", r(0))))) ==
+          "r0 = gone;\nreturn typeof r0;\n");
+
+    // With an explicit `this`: a method if it comes from there. If not, `.call` would
+    // fail before the argument is computed.
+    auto withThis = [&](uint32_t self) {
+        auto made = call(member(r(0), "call"), list(r(self), r(2)));
+        made->number = EXPLICIT_THIS;
+        return clean(list(set(0, x(1)), set(2, g()), ret(std::move(made))));
+    };
+    CHECK(withThis(1) == "return r1.x(g());\n");
+    CHECK(withThis(4) == "r0 = r1.x;\nr2 = g();\nreturn r0.call(r4, r2);\n");
+
+    // A `{` can't start a statement.
+    CHECK(clean(list(set(0, object({})), line(expression(assign(x(0), r(1)))))) == "({}).x = r1;\n");
+    // A function takes the name of a variable, not of a property.
+    auto function = [] {
+        return paren(node(Kind::Sequence, "", list(literal("0"), node(Kind::Function, "function() {", list(block())))));
+    };
+    CHECK(clean(list(set(0, function()), use(r(0)))) == "f(function() {\n});\n");
+    CHECK(clean(list(set(0, function()), line(expression(assign(name("c"), r(0)))))) == "c = (0, function() {\n});\n");
+
+    // What a `catch` reads is there when the exception comes.
+    auto attempt = [&](Lines body) {
+        return clean(list(node(Kind::Try, "e", list(block(std::move(body)), block(list(ret(r(2))))))));
+    };
+    CHECK(attempt(list(set(0, g()), set(2, x(1)), use(r(0)))) == "try {\n  r0 = g();\n  r2 = r1.x;\n  f(r0);\n} catch (e) {\n  return r2;\n}\n");
+    CHECK(attempt(list(set(2, g()), use(r(2)))) == "try {\n  r2 = g();\n  f(r2);\n} catch (e) {\n  return r2;\n}\n");
+
+    // The test of a do-while is outside of the block, where a `let` is not seen.
+    auto repeat = [&](NodePtr value) {
+        return clean(list(node(Kind::DoWhile, "", list(block(list(use(r(1)), set(0, std::move(value)))), r(0)))));
+    };
+    CHECK(repeat(x(1)) == "do {\n  f(r1);\n} while (r1.x);\n");
+    CHECK(repeat(node(Kind::Captured, "c")) == "do {\n  f(r1);\n  r0 = c;\n} while (r0);\n");
+
+    // Comments follow, unless the code says the same.
+    auto noted = set(0, x(1));
+    noted->text = "  // r1.x, here";
+    CHECK(clean(list(std::move(noted), use(r(0)))) == "f(r1.x);  // here\n");
 }

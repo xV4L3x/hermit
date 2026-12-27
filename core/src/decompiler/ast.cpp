@@ -304,7 +304,8 @@ private:
     void indent(int level) { out_.append(static_cast<size_t>(level) * 2, ' '); }
 
     void print(const Node& n, int atLeast) {
-        const bool parens = precedence(n) < atLeast;
+        // At the start of a statement, the `{` of an object would open a block.
+        const bool parens = precedence(n) < atLeast || (n.kind == Kind::Object && atLeast >= CALL);
         if (parens) out_ += '(';
         print(n);
         if (parens) out_ += ')';
@@ -388,6 +389,24 @@ bool endsFlow(const Node& line) {
         case Kind::Return: case Kind::Throw: case Kind::Break: case Kind::Continue: return true;
         default: return false;
     }
+}
+
+bool fallsThrough(const Lines& lines) {
+    for (size_t i = lines.size(); i-- > 0;) {
+        const Node& n = *lines[i];
+        if (n.kind == Kind::Note) continue;
+        if (n.kind == Kind::If && n.kids.size() > 2) return fallsThrough(n.kids[1]->kids) || fallsThrough(n.kids[2]->kids);
+        return !endsFlow(n);
+    }
+    return true;
+}
+
+bool continues(const Node& n, const std::string& label, bool inOtherLoop) {
+    if (n.kind == Kind::Function) return false;
+    if (n.kind == Kind::Continue) return n.text.empty() ? !inOtherLoop : n.text == label;
+    const bool isLoop = n.kind == Kind::While || n.kind == Kind::DoWhile || n.kind == Kind::For;
+    return std::any_of(n.kids.begin(), n.kids.end(),
+                       [&](const NodePtr& k) { return continues(*k, label, inOtherLoop || isLoop); });
 }
 
 std::string print(const Node& n) {

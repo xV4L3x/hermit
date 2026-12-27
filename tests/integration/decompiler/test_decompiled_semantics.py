@@ -1179,6 +1179,35 @@ CLEAN_SAMPLES = {
         "function f(a, b) { var x = b, y = 'y'; switch (a) { case 0: x = 'zero'; case 1: y = x; b = 1; break;"
         " case 2: return [x, y]; case 3: y = 3; default: x = y; } return [a, b, x, y]; }",
         ["0, 9", "1, 9", "2, 9", "3, 9", "4, 9"]),
+    "order_of_effects": (
+        "function f(t) { var log = [], o = {}, n = 0; ['a', 'b', 'c'].forEach((k) => Object.defineProperty(o, k,"
+        " {get() { log.push(k); if (k === t) throw k; return {valueOf() { log.push('v' + k); return n++; }}; }, set(v) { log.push('=' + k); }}));"
+        " var id = (x) => { log.push(x); return x; };"
+        " try { var x = o.a, y = o.b; log.push(y + x); o.c = o.b - o.a; var z = o.c; id('call'); log.push(z < x, [id(1), o.a * 1, id(2)]);"
+        " var k = id('key'), w = id('value'); o[k] = w; ({[o.b]: id('p')})[id('q')]; } catch (e) { log.push('caught ' + e); }"
+        " return log; }", ["0", "'a'", "'b'", "'c'"]),
+    "changed_by_a_call": (
+        "function f(a) { var n = a, bump = () => ++n, t = n; bump(); var u = n, v = bump(), w = n; return [t, u, v, w, n + bump() + n]; }",
+        ["1", "'s'"]),
+    "callees": (
+        "function f(o) { 'use strict'; var log = [], arg = (x) => { log.push(x); return x; };"
+        " var p = {n: 'p', m(x) { return [this === undefined ? 'none' : this.n, x]; }, k: {n: 'k', m(x) { return this.n + x; }}};"
+        " log.push((0, p.m)(arg(1)), p.m(arg(2)), p.m.call({n: 'other'}, arg(3)), p.k.m(arg(4)), p[arg('m')](arg(5)));"
+        " for (var g of [() => o.gone(arg(6)), () => (0, o.gone)(arg(7)), () => o.gone.call(p, arg(8)), () => new o.C(arg(9)),"
+        " () => typeof missing_global, () => missing_global, () => (0, eval)('typeof log')])"
+        " try { log.push(g()); } catch (e) { log.push(e.name); } return log; }", ["{}", "{C: function (x) { this.x = x; }}"]),
+    "names_of_functions": (
+        "function f() { var a = function () {}, o = {b: function () {}, c: () => 1}, l = [function () {}, () => 2];"
+        " o.d = function () {}; var e; e = () => a; return [a, o.b, o.c, o.d, e, l[0], l[1], (() => function () {})()].map((g) => g.name); }",
+        [""]),
+    "seen_by_the_catch": (
+        "function f(o) { var a = 'a', b = 'b'; try { var t = o.x; a = 'a2'; var u = o.y.z; b = 'b2'; t(u); a = t; b = o.w.w; }"
+        " catch (e) { return [a, b, typeof t, u]; } return [a, b]; }",
+        ["null", "{}", "{x: 1, y: {z: 2}}", "{x() {}, y: 1}", "{x() {}, y: 1, w: 1}"]),
+    "loop_tests": (
+        "function f(n) { var out = [], fs = [], i = 0; do { let j = i * 2; fs.push(() => j++); out.push(i); i += 1; } while (fs[i - 1]() < n);"
+        " do { i--; if (i === 2) continue; out.push(-i); } while (out[out.length - 1] < 0 && i > 0);"
+        " return [out, fs.map((g) => g())]; }", ["0", "5"]),
     "conditional": ("function f(a) { var r = 1; if (a) r = 2; var s = r; r = 3; return [r, s]; }", ["0", "1"]),
 }
 
@@ -1189,7 +1218,7 @@ CLEAN_SAMPLES = {
 @pytest.mark.parametrize("version", VERSIONS)
 def test_clean_view(version, sample, opt, nested, tmp_path):
     source, calls = CLEAN_SAMPLES[sample]
-    if sample == "unused_results" and not nested:
+    if any(w in source for w in ("=>", "function (")) and not nested:
         pytest.skip("has inner functions, which only the nested mode writes")
     if sample == "sloppy_arguments":  # Hermes never ties `arguments` to the parameters
         source = source.replace("{", "{ 'use strict';", 1)

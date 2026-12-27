@@ -8,7 +8,7 @@ from cli import modules_view
 
 class DecompileCommand:
     def cmd_decompile(self, args: list[str]) -> None:
-        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]; all take --clean  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place; --clean: constants and copies written where they are used)"""
+        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]; all take --clean  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place; --clean: values written where they are used)"""
         proj = self._require_project()
         if not args:
             self.console.print("Usage: decompile func:<N|name> [--nested]  |  decompile module:<id>  |  "

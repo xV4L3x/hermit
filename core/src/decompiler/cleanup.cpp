@@ -2,6 +2,8 @@
 
 #include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
+#include "decompiler/join.h"
+#include "decompiler/variables.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -22,66 +24,52 @@ using js::Lines;
 using js::Node;
 using js::NodePtr;
 
-constexpr uint32_t NONE = UINT32_MAX;
-
-bool mentionsArguments(const Node& n) {
-    if (n.kind == Kind::Function) return false;
-    if (n.kind == Kind::Name && n.text == "arguments") return true;
-    for (const auto& k : n.kids)
-        if (mentionsArguments(*k)) return true;
-    return false;
-}
+constexpr uint32_t NONE = Variables::NONE;
 
 class Cleanup {
 public:
-    Cleanup(const Lines& code, const CleanupFacts& facts) : facts_(facts) {
-        for (uint32_t r = 0; r < facts.regNames.size(); r++) ids_.emplace(facts.regNames[r], r);
-        registers_ = static_cast<uint32_t>(facts.regNames.size());
-        auto add = [&](const std::string& name) { ids_.emplace(name, static_cast<uint32_t>(ids_.size())); };
-        for (const auto& p : facts.paramNames) add(p);
-        add("this");
-        add("globalThis");
-        // Two registers never have the same name, so the numbers above are the indices.
-        values_.resize(ids_.size());
-        copies_.resize(ids_.size());
-        if (!facts.isStrict)
-            for (const auto& n : code) paramsAliased_ |= mentionsArguments(*n);
-    }
+    Cleanup(const Lines& code, const CleanupFacts& facts)
+        : variables_(code, facts), values_(variables_.size()), copies_(variables_.size()) {}
 
     void run(Lines& code) {
         forwardAll(code);
+        const bool loops = std::any_of(code.begin(), code.end(), [](const NodePtr& n) { return hasLoop(*n); });
         do {
             removed_ = false;
             // Each turn finds what is used one loop further away.
-            do {
+            changed_ = loops;
+            while (changed_) {
                 changed_ = false;
                 flow(code, none());
-            } while (changed_);
+            }
             prune_ = true;
             flow(code, none());
             prune_ = false;
             tidy(code);
             atLoop_.clear();
         } while (removed_);
+        joinExpressions(code, variables_);
+        tidy(code);
     }
 
 private:
+    // Whether there is a loop among the statements with blocks.
+    static bool hasLoop(const Node& n) {
+        if (n.kind == Kind::While || n.kind == Kind::DoWhile || n.kind == Kind::For) return true;
+        if (n.kind == Kind::Line || n.kind == Kind::Note) return false;
+        return std::any_of(n.kids.begin(), n.kids.end(), [](const NodePtr& k) { return hasLoop(*k); });
+    }
+
     // ---- Variables ----------------------------------------------------------
 
-    // The variable that this node reads or writes, NONE for any other expression: the
-    // text of a register can also be what it holds, like `module_2.App`.
-    uint32_t variable(const Node& n) const {
-        if (n.kind == Kind::Reg && n.number < registers_ && facts_.regNames[n.number] == n.text) return n.number;
-        if (n.kind != Kind::Reg && n.kind != Kind::Name) return NONE;
-        const auto it = ids_.find(n.text);
-        return it == ids_.end() ? NONE : it->second;
-    }
-    bool isNumbered(uint32_t v) const { return v < registers_ && facts_.regNames[v] == "r" + std::to_string(v); }
+    uint32_t variable(const Node& n) const { return variables_.of(n); }
+    uint32_t assigned(const Node& statement) const { return variables_.assigned(statement); }
+    bool isNumbered(uint32_t v) const { return variables_.isNumbered(v); }
 
     // Calls `write` on the registers that `n` assigns, and `read` on the ones it reads.
     template <typename Write, typename Read>
-    static void visit(const Node& n, Write write, Read read) {
-        auto target = [&](const Node& t) { t.kind == Kind::Reg ? write(t) : visit(t, write, read); };
+    static void visit(Node& n, Write write, Read read) {
+        auto target = [&](Node& t) { t.kind == Kind::Reg ? write(t) : visit(t, write, read); };
         switch (n.kind) {
             case Kind::Function: return;
             case Kind::Reg:
@@ -158,7 +146,7 @@ private:
         for (size_t i = from; i < to; i++) forget(uint32_t{assigned_[i]});
     }
     // Forgets what `n` assigns anywhere, for code that can run after some of it.
-    void forgetAssignedIn(const Node& n) {
+    void forgetAssignedIn(Node& n) {
         visit(n, [&](const Node& t) { forget(variable(t)); forget(t.number); }, [](const Node&) {});
         forgetParameters(n);
     }
@@ -168,7 +156,7 @@ private:
         for (const auto& k : n.kids) forgetParameters(*k);
     }
     void forgetNamed(const std::string& name) {
-        if (const auto it = ids_.find(name); it != ids_.end()) forget(it->second);
+        forget(variables_.named(name));
     }
 
     bool isConstant(const Node& n) const { return n.kind == Kind::Literal && n.text[0] != '/'; }  // not a regexp: a new object
@@ -177,15 +165,8 @@ private:
     bool canStandFor(const Node& value, uint32_t to) const {
         if (isConstant(value)) return true;
         const uint32_t from = variable(value);
-        if (from == NONE || !canMove(value)) return false;
+        if (from == NONE || !variables_.canMove(value)) return false;
         return !isNumbered(from) || isNumbered(to);  // the name of a parameter says more than r3
-    }
-
-    // Whether it makes no difference when, or if, this variable is read.
-    bool canMove(const Node& variableNode) const {
-        if (variableNode.text == "this") return !facts_.derivedConstructor;
-        const uint32_t v = variable(variableNode);
-        return !paramsAliased_ || isNumbered(v) || variableNode.text == "globalThis";
     }
 
     static size_t timesIn(const std::string& text, char placeholder) {
@@ -239,13 +220,6 @@ private:
         return false;
     }
 
-    // The target of a statement `register = value`, else NONE.
-    uint32_t assigned(const Node& statement) const {
-        if (statement.kind != Kind::Expression || statement.kids[0]->kind != Kind::Assign) return NONE;
-        const Node& target = *statement.kids[0]->kids[0];
-        return target.kind == Kind::Reg ? variable(target) : NONE;
-    }
-
     void forward(Node& line) {
         if (line.kind != Kind::Line) return;
         const bool explained = hasComment(line);  // the comment is about the value: it stays there
@@ -268,27 +242,6 @@ private:
             if (n->kind == Kind::Line) forward(*n);
             else if (n->kind != Kind::Note) enter(*n, NO_LABEL);
         }
-    }
-
-    // Whether the code after `lines` can be reached from their end.
-    static bool fallsThrough(const Lines& lines) {
-        for (size_t i = lines.size(); i-- > 0;) {
-            const Node& n = *lines[i];
-            if (n.kind == Kind::Note) continue;
-            if (n.kind == Kind::If && n.kids.size() > 2) return fallsThrough(n.kids[1]->kids) || fallsThrough(n.kids[2]->kids);
-            return !js::endsFlow(n);
-        }
-        return true;
-    }
-
-    // Whether `n`, in the body of a loop, has a `continue` of that loop.
-    static bool continues(const Node& n, const std::string& label, bool inOtherLoop = false) {
-        if (n.kind == Kind::Function) return false;
-        if (n.kind == Kind::Continue) return n.text.empty() ? !inOtherLoop : n.text == label;
-        const bool isLoop = n.kind == Kind::While || n.kind == Kind::DoWhile || n.kind == Kind::For;
-        for (const auto& k : n.kids)
-            if (continues(*k, label, inOtherLoop || isLoop)) return true;
-        return false;
     }
 
     void enter(Node& n, const std::string& label) {
@@ -319,8 +272,8 @@ private:
                 if (n.kids.size() > 2) forwardAll(n.kids[2]->kids);
                 const size_t end = assigned_.size();
                 goBackTo(before);
-                if (fallsThrough(n.kids[1]->kids)) forgetAssigned(start, middle);
-                if (n.kids.size() > 2 && fallsThrough(n.kids[2]->kids)) forgetAssigned(middle, end);
+                if (js::fallsThrough(n.kids[1]->kids)) forgetAssigned(start, middle);
+                if (n.kids.size() > 2 && js::fallsThrough(n.kids[2]->kids)) forgetAssigned(middle, end);
                 return;
             }
             // What no turn of a loop assigns is known in all of it, and after it.
@@ -337,7 +290,7 @@ private:
                 const Known always = known();
                 Lines& body = n.kids[0]->kids;
                 forwardAll(body);
-                if (!fallsThrough(body) || continues(*n.kids[0], label)) goBackTo(always);
+                if (!js::fallsThrough(body) || js::continues(*n.kids[0], label)) goBackTo(always);
                 replace(n.kids[1]);
                 goBackTo(always);
                 return;
@@ -360,8 +313,8 @@ private:
                 forwardAll(n.kids[1]->kids);
                 const size_t end = assigned_.size();
                 goBackTo(before);
-                const bool handled = fallsThrough(n.kids[1]->kids);
-                if (handled || fallsThrough(n.kids[0]->kids)) forgetAssigned(start, middle);
+                const bool handled = js::fallsThrough(n.kids[1]->kids);
+                if (handled || js::fallsThrough(n.kids[0]->kids)) forgetAssigned(start, middle);
                 if (handled) forgetAssigned(middle, end);
                 return;
             }
@@ -375,7 +328,7 @@ private:
                     forgetAssigned(falling, end);
                     Lines& body = n.kids[i]->kids.back()->kids;
                     forwardAll(body);
-                    if (!fallsThrough(body)) falling = assigned_.size();
+                    if (!js::fallsThrough(body)) falling = assigned_.size();
                 }
                 const size_t end = assigned_.size();
                 goBackTo(before);
@@ -412,7 +365,7 @@ private:
     private:
         std::vector<uint64_t> words_;
     };
-    Live none() const { return Live(ids_.size()); }
+    Live none() const { return Live(variables_.size()); }
 
     // Where `break` and `continue` lead.
     struct Scope {
@@ -438,16 +391,21 @@ private:
         return before;
     }
 
-    void addReads(const Node& n, Live& live) const {
-        visit(n, [](const Node&) {}, [&](const Node& r) { read(r, live); });
+    void addReads(Node& n, Live& live) const {
+        visit(n, [](const Node&) {}, [&](Node& r) { read(r, live); });
     }
-    void read(const Node& n, Live& live) const {
-        if (n.kind != Kind::Comment) { live.add(variable(n)); return; }
+    void read(Node& n, Live& live) const {
+        if (n.kind != Kind::Comment) {
+            const uint32_t v = variable(n);
+            if (v == NONE) return;
+            n.mark = live.has(v) || (atCatch_ && atCatch_->has(v)) ? 0 : js::LAST_READ;
+            live.add(v);
+            return;
+        }
         for (size_t i = 0; i < n.text.size();) {
             size_t end = i;
             while (end < n.text.size() && n.text[end] != ' ') end++;
-            const auto it = ids_.find(n.text.substr(i, end - i));
-            if (it != ids_.end()) live.add(it->second);
+            live.add(variables_.named(n.text.substr(i, end - i)));
             i = end + 1;
         }
     }
@@ -455,7 +413,7 @@ private:
         if (atCatch_) live.add(*atCatch_);
     }
     // An expression evaluated on its own: the test of an `if`, for example.
-    void evaluate(const Node& n, Live& live) const {
+    void evaluate(Node& n, Live& live) const {
         addReads(n, live);
         canThrow(live);
     }
@@ -482,8 +440,8 @@ private:
         switch (n.kind) {
             case Kind::Literal:
             case Kind::Captured: return true;
-            case Kind::Reg: return variable(n) == NONE || canMove(n);
-            case Kind::Name: return n.number == CAUGHT || (variable(n) != NONE && canMove(n));
+            case Kind::Reg: return variable(n) == NONE || variables_.canMove(n);
+            case Kind::Name: return n.number == CAUGHT || n.number == js::CHANGES || (variable(n) != NONE && variables_.canMove(n));
             case Kind::Paren:
             case Kind::Array:
             case Kind::Object:
@@ -536,7 +494,7 @@ private:
         }
         const uint32_t target = assigned(s);
         const bool pure = target != NONE && isPure(*s.kids[0]->kids[1]);
-        if (target != NONE && !explained && !live.has(target) && (isNumbered(target) || !paramsAliased_)) {
+        if (target != NONE && !explained && !live.has(target) && variables_.isPlain(target)) {
             if (pure) return !prune_;
             if (NodePtr& value = s.kids[0]->kids[1]; standsAlone(*value)) {
                 evaluate(*value, live);
@@ -544,7 +502,11 @@ private:
                 return true;
             }
         }
-        visit(s, [&](const Node& n) { live.remove(variable(n)); }, [](const Node&) {});
+        visit(s, [&](Node& n) {
+            const uint32_t v = variable(n);
+            if (n.kind == Kind::Reg) n.mark = v != NONE && atCatch_ && atCatch_->has(v) ? js::CATCH_READS : 0;
+            live.remove(v);
+        }, [](const Node&) {});
         addReads(s, live);
         if (!pure) canThrow(live);
         return true;
@@ -593,8 +555,7 @@ private:
             }
             case Kind::Try: {
                 Live handler = flow(n.kids[1]->kids, after);
-                const auto caught = ids_.find(n.text);
-                if (caught != ids_.end()) handler.remove(caught->second);
+                handler.remove(variables_.named(n.text));
                 const Live* outside = std::exchange(atCatch_, &handler);
                 before = flow(n.kids[0]->kids, after);
                 atCatch_ = outside;
@@ -658,10 +619,7 @@ private:
 
     inline static const std::string NO_LABEL;
 
-    const CleanupFacts& facts_;
-    std::unordered_map<std::string, uint32_t> ids_;  // name -> variable; a register is its index
-    uint32_t registers_ = 0;
-    bool paramsAliased_ = false;
+    const Variables variables_;
     std::vector<Value> values_;                      // what each variable can be read as
     std::vector<std::vector<uint32_t>> copies_;      // the variables that may be read as this one
     std::vector<uint32_t> known_;                    // the ones that the two above have something for

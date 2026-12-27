@@ -602,7 +602,7 @@ std::optional<Statements> Writer::properties() const {
     }
 
     // By string (GetById*/PutById*).
-    if (annot_ && !annot_->globalName.empty()) return set(js::name(annot_->globalName));
+    if (annot_ && !annot_->globalName.empty()) return set(js::node(js::Kind::Name, annot_->globalName, {}, js::GLOBAL));
     if (isGetById(mn_) && op_.size() >= 4) return set(js::member(reg(1), strAt(ctx_, op_[3].u32)));
 
     static const std::unordered_set<std::string> PUT_BY_ID = {
@@ -684,7 +684,9 @@ NodePtr Writer::call(NodePtr callee, std::vector<NodePtr> args) const {
         NodePtr method = js::member(std::move(args[0]), strAt(ctx_, *annot_->methodId));
         return js::call(std::move(method), std::move(args), 1);
     }
-    return js::call(js::member(std::move(callee), "call"), std::move(args));
+    NodePtr made = js::call(js::member(std::move(callee), "call"), std::move(args));
+    made->number = js::EXPLICIT_THIS;
+    return made;
 }
 
 std::optional<Statements> Writer::calls() const {
@@ -812,19 +814,20 @@ std::optional<Statements> Writer::variables() const {
     // Slots of the function's own environment (ctx.ownEnvReg) are named via
     // scope_variables(); any other environment (an outer function's, from
     // GetEnvironment) falls back to envSlot_N, see decompiler.h.
+    auto changing = [](std::string text) { return js::node(js::Kind::Name, std::move(text), {}, js::CHANGES); };
     auto variable = [&](uint32_t envReg, uint32_t slot) {
         if (annot_ && !annot_->slotName.empty())
-            return annot_->variable ? js::node(js::Kind::Captured, annot_->slotName, {}, *annot_->variable) : js::name(annot_->slotName);
+            return annot_->variable ? js::node(js::Kind::Captured, annot_->slotName, {}, *annot_->variable) : changing(annot_->slotName);
         if (static_cast<int64_t>(envReg) == ctx_.ownEnvReg &&
             slot < ctx_.envSlotNames.size() && isValidIdentifier(ctx_.envSlotNames[slot]))
-            return js::name(ctx_.envSlotNames[slot]);
-        return js::name("envSlot_" + std::to_string(slot));
+            return changing(ctx_.envSlotNames[slot]);
+        return changing("envSlot_" + std::to_string(slot));
     };
     if (isEnvStore(mn_) && op_.size() >= 3) return put(variable(op_[0].u32, op_[1].u32), reg(2));
     if (isEnvLoad(mn_) && op_.size() >= 3) {
         NodePtr slot = variable(op_[1].u32, op_[2].u32);
         if (!annot_ || annot_->loadValue.empty()) return set(std::move(slot));
-        Statements out = set(js::name(annot_->loadValue));
+        Statements out = set(changing(annot_->loadValue));
         out.comment = "  // " + slot->text;
         return out;
     }

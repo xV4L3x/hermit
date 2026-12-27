@@ -129,8 +129,8 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   1. nodes and printer, with the output unchanged byte for byte (done, inner
      closures and captured variables included);
   2. pruning, with `--clean` until step 4 is done: constants and copies moved to where
-     they are used (done), dead stores removed (done), then
-     expressions with side effects;
+     they are used, dead stores removed, expressions with side effects joined
+     (done);
   3. shapes: object literals, short `switch`, `else if`, `[a, b] = o`, `f(...a)`;
   4. names and declarations: `const status = order.status` instead of `r2`.
 
