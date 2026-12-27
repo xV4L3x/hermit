@@ -5,6 +5,7 @@
 #include "decompiler/expression.h"
 #include "decompiler/join.h"
 #include "decompiler/shapes.h"
+#include "decompiler/split.h"
 #include "decompiler/variables.h"
 
 #include <algorithm>
@@ -30,8 +31,8 @@ constexpr uint32_t NONE = Variables::NONE;
 
 class Cleanup {
 public:
-    Cleanup(const Lines& code, const CleanupFacts& facts)
-        : variables_(code, facts), values_(variables_.size()), copies_(variables_.size()) {}
+    explicit Cleanup(const CleanupFacts& facts)
+        : variables_(facts), values_(variables_.size()), copies_(variables_.size()) {}
 
     void run(Lines& code) {
         forwardAll(code);
@@ -68,34 +69,6 @@ private:
     uint32_t variable(const Node& n) const { return variables_.of(n); }
     uint32_t assigned(const Node& statement) const { return variables_.assigned(statement); }
     bool isNumbered(uint32_t v) const { return variables_.isNumbered(v); }
-
-    // Calls `write` on the registers that `n` assigns, and `read` on the ones it reads.
-    template <typename Write, typename Read>
-    static void visit(Node& n, Write write, Read read) {
-        auto target = [&](Node& t) { t.kind == Kind::Reg ? write(t) : visit(t, write, read); };
-        switch (n.kind) {
-            case Kind::Function: return;
-            case Kind::Reg:
-            case Kind::Name:
-            case Kind::Comment: read(n); return;  // a comment can name the registers of what it stands for
-            case Kind::Assign:
-                if (n.kids[0]->kind == Kind::Array) for (const auto& t : n.kids[0]->kids) target(*t);
-                else target(*n.kids[0]);
-                visit(*n.kids[1], write, read);
-                return;
-            case Kind::Postfix: target(*n.kids[0]); read(*n.kids[0]); return;
-            case Kind::For:
-                target(*n.kids[0]);
-                visit(*n.kids[1], write, read);
-                visit(*n.kids[2], write, read);
-                return;
-            default:
-                for (size_t i = 0; i < n.kids.size(); i++) {
-                    visit(*n.kids[i], write, read);
-                    if (n.kind == Kind::Raw && i < 32 && (n.number >> i & 1)) write(*n.kids[i]);
-                }
-        }
-    }
 
     // ---- Forward: write each value where it is used --------------------------
 
@@ -150,7 +123,7 @@ private:
     }
     // Forgets what `n` assigns anywhere, for code that can run after some of it.
     void forgetAssignedIn(Node& n) {
-        visit(n, [&](const Node& t) { forget(variable(t)); forget(t.number); }, [](const Node&) {});
+        visitRegisters(n, [&](const Node& t) { forget(variable(t)); forget(t.number); }, [](const Node&) {});
         forgetParameters(n);
     }
     void forgetParameters(const Node& n) {
@@ -170,6 +143,11 @@ private:
         const uint32_t from = variable(value);
         if (from == NONE || !variables_.canMove(value)) return false;
         return !isNumbered(from) || isNumbered(to);  // the name of a parameter says more than r3
+    }
+
+    bool hasAlready(uint32_t v, const Node& value) const {
+        if (variable(value) == v) return true;  // r1 = r1
+        return values_[v] && values_[v]->kind == value.kind && values_[v]->text == value.text && canStandFor(value, v);
     }
 
     static size_t timesIn(const std::string& text, char placeholder) {
@@ -231,8 +209,8 @@ private:
             replace(s);
             const uint32_t to = assigned(*s);
             const Node* value = to == NONE ? nullptr : s->kids[0]->kids[1].get();
-            if (value && variable(*value) == to) continue;  // r1 = r1
-            visit(*s, [&](const Node& n) { forget(variable(n)); forget(n.number); }, [](const Node&) {});
+            if (value && !explained && hasAlready(to, *value)) continue;
+            visitRegisters(*s, [&](const Node& n) { forget(variable(n)); forget(n.number); }, [](const Node&) {});
             if (value && !explained && canStandFor(*value, to)) remember(to, js::clone(*value));
             line.kids[kept++] = std::move(s);
         }
@@ -395,7 +373,7 @@ private:
     }
 
     void addReads(Node& n, Live& live) const {
-        visit(n, [](const Node&) {}, [&](Node& r) { read(r, live); });
+        visitRegisters(n, [](const Node&) {}, [&](Node& r) { read(r, live); });
     }
     void read(Node& n, Live& live) const {
         if (n.kind != Kind::Comment) {
@@ -513,7 +491,7 @@ private:
                 return true;
             }
         }
-        visit(s, [&](Node& n) {
+        visitRegisters(s, [&](Node& n) {
             const uint32_t v = variable(n);
             if (n.kind == Kind::Reg && v != NONE)
                 n.mark = (atCatch_ && atCatch_->has(v) ? js::CATCH_READS : 0) | (live.has(v) ? 0 : js::UNUSED);
@@ -652,8 +630,15 @@ void collectRegisters(const Node& n, std::set<uint32_t>& out) {
 
 } // namespace
 
-void cleanUp(Lines& code, const CleanupFacts& facts) {
-    Cleanup(code, facts).run(code);
+std::string cleanUp(Lines& code, const CleanupFacts& facts) {
+    const bool usesArguments = !facts.isStrict && std::any_of(code.begin(), code.end(), [](const NodePtr& n) {
+        return Variables::mentionsArguments(*n);
+    });
+    const SplitRegisters registers = splitRegisters(
+        code, {facts.regNames, facts.paramNames, facts.isStrict, facts.derivedConstructor, usesArguments});
+    const CleanupFacts split{registers.names, facts.paramNames, facts.isStrict, facts.derivedConstructor, usesArguments};
+    Cleanup(split).run(code);
+    return nameRegisters(code, split, registers);
 }
 
 std::string registersIn(const Lines& code) {

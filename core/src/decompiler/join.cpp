@@ -643,7 +643,9 @@ private:
         return n.kind == Kind::Literal && !n.text.empty() && n.text.size() < 7 &&
                std::all_of(n.text.begin(), n.text.end(), isAsciiDigit);
     }
-    static bool isKey(const Node& n, const std::string& key) { return n.text == key || n.text == jsStringLiteral(key); }
+    static bool isKey(const Node& n, const std::string& key) { 
+        return n.text == key || (n.kind == Kind::Literal && n.text.size() > key.size() && n.text == jsStringLiteral(key));
+    }
 
     // A function without a name must not take the one of the property.
     static NodePtr propertyWith(const std::string& key, NodePtr value) {

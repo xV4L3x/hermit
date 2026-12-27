@@ -12,25 +12,51 @@
 
 namespace hbc {
 
+// Calls `write` on the registers that `n` assigns, and `read` on the ones it reads.
+template <typename Write, typename Read>
+void visitRegisters(js::Node& n, Write write, Read read) {
+    auto target = [&](js::Node& t) { t.kind == js::Kind::Reg ? write(t) : visitRegisters(t, write, read); };
+    switch (n.kind) {
+        case js::Kind::Function: return;
+        case js::Kind::Reg:
+        case js::Kind::Name:
+        case js::Kind::Comment: read(n); return;  // a comment can name the registers of what it stands for
+        case js::Kind::Assign:
+            if (n.kids[0]->kind == js::Kind::Array) for (const auto& t : n.kids[0]->kids) target(*t);
+            else target(*n.kids[0]);
+            visitRegisters(*n.kids[1], write, read);
+            return;
+        case js::Kind::Postfix: target(*n.kids[0]); read(*n.kids[0]); return;
+        case js::Kind::For:
+            target(*n.kids[0]);
+            visitRegisters(*n.kids[1], write, read);
+            visitRegisters(*n.kids[2], write, read);
+            return;
+        default:
+            for (size_t i = 0; i < n.kids.size(); i++) {
+                visitRegisters(*n.kids[i], write, read);
+                if (n.kind == js::Kind::Raw && i < 32 && (n.number >> i & 1)) write(*n.kids[i]);
+            }
+    }
+}
+
 // Registers, parameters, `this` and `globalThis`, each with a number: a register its index.
 // Registers and names with the same text are the same variable.
 class Variables {
 public:
     static constexpr uint32_t NONE = UINT32_MAX;
 
-    Variables(const js::Lines& code, const CleanupFacts& facts) : facts_(facts) {
+    explicit Variables(const CleanupFacts& facts) : facts_(facts), paramsAliased_(!facts.isStrict && facts.usesArguments) {
         size_ = static_cast<uint32_t>(facts.regNames.size());
         numbered_.resize(size_);
         for (uint32_t r = 0; r < size_; r++) {
-            numbered_[r] = facts.regNames[r] == "r" + std::to_string(r);
+            numbered_[r] = isNumber(facts.regNames[r], r);
             if (!numbered_[r]) others_.emplace_back(facts.regNames[r], r);
         }
         auto add = [&](const std::string& name) { if (named(name) == NONE) others_.emplace_back(name, size_++); };
         for (const auto& p : facts.paramNames) add(p);
         add("this");
         add("globalThis");
-        if (!facts.isStrict)
-            for (const auto& n : code) paramsAliased_ |= mentionsArguments(*n);
     }
 
     size_t size() const { return size_; }
@@ -74,7 +100,6 @@ public:
         return target.kind == js::Kind::Reg ? of(target) : NONE;
     }
 
-private:
     static bool mentionsArguments(const js::Node& n) {
         if (n.kind == js::Kind::Function) return false;
         if (n.kind == js::Kind::Name && n.text == "arguments") return true;
@@ -83,11 +108,22 @@ private:
         return false;
     }
 
+private:
+    // Whether `name` is `r` and this number.
+    static bool isNumber(const std::string& name, uint32_t number) {
+        size_t i = name.size();
+        do {
+            if (i-- < 2 || name[i] != static_cast<char>('0' + number % 10)) return false;
+            number /= 10;
+        } while (number);
+        return i == 1 && name[0] == 'r';
+    }
+
     const CleanupFacts& facts_;
     std::vector<bool> numbered_;                            // the registers written rN
     std::vector<std::pair<std::string, uint32_t>> others_;  // the other names: a few
     uint32_t size_ = 0;
-    bool paramsAliased_ = false;
+    bool paramsAliased_;
 };
 
 } // namespace hbc

@@ -1217,6 +1217,14 @@ CLEAN_SAMPLES = {
         " if (a === 0) { out.push('A'); } else if (a === 1) { out.push('B'); if (i === 3) break; } else if (a === null) { out.push('C'); }"
         " else if (a === undefined) out.push('U'); else if (a === NaN) out.push('N'); else if (a === 'x') return out; else out.push('D'); }"
         " return out; }", ["0", "1", "2", "null", "", "NaN", "'x'", "-0"]),
+    "register_reuse": (
+        "function f(n, a, b) { var log = [], g = (x) => { log.push(x); return x + 1; }, h = (x) => { if (x === n) throw x; return g(x); }, last;"
+        " var x = g(1); log.push(x, x); x = g(a); log.push(x, x); if (a > 3) { a = g(3); log.push(a); } b = b || g(4); log.push(a, b);"
+        " out: for (var i = 0; i < 4; i++) { var y = g(i); if (y === 2) continue; log.push(y, last); try { last = y; y = h(y + 5); log.push(y, y); if (i === n - 20) break out; }"
+        " catch (e) { log.push(e, y, last); e = g(9); log.push(e); if (i === 2) break; } finally { log.push(i, y); } last = g(i * 2); }"
+        " switch (n) { case 5: x = g(20); case 6: log.push(x); x = 7; break; case 7: x = 8; default: log.push(x); } do { var z = i; i = g(z); if (i > 6) break; } while (z < 5);"
+        " return [log, x, y, z, i, last, a, b]; }",
+        ["0, 5", "3, 5, 2", "5, 1", "6, 9, 0", "7, 2", "8, 4", "20, 4", "22, 4", "undefined"]),
     "destructuring": (
         "function f(n, bad) { var log = [], seen; var o = {[Symbol.iterator]() { log.push('start'); var i = 0; return {next() { log.push('next', seen);"
         " if (i === bad) throw 'bad'; return {done: i >= n, value: i++}; }, return() { log.push('return'); return {}; }}; }};"

@@ -50,6 +50,11 @@ r3 = r5.push.call(r5, r3);
 param_0.list.push(g(param_0.a));  // clean
 ```
 
+Hermes uses the same register for values that have nothing to do with each other. The
+clean view makes a variable of each: `r5`, then `r5_2`, `r5_3`, so the name still says
+which register to look for when patching. Two assignments stay one variable if some
+read can get either of them. `param_0` is only what the caller passed.
+
 Constants and copies also go into branches and loops, as long as nothing on the way assigns the
 register, or the one it is a copy of. Whether an assignment is needed is decided on the
 whole function. If its value does something, such as a call, that stays without
@@ -205,7 +210,8 @@ the functions that Babel makes of a class, and that is what hermit shows.
    the outer one, and a captured variable is a node that says which variable it is.
    Before printing, `decompiler/loop_scopes.cpp` finds where to declare the variables
    that are new at each turn of a loop. The clean view is one more pass over the
-   tree of each function (`decompiler/cleanup.cpp`). It first moves the values, then follows
+   tree of each function (`decompiler/cleanup.cpp`). It first gives a
+   variable to each separate use of a register (`decompiler/split.cpp`), then moves the values, and follows
    every way through the function backwards (jumps, turns of a loop, and exceptions
    from any statement that can throw) to find the assignments that nothing reads. In
    sloppy functions that use `arguments` the parameters are not moved: in JavaScript
@@ -254,6 +260,10 @@ written. The type of the error doesn't.
 - **A setter added to `Object.prototype` or `Array.prototype`**: the default view writes
   `r1.a = r2` for a property of an object literal, which would call it. The clean view
   writes the literal, except for what is added out of order.
+- v98 and v99, a class with private methods in a `finally`: Hermes writes the block
+  more than once, but makes the private name that marks the instances in only one of the
+  copies. The others use a variable that has nothing, which the VM accepts and JavaScript
+  does not: `Cannot read property 'has' of undefined`.
 - Destructuring and object rest are spelled out rather than written as
   `[a, b] = o` and `{a, ...rest} = o`. The clean view writes the first one, if its
   targets are variables and it has no default values, no `...rest` and no pattern inside.

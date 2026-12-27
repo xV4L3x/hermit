@@ -943,8 +943,11 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
     }
     if (lowered && resumedWithFlag) return nullptr;
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
+    std::string registers;
     if (clean && !isUnstructured(code, false))
-        cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
+        registers = cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
+    else if (clean)
+        registers = registersIn(code);
 
     const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
     const auto [params, simpleParams] =
@@ -965,7 +968,7 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
         }
         declared = nest->declaredBy(functionIndex) + lastScopes;
         if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
-        const std::string registers = clean ? registersIn(code) : mentionedRegisters(instrs, regNames, thisReg);
+        if (!clean) registers = mentionedRegisters(instrs, regNames, thisReg);
         if (!registers.empty()) body.push_back(js::line(js::node(js::Kind::Var, registers)));
         if (sharedScope)
             body.push_back(js::note("note: a captured scope is created once per iteration, shown here as shared"));

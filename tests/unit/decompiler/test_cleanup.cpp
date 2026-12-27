@@ -28,8 +28,8 @@ TEST_CASE("clean view: constants and copies go where they are used", "[decompile
     CHECK(clean(list(set(0, name("param_1")), ret(member(r(0), "x")))) == "return param_1.x;\n");
     // Two reads of a regular expression are the same object.
     CHECK(clean(list(set(0, literal("/a/g")), use(r(0)), ret(r(0)))) == "r0 = /a/g;\nf(r0);\nreturn r0;\n");
-    // The name of a parameter is kept.
-    CHECK(clean(list(set(3, r(1)), use(r(3)), ret(r(3)))) == "param_0 = r1;\nf(param_0);\nreturn param_0;\n");
+    // Another value in the register of a parameter is not the parameter.
+    CHECK(clean(list(set(3, r(1)), use(r(3)), ret(r(3)))) == "f(r1);\nreturn r1;\n");
 }
 
 TEST_CASE("clean view: a value is not used after its source changed", "[decompiler]") {
@@ -447,4 +447,38 @@ TEST_CASE("clean view: spread", "[decompiler]") {
     CHECK(clean(list(apply(member(r(0), "x"), r(0)))) == "return r0.x(...r2);\n");
     CHECK(clean(list(apply(member(r(0), "x"), r(1)))) == "return Reflect.apply(r0.x, r1, [...r2]);\n");
     CHECK(clean(list(ret(call(name("Reflect.construct"), list(r(0), array(list(r(1)))))))) == "return new r0(r1);\n");
+}
+
+TEST_CASE("clean view: a variable for each use of a register", "[decompiler]") {
+    auto get = [](const char* what) { return call(name(what), {}); };
+    auto twice = [](uint32_t i) { return use(array(list(r(i), r(i)))); };
+    CHECK(clean(list(set(0, get("a")), twice(0), set(0, get("b")), twice(0))) ==
+          "r0 = a();\nf([r0, r0]);\nr0_2 = b();\nf([r0_2, r0_2]);\n");
+    // Both ways give the value that is read after.
+    auto choose = node(Kind::If, "", list(r(1), block(list(set(0, get("a")))), block(list(set(0, get("b"))))));
+    CHECK(clean(list(std::move(choose), twice(0), set(0, get("c")), twice(0))) ==
+          "if (r1) {\n  r0 = a();\n} else {\n  r0 = b();\n}\nf([r0, r0]);\nr0_2 = c();\nf([r0_2, r0_2]);\n");
+    // Nothing reads it after the `if`.
+    auto apart = node(Kind::If, "", list(r(1), block(list(set(0, get("a")), twice(0))), block(list(set(0, get("b")), twice(0)))));
+    CHECK(clean(list(std::move(apart))).find("r0_2 = b()") != std::string::npos);
+    // The next turn reads what this one leaves.
+    auto loop = node(Kind::While, "", list(r(1), block(list(twice(0), set(0, get("b"))))));
+    CHECK(clean(list(set(0, get("a")), std::move(loop))) ==
+          "r0 = a();\nwhile (r1) {\n  f([r0, r0]);\n  r0 = b();\n}\n");
+    // `continue` goes to the test, `break` after the loop.
+    auto jumps = node(Kind::While, "", list(r(0), block(list(
+        set(0, get("b")), node(Kind::If, "", list(r(1), block(list(line(node(Kind::Continue)))))),
+        twice(0), set(0, get("c")), line(node(Kind::Break))))));
+    CHECK(clean(list(set(0, get("a")), std::move(jumps), twice(0))).find("r0_2") == std::string::npos);
+    // The `catch` can see each of them.
+    auto attempt = node(Kind::Try, "e", list(block(list(set(0, get("a")), twice(0), set(0, get("b")), twice(0))), block(list(use(r(0))))));
+    CHECK(clean(list(std::move(attempt))).find("r0_2") == std::string::npos);
+    // The parameter of a `catch` is a variable of its own.
+    auto caught = node(Kind::Try, "r0", list(block(list(set(0, get("a")), twice(0))), block(list(use(r(0))))));
+    CHECK(clean(list(std::move(caught))) ==
+          "try {\n  r0 = a();\n  f([r0, r0]);\n} catch (r0_2) {\n  f(r0_2);\n}\n");
+    // What the caller passed, unless something else gets there.
+    CHECK(clean(list(use(r(3)), set(3, get("a")), twice(3))) == "f(param_0);\nr3 = a();\nf([r3, r3]);\n");
+    auto byDefault = node(Kind::If, "", list(r(1), block(list(set(3, get("a"))))));
+    CHECK(clean(list(std::move(byDefault), twice(3))) == "if (r1) {\n  param_0 = a();\n}\nf([param_0, param_0]);\n");
 }
