@@ -314,13 +314,16 @@ public:
             for (size_t k = 0; k < n.kids.size(); k++) {
                 Node& s = *n.kids[k];
                 if (s.kind != Kind::Expression && s.kind != Kind::Return && s.kind != Kind::Throw) continue;
-                const size_t before = n.kids.size();
                 Target target{&s, nullptr, &n};
-                join(target, {lines, i, k});
-                intoLiteral(target, {lines, i, k - (before - n.kids.size())});
-                if (spreadIntoLiteral(target, {lines, i, k - (before - n.kids.size())}))
-                    join(target, {lines, i, k - (before - n.kids.size())});
-                k -= before - n.kids.size();  // those of the same line that went into it
+                // The ones before it on the line may go into it.
+                auto here = [&] {
+                    while (n.kids[k].get() != &s) k--;
+                    return Position{lines, i, k};
+                };
+                join(target, here());
+                intoLiteral(target, here());
+                if (spreadIntoLiteral(target, here())) join(target, here());
+                here();
             }
         }
     }

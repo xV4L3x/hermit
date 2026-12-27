@@ -430,6 +430,11 @@ TEST_CASE("clean view: spread", "[decompiler]") {
     CHECK(clean(list(set(0, one()), set(2, from(literal("1"))), ret(array(list(r(0), r(2)))))) ==
           "r0 = [1, ...r1];\nreturn [r0, r0.length];\n");
     CHECK(clean(list(set(0, array(list(spread(r(4))))), set(2, lengthOf(r(0))), set(2, from(r(2))), ret(r(0)))) == "return [...r4, ...r1];\n");
+    // All on one line.
+    auto same = set(0, one());
+    same->kids.push_back(expression(assign(r(4), from(literal("1")))));
+    CHECK(clean(list(set(1, call(name("g"), {})), std::move(same), ret(array(list(r(0), r(4), r(4)))))) ==
+          "r0 = [1, ...g()]; r4 = r0.length;\nreturn [r0, r4, r4];\n");
     // Not at the end of the array.
     CHECK(clean(list(set(0, one()), set(2, from(literal("0"))), ret(r(0)))).find("reduce") != std::string::npos);
     CHECK(clean(list(set(0, array(list(spread(r(4))))), set(2, from(literal("1"))), ret(r(0)))).find("reduce") != std::string::npos);
