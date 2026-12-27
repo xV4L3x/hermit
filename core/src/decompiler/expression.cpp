@@ -154,7 +154,7 @@ using js::NodePtr;
 // `yield*` in such a generator: gives [value, returning] too. Otherwise what the
 // VM does for it.
 const char* const DELEGATE_WITH_FLAG =
-    "(function*(source) { const it = source[Symbol.iterator](); "
+    "function*(source) { const it = source[Symbol.iterator](); "
     "const check = (r, m) => { if (Object(r) !== r) throw new TypeError(m + \" an object\"); return r; }; "
     "check(it, \"iterator is not\"); const next = it.next; let v, returning = false, r = next.call(it, v); "
     "check(r, \"iterator.next() did not return\"); for (;;) { if (r.done) return [r.value, returning]; "
@@ -164,7 +164,7 @@ const char* const DELEGATE_WITH_FLAG =
     "returning = false; r = check(thrown.call(it, e), \"iterator.throw() did not return\"); continue; } "
     "if (returning) { const ret = it.return; if (ret == null) return [v, true]; "
     "r = check(ret.call(it, v), \"iterator.return() did not return\"); } "
-    "else r = check(next.call(it, v), \"iterator.next() did not return\"); } })";
+    "else r = check(next.call(it, v), \"iterator.next() did not return\"); } }";
 
 // Makes a generator whose yields give [value, returning] behave as usual from
 // outside. Suspended at a yield, .return() resumes it, so that its `finally` runs;
@@ -243,7 +243,13 @@ std::optional<std::vector<NodePtr>> objectLiteral(const LiteralRef& at, const De
     return out;
 }
 
-// The statements of one instruction, as they are built.
+// What one instruction does, all on one line.
+struct Statements {
+    std::vector<NodePtr> nodes;
+    std::string          comment;  // at the end of the line, with its `//`
+};
+
+// Writes one instruction.
 class Writer {
 public:
     Writer(const Instruction& instr, const DecompileContext& ctx)
@@ -896,18 +902,14 @@ Statements Writer::write() {
 
 } // namespace
 
-Statements emitInstruction(const Instruction& instr, const DecompileContext& ctx) {
+NodePtr emitInstruction(const Instruction& instr, const DecompileContext& ctx) {
     Statements out = Writer(instr, ctx).write();
-    if (out.nodes.empty() || !ctx.annots) return out;
-    auto it = ctx.annots->find(instr.offset);
-    if (it != ctx.annots->end() && !it->second.comment.empty()) out.comment += "  // " + it->second.comment;
-    return out;
-}
-
-std::string print(const Statements& statements) {
-    std::string out;
-    for (const auto& s : statements.nodes) out += (out.empty() ? "" : " ") + js::print(*s);
-    return out + statements.comment;
+    if (out.nodes.empty()) return nullptr;
+    if (ctx.annots) {
+        auto it = ctx.annots->find(instr.offset);
+        if (it != ctx.annots->end() && !it->second.comment.empty()) out.comment += "  // " + it->second.comment;
+    }
+    return js::node(js::Kind::Line, std::move(out.comment), std::move(out.nodes), instr.offset);
 }
 
 NodePtr condition(const Instruction& instr, const DecompileContext& ctx) {

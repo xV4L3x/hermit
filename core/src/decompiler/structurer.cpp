@@ -48,8 +48,12 @@ struct SrcLookup {
     }
 };
 
-std::string indentStr(int level) {
-    return std::string(static_cast<size_t>(level) * 2, ' ');
+using js::NodePtr;
+using Lines = std::vector<NodePtr>;  // the statements of a block
+
+void append(Lines& to, Lines from) {
+    if (to.empty()) to = std::move(from);
+    else for (auto& n : from) to.push_back(std::move(n));
 }
 
 uint32_t findBlockAtOffset(const CFGData& cfg, uint32_t offset) {
@@ -84,9 +88,9 @@ public:
     // nullopt: try again. A loop written as for-of got in the way, and is in
     // `notForOf` now, so that the next attempt spells it out; or .return() needs
     // code of its own, and `resumedWithFlag` is set.
-    std::optional<std::string> run() {
+    std::optional<Lines> run() {
         if (flagMissing_) { resumedWithFlag_ = true; return std::nullopt; }
-        std::string out = attempts();
+        Lines out = attempts();
         if (!gaveUp_ || forOf_.empty()) return out;
         if (badForOf_ != NO_BLOCK) notForOf_.insert(nodes_[badForOf_].start);
         else for (const auto& kv : forOf_) notForOf_.insert(nodes_[kv.first].start);
@@ -94,7 +98,7 @@ public:
     }
 
 private:
-    std::string attempts() {
+    Lines attempts() {
         if (!ok_) return rawDump();
         for (int attempt = 0;; attempt++) {
             if (attempt == 64) chaining_ = false;  // give up on `case` fall-through
@@ -102,32 +106,26 @@ private:
             emitCount_ = 0;
             scopes_.clear();
             labels_ = 0;
-            depth_ = 0;
+            depth_ = level_ = 0;
             failed_ = restart_ = false;
-            std::string out;
-            emitNode(entry_, FUNCTION_END, 1, out);
+            Lines out;
+            emitNode(entry_, FUNCTION_END, out);
             if (failed_) return rawDump();
             if (restart_) continue;
             // Unreachable code: still shown, so no instruction is silently lost.
             // A function that just ends must not run into it.
             const size_t end = out.size();
-            const bool falls = !endsForGood(out);
+            const bool falls = !js::leaves(out);
             for (uint32_t i = 0; i < nodes_.size(); i++)
                 if (!emitted_[i] && !nodes_[i].suppressed && !nodes_[i].ins.empty()) {
                     if (rpo_[i] != NO_BLOCK) return rawDump();  // reachable but lost
-                    out += indentStr(1) + "// unreachable code: B" +
-                           std::to_string(nodes_[i].blockId) + "\n" + statements(nodes_[i], 1, 0);
+                    out.push_back(js::note("unreachable code: B" + std::to_string(nodes_[i].blockId)));
+                    append(out, statements(nodes_[i], 0));
                 }
-            if (falls && out.size() > end) out.insert(end, indentStr(1) + "return;\n");
+            if (falls && out.size() > end)
+                out.insert(out.begin() + static_cast<std::ptrdiff_t>(end), js::line(js::node(js::Kind::Return)));
             return out;
         }
-    }
-
-    // Whether the last statement of the body is a `return` or a `throw`.
-    static bool endsForGood(const std::string& body) {
-        if (body.empty()) return false;
-        const size_t line = body.size() < 2 ? 0 : body.rfind('\n', body.size() - 2) + 1;
-        return body.compare(line, 9, indentStr(1) + "return ") == 0 || body.compare(line, 8, indentStr(1) + "throw ") == 0;
     }
 
     enum class Term : uint8_t { Exit, Jump, Cond, Switch, Yield };
@@ -159,10 +157,20 @@ private:
     struct Scope {
         enum Kind : uint8_t { Loop, Switch, Block, CaseFall } kind = Block;
         uint32_t brk = NO_BLOCK, cont = NO_BLOCK;
-        int bodyIndent = -1;             // Loop: indentation of its body
+        int bodyLevel = -1;              // Loop: level_ in its body
         bool allowTail = false;          // Loop: a condition at the latch may close a do-while
         bool contUsed = false;
-        std::string label, tailCond;
+        std::string label;
+        NodePtr tailCond;
+    };
+
+    // While it lives, what is written goes in an inner block.
+    struct Inner {
+        int& level;
+        explicit Inner(Structurer& s) : level(s.level_) { ++level; }
+        ~Inner() { --level; }
+        Inner(const Inner&) = delete;
+        Inner& operator=(const Inner&) = delete;
     };
 
     // ---- CFG preparation ----------------------------------------------------
@@ -455,7 +463,7 @@ private:
 
     // A `for (v of source)` found in the graph.
     struct ForOf {
-        std::string text;        // "v of source"
+        uint32_t value = 0, source = 0;  // registers: for (value of source)
         std::vector<bool> body;  // nodes that run before the iterator is closed
         uint32_t iterator = 0;   // register it is in during the loop
     };
@@ -790,7 +798,7 @@ private:
         }
         dropped_.insert(drop.begin(), drop.end());
         body[h] = true;
-        forOf_[h] = {regName(ctx_, value) + " of " + regName(ctx_, source), std::move(body), iter};
+        forOf_[h] = {value, source, std::move(body), iter};
     }
 
     static bool endsInJmp(const Node& n) {
@@ -1101,27 +1109,27 @@ private:
     }
 
     // ---- Emission -----------------------------------------------------------
-    // `follow` is the block control reaches by falling off the end of the text
+    // `follow` is the block control reaches by falling off the end of the lines
     // being emitted, NO_BLOCK where it must not. Functions returning a block id
-    // hand back the block to continue with at the same indentation and follow, so
-    // straight-line code does not recurse.
+    // hand back the one to continue with, in the same lines and with the same
+    // follow, so straight-line code does not recurse.
 
-    void emitNode(uint32_t b, uint32_t follow, int indent, std::string& out) {
+    void emitNode(uint32_t b, uint32_t follow, Lines& out) {
         struct Pop { int& d; ~Pop() { --d; } } pop{depth_};
         if (++depth_ > 400) { failed_ = true; return; }
         while (b != NO_BLOCK && !failed_ && !restart_) {
             if (emitted_[b]) { failed_ = true; return; }
             emitted_[b] = ++emitCount_;
-            b = step(b, 0, follow, indent, out);
+            b = step(b, 0, follow, out);
         }
     }
 
-    uint32_t step(uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
+    uint32_t step(uint32_t b, size_t k, uint32_t follow, Lines& out) {
         if (k < entries_[b].size()) {
             const Region& r = regions_[entries_[b][k]];
-            return emitThen(r.after, follow, indent, out, [&](uint32_t f, std::string& o) {
-                if (r.isTry) emitTry(r, b, k, f, indent, o);
-                else emitLoop(b, k, f, indent, o);
+            return emitThen(r.after, follow, out, [&](uint32_t f, Lines& o) {
+                if (r.isTry) emitTry(r, b, k, f, o);
+                else emitLoop(b, k, f, o);
                 return NO_BLOCK;
             });
         }
@@ -1129,72 +1137,72 @@ private:
         switch (n.term) {
             case Term::Exit:
                 if (!(isGenerator_ && follow == FUNCTION_END && isImplicitGenEnd(n)))
-                    out += statements(n, indent, 0);
+                    append(out, statements(n, 0));
                 return NO_BLOCK;
             case Term::Yield: {
-                out += statements(n, indent, 1);
+                append(out, statements(n, 1));
                 if (b == setupYield_) break;
-                std::string sent;  // the value passed to .next(), if the resume point reads it
+                NodePtr value = reg(n.ins.back()->operands.at(0).u32);
+                value = kind_.async ? js::unary("await ", std::move(value)) : js::yield("yield ", std::move(value));
+                // The value passed to .next(), if the resume point reads it.
                 const Node& resume = nodes_[n.succ[0]];
                 if (!resume.ins.empty() && resume.ins[0]->mnemonic == "ResumeGenerator" &&
                     resume.ins[0]->operands.size() >= 2) {
-                    sent = regName(ctx_, resume.ins[0]->operands[0].u32);
-                    if (resumedWithFlag_)
-                        sent = "[" + sent + ", " + regName(ctx_, resume.ins[0]->operands[1].u32) + "]";
-                    sent += " = ";
+                    NodePtr sent = reg(resume.ins[0]->operands[0].u32);
+                    if (resumedWithFlag_) sent = js::array(js::list(std::move(sent), reg(resume.ins[0]->operands[1].u32)));
+                    value = js::assign(std::move(sent), std::move(value));
                 }
-                out += indentStr(indent) + sent + (kind_.async ? "await " : "yield ") +
-                       regName(ctx_, n.ins.back()->operands.at(0).u32) + ";\n";
+                out.push_back(js::line(js::expression(std::move(value))));
                 break;
             }
             case Term::Switch:
-                out += statements(n, indent, 1);
-                return emitSwitch(b, follow, indent, out);
+                append(out, statements(n, 1));
+                return emitSwitch(b, follow, out);
             default:
-                out += statements(n, indent, endsInBranch(n) ? 1 : 0);
+                append(out, statements(n, endsInBranch(n) ? 1 : 0));
         }
-        return emitThen(merges_[b], follow, indent, out, [&](uint32_t f, std::string& o) {
-            return n.term == Term::Cond ? emitCond(b, f, indent, o)
-                                        : jump(n.succ[0], f, indent, o);
+        return emitThen(merges_[b], follow, out, [&](uint32_t f, Lines& o) {
+            return n.term == Term::Cond ? emitCond(b, f, o)
+                                        : jump(n.succ[0], f, o);
         });
     }
 
-    // Emits `inner`, then the blocks of `list` in order. A jump to one of them
+    // Emits what `write` does, then the blocks of `list` in order. A jump to one of them
     // that is not a plain fall-through breaks out of a labeled block.
-    template <typename Inner>
-    uint32_t emitThen(const std::vector<uint32_t>& list, uint32_t follow, int indent,
-                      std::string& out, Inner inner) {
-        if (list.empty()) return inner(follow, out);
+    template <typename Write>
+    uint32_t emitThen(const std::vector<uint32_t>& list, uint32_t follow, Lines& out,
+                      Write write) {
+        if (list.empty()) return write(follow, out);
         for (size_t i = list.size(); i-- > 0;) {
             Scope s;
             s.brk = list[i];
-            scopes_.push_back(s);
+            scopes_.push_back(std::move(s));
         }
-        std::string text;
-        const uint32_t rest = inner(list[0], text);
-        emitNode(rest, list[0], indent, text);
+        Lines lines;
+        const uint32_t rest = write(list[0], lines);
+        emitNode(rest, list[0], lines);
         for (size_t i = 0; i < list.size(); i++) {
             const std::string label = scopes_.back().label;
             scopes_.pop_back();
-            if (!label.empty())
-                text = indentStr(indent) + label + ": {\n" + reindent(text) + indentStr(indent) + "}\n";
-            if (i + 1 < list.size()) emitNode(list[i], list[i + 1], indent, text);
+            if (!label.empty()) lines = js::list(js::node(js::Kind::Labeled, label, js::list(js::block(std::move(lines)))));
+            if (i + 1 < list.size()) emitNode(list[i], list[i + 1], lines);
         }
-        out += text;
+        append(out, std::move(lines));
         return list.back();
     }
 
     // Continues at `t`: nothing to write if control falls there anyway, a
     // break/continue if it is an enclosing target, else `t` itself, inline.
-    uint32_t jump(uint32_t t, uint32_t follow, int indent, std::string& out) {
-        if (t == follow || breakOrContinue(t, indent, out)) return NO_BLOCK;
+    uint32_t jump(uint32_t t, uint32_t follow, Lines& out) {
+        if (t == follow || breakOrContinue(t, out)) return NO_BLOCK;
         if (place_[t] != Place::Inline) { failed_ = true; return NO_BLOCK; }
         return t;
     }
 
-    std::string branch(uint32_t t, uint32_t follow, int indent) {
-        std::string out;
-        emitNode(jump(t, follow, indent, out), follow, indent, out);
+    Lines branch(uint32_t t, uint32_t follow) {
+        const Inner inner(*this);
+        Lines out;
+        emitNode(jump(t, follow, out), follow, out);
         return out;
     }
 
@@ -1213,7 +1221,7 @@ private:
         return nullptr;
     }
 
-    bool breakOrContinue(uint32_t t, int indent, std::string& out) {
+    bool breakOrContinue(uint32_t t, Lines& out) {
         bool isContinue = false;
         Scope* target = unlabeled(t, isContinue);
         std::string label;
@@ -1228,11 +1236,11 @@ private:
             target = &s;
             isContinue = s.cont == t;
             if (s.label.empty()) s.label = "L" + std::to_string(++labels_);
-            label = " " + s.label;
+            label = s.label;
         }
         if (!target) return false;
         target->contUsed |= isContinue;
-        out += indentStr(indent) + (isContinue ? "continue" : "break") + label + ";\n";
+        out.push_back(js::line(js::node(isContinue ? js::Kind::Continue : js::Kind::Break, label)));
         return true;
     }
 
@@ -1243,18 +1251,18 @@ private:
         return place_[t] == Place::Inline && nodes_[t].term == Term::Exit && entries_[t].empty();
     }
 
-    uint32_t emitCond(uint32_t b, uint32_t follow, int indent, std::string& out) {
+    uint32_t emitCond(uint32_t b, uint32_t follow, Lines& out) {
         const Node& n = nodes_[b];
         uint32_t t = n.succ[0], e = n.succ[1];
-        if (t == e) return jump(t, follow, indent, out);
+        if (t == e) return jump(t, follow, out);
         js::NodePtr cond = condition(*n.ins.back(), ctx_);
 
         // Last thing in a loop body, one side repeats and the other leaves: do-while.
         if (!scopes_.empty()) {
             Scope& s = scopes_.back();
-            if (s.kind == Scope::Loop && s.allowTail && !s.contUsed && indent == s.bodyIndent &&
+            if (s.kind == Scope::Loop && s.allowTail && !s.contUsed && level_ == s.bodyLevel &&
                 follow == s.cont && ((t == s.cont && e == s.brk) || (e == s.cont && t == s.brk))) {
-                s.tailCond = js::print(*(t == s.cont ? std::move(cond) : js::negate(std::move(cond))));
+                s.tailCond = t == s.cont ? std::move(cond) : js::negate(std::move(cond));
                 return NO_BLOCK;
             }
         }
@@ -1266,55 +1274,56 @@ private:
             std::swap(t, e);
             cond = js::negate(std::move(cond));
         }
-        const std::string ind = indentStr(indent);
-        const size_t before = out.size();
-        out += ind + "if (" + js::print(*cond) + ") {\n";
-        const std::string body = branch(t, follow, indent + 1);
-        out += body;
-        if (e == follow) { out += ind + "}\n"; return NO_BLOCK; }
-        if (!both && endsWithExit(body, indent + 1)) {  // no `else` needed
-            out += ind + "}\n";
-            return jump(e, follow, indent, out);
+        auto writeIf = [&](Lines then) {
+            out.push_back(js::node(js::Kind::If, "", js::list(std::move(cond), js::block(std::move(then)))));
+        };
+        Lines body = branch(t, follow);
+        if (e == follow) { writeIf(std::move(body)); return NO_BLOCK; }
+        if (!both && js::leaves(body)) {  // no `else` needed
+            writeIf(std::move(body));
+            return jump(e, follow, out);
         }
-        const std::string other = branch(e, follow, indent + 1);
+        Lines other = branch(e, follow);
         if (body.empty()) {  // the `then` side had nothing to say
-            out.resize(before);
-            out += ind + "if (" + js::print(*js::negate(std::move(cond))) + ") {\n" + other + ind + "}\n";
+            cond = js::negate(std::move(cond));
+            writeIf(std::move(other));
             return NO_BLOCK;
         }
-        out += ind + "} else {\n" + other + ind + "}\n";
+        writeIf(std::move(body));
+        out.back()->kids.push_back(js::block(std::move(other)));
         return NO_BLOCK;
     }
 
-    void emitLoop(uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
+    void emitLoop(uint32_t b, size_t k, uint32_t follow, Lines& out) {
         const Node& n = nodes_[b];
         Scope s;
         s.kind = Scope::Loop;
         s.brk = follow;
         s.cont = b;
-        s.bodyIndent = indent + 1;
+        s.bodyLevel = level_ + 1;
 
-        std::string body, cond, keys;
+        Lines body;
+        NodePtr loop;  // `while` or `for`, still without its body
         const bool isForOf = forOf_.count(b) != 0;
         const bool isForIn = !plainForIn_ && forIn_.count(b);
         // `while (cond)` only when the header is nothing but the test: any other
         // statement in it runs on every iteration and belongs to the body.
         if (k + 1 == entries_[b].size() && n.term == Term::Cond && n.succ[0] != n.succ[1] &&
             (n.succ[0] == follow) != (n.succ[1] == follow) &&
-            n.succ[0] != b && n.succ[1] != b && (isForIn || isForOf || statements(n, 0, 1).empty())) {
-            if (isForOf)
-                keys = forOf_.at(b).text;
-            else if (isForIn)
-                keys = regName(ctx_, n.ins[0]->operands[0].u32) + " in " +
-                       regName(ctx_, n.ins[0]->operands[2].u32);
-            js::NodePtr test = condition(*n.ins.back(), ctx_);
-            if (n.succ[0] == follow) test = js::negate(std::move(test));
-            cond = js::print(*test);
+            n.succ[0] != b && n.succ[1] != b && (isForIn || isForOf || statements(n, 1).empty())) {
+            if (isForOf) {
+                loop = js::node(js::Kind::For, "of", js::list(reg(forOf_.at(b).value), reg(forOf_.at(b).source)));
+            } else if (isForIn) {
+                loop = js::node(js::Kind::For, "in", js::list(reg(n.ins[0]->operands[0].u32), reg(n.ins[0]->operands[2].u32)));
+            } else {
+                NodePtr test = condition(*n.ins.back(), ctx_);
+                loop = js::node(js::Kind::While, "", js::list(n.succ[0] == follow ? js::negate(std::move(test)) : std::move(test)));
+            }
             const uint32_t in = n.succ[0] == follow ? n.succ[1] : n.succ[0];
-            scopes_.push_back(s);
-            const uint32_t rest = emitThen(merges_[b], b, indent + 1, body,
-                [&](uint32_t f, std::string& o) { return jump(in, f, indent + 1, o); });
-            emitNode(rest, b, indent + 1, body);
+            const Inner inner(*this);
+            scopes_.push_back(std::move(s));
+            const uint32_t rest = emitThen(merges_[b], b, body, [&](uint32_t f, Lines& o) { return jump(in, f, o); });
+            emitNode(rest, b, body);
         } else if (isForOf) {
             badForOf_ = b;
             failed_ = true;
@@ -1324,46 +1333,50 @@ private:
             return;
         } else {
             s.allowTail = true;
-            scopes_.push_back(s);
-            const uint32_t rest = step(b, k + 1, b, indent + 1, body);
-            emitNode(rest, b, indent + 1, body);
+            const Inner inner(*this);
+            scopes_.push_back(std::move(s));
+            const uint32_t rest = step(b, k + 1, b, body);
+            emitNode(rest, b, body);
         }
-        s = scopes_.back();
+        s = std::move(scopes_.back());
         scopes_.pop_back();
 
-        const std::string ind = indentStr(indent);
-        out += ind + (s.label.empty() ? "" : s.label + ": ");
-        if (!keys.empty())
-            out += "for (" + keys + ") {\n" + body + ind + "}\n";
-        else if (!s.tailCond.empty())
-            out += "do {\n" + body + ind + "} while (" + s.tailCond + ");\n";
-        else
-            out += "while (" + (cond.empty() ? "true" : cond) + ") {\n" + body + ind + "}\n";
+        if (s.tailCond) {
+            loop = js::node(js::Kind::DoWhile, "", js::list(js::block(std::move(body)), std::move(s.tailCond)));
+        } else {
+            if (!loop) loop = js::node(js::Kind::While, "", js::list(js::literal("true")));
+            loop->kids.push_back(js::block(std::move(body)));
+        }
+        out.push_back(labeled(s.label, std::move(loop)));
     }
 
-    void emitTry(const Region& r, uint32_t b, size_t k, uint32_t follow, int indent, std::string& out) {
-        const std::string ind = indentStr(indent);
-        out += ind + "try {\n";
-        const uint32_t rest = step(b, k + 1, follow, indent + 1, out);
-        emitNode(rest, follow, indent + 1, out);
+    static NodePtr labeled(const std::string& label, NodePtr statement) {
+        return label.empty() ? std::move(statement) : js::node(js::Kind::Labeled, label, js::list(std::move(statement)));
+    }
+
+    void emitTry(const Region& r, uint32_t b, size_t k, uint32_t follow, Lines& out) {
+        const Inner inner(*this);
+        Lines body;
+        const uint32_t rest = step(b, k + 1, follow, body);
+        emitNode(rest, follow, body);
 
         const uint32_t before = emitCount_;
-        std::string body;
-        emitNode(r.catchId, follow, indent + 1, body);
+        Lines handler;
+        emitNode(r.catchId, follow, handler);
 
         // A catch parameter is local to its block. When the register is also used
         // elsewhere, bind another name and assign the register explicitly.
         std::string param = "e";
         const Node& c = nodes_[r.catchId];
         if (!c.ins.empty() && c.ins[0]->mnemonic == "Catch" && !c.ins[0]->operands.empty()) {
-            const uint32_t reg = c.ins[0]->operands[0].u32;
-            param = regName(ctx_, reg);
-            if (usedOutside(reg, before)) {
-                body = indentStr(indent + 1) + param + " = caught;\n" + body;
+            const uint32_t caught = c.ins[0]->operands[0].u32;
+            param = regName(ctx_, caught);
+            if (usedOutside(caught, before)) {
                 param = "caught";
+                handler.insert(handler.begin(), js::line(js::expression(js::assign(reg(caught), js::name(param)))));
             }
         }
-        out += ind + "} catch (" + param + ") {\n" + body + ind + "}\n";
+        out.push_back(js::node(js::Kind::Try, param, js::list(js::block(std::move(body)), js::block(std::move(handler)))));
     }
 
     // True if a block that is not among those emitted after the first `before`
@@ -1380,15 +1393,15 @@ private:
 
     // `switch` from a jump table (see isTableSwitch). The discriminant is shown as its
     // register name; there is no value/expression reconstruction for it yet (B40).
-    uint32_t emitSwitch(uint32_t b, uint32_t follow, int indent, std::string& out) {
+    uint32_t emitSwitch(uint32_t b, uint32_t follow, Lines& out) {
         const Node& n = nodes_[b];
         const Instruction& sw = *n.ins.back();
         const uint32_t dflt = n.succ[0];
         // An unread table (corrupt file) has no labels to write.
         if (sw.switchTargets.empty()) { failed_ = true; return NO_BLOCK; }
-        auto caseText = [&](uint32_t i) {
-            return i < sw.switchStrings.size() ? jsStringLiteral(sw.switchStrings[i])
-                                               : std::to_string(sw.operands[3].u32 + i);
+        auto caseLabel = [&](uint32_t i) {
+            return js::literal(i < sw.switchStrings.size() ? jsStringLiteral(sw.switchStrings[i])
+                                                           : std::to_string(sw.operands[3].u32 + i));
         };
 
         // Distinct targets in bytecode order, with their values. Table entries that
@@ -1420,28 +1433,30 @@ private:
         std::vector<uint32_t> merges;
         for (uint32_t m : merges_[b]) if (!chained.count(m)) merges.push_back(m);
 
-        return emitThen(merges, follow, indent, out, [&](uint32_t f, std::string& o) {
-            const std::string ind = indentStr(indent), lind = indentStr(indent + 1);
-            auto labels = [&](uint32_t t) {
-                std::string l;
-                for (uint32_t v : values[t]) l += lind + "case " + caseText(v) + ":\n";
-                if (t == dflt) l += lind + "default:\n";
-                return l;
+        return emitThen(merges, follow, out, [&](uint32_t f, Lines& o) {
+            const Inner inner(*this);
+            auto cases = js::list(reg(sw.operands[0].u32));
+            auto addCase = [&](uint32_t t, Lines body) {
+                std::vector<NodePtr> kids;
+                for (uint32_t v : values[t]) kids.push_back(caseLabel(v));
+                kids.push_back(js::block(std::move(body)));
+                cases.push_back(js::node(js::Kind::Case, t == dflt ? "default" : "", std::move(kids)));
             };
             Scope s;
             s.kind = Scope::Switch;
             s.brk = f;
-            scopes_.push_back(s);
-            std::string text;
+            scopes_.push_back(std::move(s));
             // Targets that only leave the switch come first, so that no body
             // falls into them.
             std::set<uint32_t> leaving;
             for (const auto& kv : values) {
-                std::string exit;
-                if (chained.count(kv.first) || !breakOrContinue(kv.first, indent + 2, exit)) continue;
+                Lines exit;
+                if (chained.count(kv.first) || !breakOrContinue(kv.first, exit)) continue;
                 leaving.insert(kv.first);
-                if (kv.first == dflt && exit == indentStr(indent + 2) + "break;\n") continue;
-                text += labels(kv.first) + exit;
+                const bool leavesSwitch = !exit.empty() && exit[0]->kids[0]->kind == js::Kind::Break &&
+                                          exit[0]->kids[0]->text.empty();
+                if (kv.first == dflt && leavesSwitch) continue;
+                addCase(kv.first, std::move(exit));
             }
             for (const auto& kv : values) {
                 if (chained.count(kv.first) || leaving.count(kv.first)) continue;
@@ -1451,77 +1466,56 @@ private:
                     Scope fall;
                     fall.kind = Scope::CaseFall;
                     fall.brk = to;
-                    scopes_.push_back(fall);
-                    text += labels(t);
-                    emitNode(t, to, indent + 2, text);
+                    scopes_.push_back(std::move(fall));
+                    Lines body;
+                    emitNode(t, to, body);
+                    addCase(t, std::move(body));
                     scopes_.pop_back();
                     t = to;
                 }
             }
             const std::string label = scopes_.back().label;
             scopes_.pop_back();
-            o += ind + (label.empty() ? "" : label + ": ") + "switch (" +
-                 regName(ctx_, sw.operands[0].u32) + ") {\n" + text + ind + "}\n";
+            o.push_back(labeled(label, js::node(js::Kind::Switch, "", std::move(cases))));
             return NO_BLOCK;
         });
     }
 
-    // ---- Text helpers -------------------------------------------------------
+    // ---- Helpers ------------------------------------------------------------
+
+    NodePtr reg(uint32_t r) const { return js::reg(r, regName(ctx_, r)); }
 
     static bool endsInBranch(const Node& n) {
         return !n.ins.empty() && isBranchMnemonic(n.ins.back()->mnemonic);
     }
 
-    std::string yieldStar(const Instruction& i) const {
-        const std::string value = regName(ctx_, i.operands.at(0).u32), source = regName(ctx_, i.operands.at(2).u32);
-        if (!resumedWithFlag_) return value + " = yield* " + source + ";";
-        return "[" + value + ", " + regName(ctx_, i.operands[1].u32) + "] = yield* " + DELEGATE_WITH_FLAG + "(" + source + ");";
+    NodePtr yieldStar(const Instruction& i) const {
+        NodePtr value = reg(i.operands.at(0).u32), source = reg(i.operands.at(2).u32);
+        if (resumedWithFlag_) {
+            value = js::array(js::list(std::move(value), reg(i.operands[1].u32)));
+            source = js::call(js::function(DELEGATE_WITH_FLAG), js::list(std::move(source)));
+        }
+        return js::node(js::Kind::Line, "", js::list(js::expression(js::assign(std::move(value),
+                                                         js::yield("yield* ", std::move(source))))), i.offset);
     }
 
     // The statements of a node minus its last `skip` instructions, with a
     // "// line N" marker when the source line changes.
-    std::string statements(const Node& n, int indent, size_t skip) const {
-        std::string out;
-        const std::string ind = indentStr(indent);
+    Lines statements(const Node& n, size_t skip) const {
+        Lines out;
         const SourceLocation* prev = nullptr;
         for (size_t i = 0; i + skip < n.ins.size(); i++) {
             if (dropped_.count(n.ins[i]) || (!plainForIn_ && forInLists_.count(n.ins[i]))) continue;
-            std::string line = n.ins[i]->mnemonic == "YieldStar" ? yieldStar(*n.ins[i])
-                                                                 : print(emitInstruction(*n.ins[i], ctx_));
-            if (line.empty()) continue;
+            NodePtr line = n.ins[i]->mnemonic == "YieldStar" ? yieldStar(*n.ins[i]) : emitInstruction(*n.ins[i], ctx_);
+            if (!line) continue;
             const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
             if (loc && loc->line && (!prev || loc->line != prev->line)) {
-                out += ind + "// line " + std::to_string(loc->line) + "\n";
+                out.push_back(js::note("line " + std::to_string(loc->line)));
                 prev = loc;
             }
-            size_t from = 0;  // more than one line: a nested function
-            for (size_t nl; (nl = line.find('\n', from)) != std::string::npos; from = nl + 1)
-                out.append(ind).append(line, from, nl + 1 - from);
-            out.append(ind).append(line, from).append("\n");
+            out.push_back(std::move(line));
         }
         return out;
-    }
-
-    static std::string reindent(const std::string& text) {
-        std::string out;
-        for (size_t i = 0; i < text.size();) {
-            const size_t nl = text.find('\n', i);
-            const size_t end = nl == std::string::npos ? text.size() : nl + 1;
-            out += "  " + text.substr(i, end - i);
-            i = end;
-        }
-        return out;
-    }
-
-    // True when the last statement of `text`, at its top level, never completes.
-    static bool endsWithExit(const std::string& text, int indent) {
-        if (text.empty()) return false;
-        const size_t nl = text.rfind('\n', text.size() - 2);
-        const std::string last = text.substr(nl == std::string::npos ? 0 : nl + 1);
-        const std::string ind = indentStr(indent);
-        for (const char* kw : {"return", "throw ", "break", "continue"})
-            if (last.rfind(ind + kw, 0) == 0) return true;
-        return false;
     }
 
     // A generator's implicit end: `LoadConstUndefined u; CompleteGenerator; Ret u`
@@ -1543,13 +1537,13 @@ private:
 
     // Last resort (irreducible CFG, malformed ranges, extreme nesting): every
     // block in bytecode order with its jumps as comments. Unreadable, not wrong.
-    std::string rawDump() {
+    Lines rawDump() {
         gaveUp_ = true;
-        std::string out;
+        Lines out;
         for (const auto& n : nodes_) {
             if (n.ins.empty()) continue;
-            out += indentStr(1) + "// unstructured region: B" + std::to_string(n.blockId) + "\n" +
-                   statements(n, 1, 0);
+            out.push_back(js::note("unstructured region: B" + std::to_string(n.blockId)));
+            append(out, statements(n, 0));
         }
         return out;
     }
@@ -1591,6 +1585,7 @@ private:
     bool plainForIn_ = false;                    // give up on for-in, keep the explicit key list
     bool chaining_ = true, failed_ = false, restart_ = false;
     int labels_ = 0, depth_ = 0;
+    int level_ = 0;                              // blocks around what is being written
 };
 
 } // namespace
@@ -1611,7 +1606,7 @@ std::string structureCFG(
     while (true)
         if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, kind, notForOf, flag).run()) {
             if (resumedWithFlag) *resumedWithFlag = flag;
-            return *out;
+            return js::printLines(*out, 1);
         }
 }
 

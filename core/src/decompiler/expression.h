@@ -15,17 +15,10 @@ namespace hbc {
 // line would change the text. HBCFile::decompile puts the line breaks back.
 inline constexpr char KEPT_NEWLINE = '\x01';
 
-// What one instruction does, all on one line.
-struct Statements {
-    std::vector<js::NodePtr> nodes;
-    std::string              comment;  // at the end of the line, with its `//`
-};
-
-// A leaf (non control-flow) instruction; also Ret and Throw. Jumps are consumed by
-// structureCFG. No nodes for VM bookkeeping with no JS equivalent (CreateEnvironment,
-// ProfilePoint, ...).
-Statements emitInstruction(const Instruction& instr, const DecompileContext& ctx);
-std::string print(const Statements& statements);
+// A leaf (non control-flow) instruction as a js::Kind::Line; also Ret and Throw. Jumps
+// are consumed by structureCFG. nullptr for VM bookkeeping with no JS equivalent
+// (CreateEnvironment, ProfilePoint, ...).
+js::NodePtr emitInstruction(const Instruction& instr, const DecompileContext& ctx);
 
 // The test of a conditional jump. True exactly when the CondTaken edge is followed, so
 // callers can always write `if (cond) { <CondTaken> } else { <CondFallThru> }`

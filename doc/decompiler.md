@@ -154,9 +154,12 @@ the functions that Babel makes of a class, and that is what hermit shows.
 5. **Structuring** (`Structurer` in `decompiler/structurer.cpp`): the graph
    becomes nested statements, using its dominator tree.
 6. **Emission** (`emitInstruction` in `decompiler/expression.cpp`): each instruction
-   becomes one or more statements, as a small tree (`decompiler/ast.h`) in which every
-   register read or written is a node. The printer adds the parentheses. The
-   structurer still puts the statements together as text.
+   becomes a line with one or more statements.
+7. **Printing** (`decompiler/ast.cpp`). The two steps before build a tree
+   (`decompiler/ast.h`) in which every register read or written is a node, and every
+   line keeps the offset of its instruction. The printer adds the parentheses and the
+   indentation. A function inside another one is still text in the tree of the outer
+   one.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.
@@ -227,7 +230,9 @@ Run the fuzzer after any change to the decompiler, on seeds not used before:
 
 `WRONG` means a difference between the two runs. `not compared` counts the
 programs that hermit itself marks as incomplete, and `original not runnable` those
-that the VM can't run in the first place. A `WRONG` program can also be a bug of
+that the VM can't run in the first place. `stack overflow` counts those where both
+forms run out of stack: how much runs before that depends on the size of the frames,
+and differs between `-O` and `-O0` of the original too. A `WRONG` program can also be a bug of
 Hermes: check what Node does with the source before changing the decompiler.
 
 ## Adding a construct

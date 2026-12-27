@@ -58,6 +58,7 @@ int precedence(const Node& n) {
         }
         case Kind::Conditional:
         case Kind::Assign:
+        case Kind::Yield:
         case Kind::Function:    return ASSIGNMENT;
         case Kind::Spread:
         case Kind::Raw:         return ANY;
@@ -143,6 +144,7 @@ public:
                 out_ += "...";
                 print(*n.kids[0], ASSIGNMENT);
                 break;
+            case Kind::Yield: out_ += n.text; print(*n.kids[0], ASSIGNMENT); break;
             case Kind::Paren: out_ += '('; print(*n.kids[0]); out_ += ')'; break;
             case Kind::Raw:
                 for (size_t i = 0; i < n.text.size(); i++) {
@@ -151,7 +153,11 @@ public:
                 }
                 break;
             case Kind::Expression: print(*n.kids[0]); out_ += ';'; break;
-            case Kind::Return: out_ += "return "; print(*n.kids[0]); out_ += ';'; break;
+            case Kind::Return:
+                out_ += "return";
+                if (!n.kids.empty()) { out_ += ' '; print(*n.kids[0]); }
+                out_ += ';';
+                break;
             case Kind::Throw:  out_ += "throw ";  print(*n.kids[0]); out_ += ';'; break;
             case Kind::If:
                 out_ += "if (";
@@ -162,10 +168,123 @@ public:
                 break;
             case Kind::Var:     out_.append("var ").append(n.text).append(";"); break;
             case Kind::Comment: out_.append("/* ").append(n.text).append(" */"); break;
+            case Kind::Break:
+            case Kind::Continue:
+                out_ += n.kind == Kind::Break ? "break" : "continue";
+                if (!n.text.empty()) out_.append(" ").append(n.text);
+                out_ += ';';
+                break;
+            case Kind::Line:
+                for (size_t i = 0; i < n.kids.size(); i++) {
+                    if (i) out_ += ' ';
+                    print(*n.kids[i]);
+                }
+                out_ += n.text;
+                break;
+            default: statement(n, 0); break;
         }
     }
 
+    void lines(const std::vector<NodePtr>& all, int level) {
+        for (const auto& n : all) statement(*n, level);
+    }
+
 private:
+    // A statement on lines of its own.
+    void statement(const Node& n, int level) {
+        if (n.kind == Kind::Line) {
+            std::string text;
+            Printer(text).print(n);
+            size_t from = 0;  // more than one line: a nested function
+            for (size_t end; (end = text.find('\n', from)) != std::string::npos; from = end + 1) {
+                indent(level);
+                out_.append(text, from, end + 1 - from);
+            }
+            indent(level);
+            out_.append(text, from).append("\n");
+            return;
+        }
+        indent(level);
+        if (n.kind == Kind::Labeled) {
+            out_.append(n.text).append(": ");
+            compound(*n.kids[0], level);
+        } else {
+            compound(n, level);
+        }
+    }
+
+    // The rest of a statement, after the indentation and the label.
+    void compound(const Node& n, int level) {
+        switch (n.kind) {
+            case Kind::Note: out_.append("// ").append(n.text); break;
+            case Kind::Block: body(n, level); break;
+            case Kind::If:
+                out_ += "if (";
+                print(*n.kids[0]);
+                out_ += ") ";
+                body(*n.kids[1], level);
+                if (n.kids.size() > 2) { out_ += " else "; body(*n.kids[2], level); }
+                break;
+            case Kind::While:
+                out_ += "while (";
+                print(*n.kids[0]);
+                out_ += ") ";
+                body(*n.kids[1], level);
+                break;
+            case Kind::DoWhile:
+                out_ += "do ";
+                body(*n.kids[0], level);
+                out_ += " while (";
+                print(*n.kids[1]);
+                out_ += ");";
+                break;
+            case Kind::For:
+                out_ += "for (";
+                print(*n.kids[0]);
+                out_.append(" ").append(n.text).append(" ");
+                print(*n.kids[1], ASSIGNMENT);
+                out_ += ") ";
+                body(*n.kids[2], level);
+                break;
+            case Kind::Try:
+                out_ += "try ";
+                body(*n.kids[0], level);
+                out_.append(" catch (").append(n.text).append(") ");
+                body(*n.kids[1], level);
+                break;
+            case Kind::Switch:
+                out_ += "switch (";
+                print(*n.kids[0]);
+                out_ += ") {\n";
+                for (size_t i = 1; i < n.kids.size(); i++) oneCase(*n.kids[i], level + 1);
+                indent(level);
+                out_ += '}';
+                break;
+            default: print(n); break;
+        }
+        out_ += '\n';
+    }
+
+    void body(const Node& block, int level) {
+        out_ += "{\n";
+        lines(block.kids, level + 1);
+        indent(level);
+        out_ += '}';
+    }
+
+    void oneCase(const Node& n, int level) {
+        for (size_t i = 0; i + 1 < n.kids.size(); i++) {
+            indent(level);
+            out_ += "case ";
+            print(*n.kids[i]);
+            out_ += ":\n";
+        }
+        if (!n.text.empty()) { indent(level); out_.append(n.text).append(":\n"); }
+        lines(n.kids.back()->kids, level + 1);
+    }
+
+    void indent(int level) { out_.append(static_cast<size_t>(level) * 2, ' '); }
+
     void print(const Node& n, int atLeast) {
         const bool parens = precedence(n) < atLeast;
         if (parens) out_ += '(';
@@ -242,9 +361,23 @@ NodePtr negate(NodePtr c) {
     return unary("!", paren(std::move(c)));
 }
 
+bool leaves(const std::vector<NodePtr>& lines) {
+    if (lines.empty() || lines.back()->kind != Kind::Line) return false;
+    switch (lines.back()->kids.back()->kind) {
+        case Kind::Return: case Kind::Throw: case Kind::Break: case Kind::Continue: return true;
+        default: return false;
+    }
+}
+
 std::string print(const Node& n) {
     std::string out;
     Printer(out).print(n);
+    return out;
+}
+
+std::string printLines(const std::vector<NodePtr>& lines, int level) {
+    std::string out;
+    Printer(out).lines(lines, level);
     return out;
 }
 

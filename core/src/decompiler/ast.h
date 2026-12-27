@@ -35,14 +35,29 @@ enum class Kind : uint8_t {
     Property,     // key, value; text: "[" if the key is computed
     Spread,       // operand
     Paren,        // operand: parentheses kept where the printer would not need them
+    Yield,        // operand; text: "yield " or "yield* "
     Raw,          // text: code with %1..%9 where the kids go, for what has no kind
     // Statements. Raw is also one, printed without a semicolon.
     Expression,   // the expression
-    Return,       // value
+    Return,       // value, or nothing
     Throw,        // value
-    If,           // test, then, and optionally else: one statement each
+    If,           // test, then, and optionally else: a Block or one statement each
     Var,          // text: the name
     Comment,      // text: without its delimiters
+    Break,        // text: the label, or ""
+    Continue,     // text: the label, or ""
+    // Statements that take lines of their own.
+    Line,         // statements that go on one line; text: a comment at its end, with its
+                  // `//`; `number`: offset of the instruction it comes from
+    Note,         // text: a `//` comment
+    Block,        // lines
+    Labeled,      // a loop, a Switch or a Block; text: the label
+    While,        // test, Block
+    DoWhile,      // Block, test
+    For,          // left, right, Block; text: "in" or "of"
+    Try,          // Block, Block of the catch; text: the parameter of the catch
+    Switch,       // value, Case...
+    Case,         // labels..., Block; text: "default" if it is that one too
 };
 
 struct Node;
@@ -120,17 +135,30 @@ inline NodePtr raw(std::string code, std::vector<NodePtr> kids = {}) {
     return node(Kind::Raw, std::move(code), std::move(kids));
 }
 
+inline NodePtr yield(std::string op, NodePtr operand) {
+    return node(Kind::Yield, std::move(op), list(std::move(operand)));
+}
+
 inline NodePtr expression(NodePtr e) { return node(Kind::Expression, {}, list(std::move(e))); }
 inline NodePtr comment(std::string text) { return node(Kind::Comment, std::move(text)); }
 inline NodePtr throwStatement(NodePtr value) { return node(Kind::Throw, {}, list(std::move(value))); }
+inline NodePtr line(NodePtr statement) { return node(Kind::Line, {}, list(std::move(statement))); }
+inline NodePtr note(std::string text) { return node(Kind::Note, std::move(text)); }
+inline NodePtr block(std::vector<NodePtr> lines = {}) { return node(Kind::Block, {}, std::move(lines)); }
 
 NodePtr clone(const Node& n);
 
 // `!(c)`, or c for a `c` that is already `!(...)`.
 NodePtr negate(NodePtr c);
 
-// The code of an expression or a statement, on one line.
+// Whether the code after `lines` is not reached from their end: the last one is a
+// `return`, `throw`, `break` or `continue`.
+bool leaves(const std::vector<NodePtr>& lines);
+
+// The code of an expression, or of a statement that goes on one line.
 std::string print(const Node& n);
+// The code of `lines`, indented by `level`.
+std::string printLines(const std::vector<NodePtr>& lines, int level);
 
 // Test of a TypeOfIs / JmpTypeOfIs mask (TypeOfIsTypes in the Hermes source).
 std::string typeIsText(const std::string& value, uint32_t mask);

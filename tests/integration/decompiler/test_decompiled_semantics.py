@@ -675,18 +675,18 @@ def _run_js(exe, code, calls, path):
     return r.stdout.splitlines()
 
 
-def _decompile(exe, source, opt, tmp_path, nested=False):
+def _decompile(exe, source, opt, tmp_path, nested=False, flags=()):
     src, hbc = tmp_path / "sample.js", tmp_path / "sample.hbc"
     src.write_text(source + "\nglobalThis.f = f;\n")
-    subprocess.run([exe, opt, "-emit-binary", "-out", str(hbc), str(src)], check=True, timeout=60)
+    subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(src)], check=True, timeout=60)
     f = _libhbc.HBCFile.open(str(hbc))
     index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
     return f.decompile(index, nested=nested)
 
 
-def _check(version, opt, source, calls, tmp_path, nested=False, prelude=""):
+def _check(version, opt, source, calls, tmp_path, nested=False, prelude="", flags=()):
     exe = _hermes(version)
-    code = _decompile(exe, source, opt, tmp_path, nested)
+    code = _decompile(exe, source, opt, tmp_path, nested, flags)
     assert "unstructured region" not in code, code
     expected = _run_js(exe, prelude + source, calls, tmp_path / "original.js")
     assert len(expected) == len(calls)
@@ -1115,3 +1115,16 @@ def test_patcher_refuses_a_v98_jump_table(sample, opcode, tmp_path):
     by_mn = {d.mnemonic: d for d in _libhbc.opcode_table(98)}
     with pytest.raises(ValueError, match="SwitchImm"):
         _ir_from_disasm(f.disasm(index), by_mn)
+
+
+@pytest.mark.parametrize("name", ["returnCode", "breakAt", "continueFrom"])
+@pytest.mark.parametrize("version", VERSIONS[:3])  # v98+ debug info has no names of variables
+def test_variable_named_like_a_jump(version, name, tmp_path):
+    """`returnCode = 1` at the end of a branch was taken for a `return`: the other
+    branch, written without `else`, then ran too."""
+    source = f"""function f(a) {{ var {name} = 0;
+      (function (x) {{ if (x) {{ fill(1); {name} = 1; }} else {{ fill(2); {name} = 2; }} }})(a);
+      return (function () {{ return {name}; }})(); }}"""
+    code = _check(version, "-O0", source, ["0", "1"], tmp_path, nested=True,
+                  prelude="function fill(x) { return x; }\n", flags=["-g"])
+    assert f"{name} = " in code, code

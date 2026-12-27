@@ -4,6 +4,12 @@ The release workflow publishes the section of the version being released.
 
 ## Unreleased
 
+### Decompiler
+
+- HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable
+  whose name begins with `return`, `break` or `continue`, such as `returnCode`: the
+  code of both branches ran. Such names come from the debug info.
+
 ### Patcher
 
 - An edit that needs more registers is refused in a function with a `Call`,
