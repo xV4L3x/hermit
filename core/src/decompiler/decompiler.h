@@ -2,6 +2,7 @@
 // call them without going through HBCFile::decompile().
 #pragma once
 
+#include "decompiler/ast.h"
 #include "hbc/hbc.h"
 
 #include <functional>
@@ -49,9 +50,10 @@ struct InstrAnnot {
     // Never set for a destination register.
     std::vector<std::string> operandNames;
     std::string slotName;   // Load/Store*Environment: the resolved slot's name
+    std::optional<uint32_t> variable;  // ... and which captured variable it is, in nested code
     std::string loadValue;  // LoadFromEnvironment: the name of the loaded value
     std::string globalName; // TryGetById: written as this name, an error if there is none
-    std::string newScope;   // Create*Environment: the line that marks where it runs
+    std::optional<uint32_t> newScope;  // Create*Environment: number for js::Kind::NewScope
     bool dropThis   = false;  // `this` is undefined -> f(args)
     bool methodCall = false;  // Call1-4: `this` is the callee's base -> base.m(args)
     std::optional<uint32_t> methodId;    // string id: the callee is `this`.<methodId>
@@ -114,9 +116,9 @@ struct DecompileContext {
     int64_t thisReg = -1;
     // For the names of builtins, or nullptr.
     const FormatVersion* format = nullptr;
-    // Source of a closure as a function expression, or "" to name it instead.
+    // A closure as a function expression, or nullptr to name it instead.
     // Unset: always name it.
-    std::function<std::string(const Instruction&, uint32_t)> closureText;
+    std::function<js::NodePtr(const Instruction&, uint32_t)> closure;
     // Whether the body of this generator function is resumed with [value, returning]
     // (see structureCFG). Unset: never.
     std::function<bool(uint32_t)> resumedWithFlag;
@@ -134,16 +136,19 @@ struct BodyKind {
 // Rebuilds the control flow (if/else, loops, switch, try/catch, yield) from the
 // CFG and returns the function body (no signature). A function it can't rebuild
 // faithfully (irreducible CFG) is dumped per block under "// unstructured
-// region: B<n>" comments, with its jumps as comments.
+// region: B<n>" comments, with its jumps as comments: see isUnstructured().
 // `resumedWithFlag` is set when a generator runs code of its own on .return()
 // (a `finally`): each `yield` then gives [value, returning], as in the bytecode,
 // and the caller must drive the generator accordingly.
-std::string structureCFG(
+js::Lines structureCFG(
     const CFGData&                            cfg,
     const std::vector<ExceptionHandlerInfo>&  exceptionHandlers,
     const std::vector<SourceLocation>&        srcLocs,
     const DecompileContext&                   ctx,
     BodyKind                                  kind = {},
     bool*                                     resumedWithFlag = nullptr);
+
+// Whether some function in `code`, also an inner one, was dumped that way.
+bool isUnstructured(const js::Lines& code);
 
 } // namespace hbc

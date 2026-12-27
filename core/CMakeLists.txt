@@ -27,6 +27,7 @@ add_library(hbc STATIC
     src/decompiler/decompiler.cpp
     src/decompiler/expression.cpp
     src/decompiler/local_facts.cpp
+    src/decompiler/loop_scopes.cpp
     src/decompiler/step_generator.cpp
     src/decompiler/structurer.cpp
     src/patcher/patcher.cpp

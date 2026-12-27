@@ -1128,3 +1128,12 @@ def test_variable_named_like_a_jump(version, name, tmp_path):
     code = _check(version, "-O0", source, ["0", "1"], tmp_path, nested=True,
                   prelude="function fill(x) { return x; }\n", flags=["-g"])
     assert f"{name} = " in code, code
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_control_character_in_a_regexp(version, nested, tmp_path):
+    """U+0001 used to stand for a line break of a template literal, and became one."""
+    source = "function f(a) { return /^\x01$/.test(a); }"
+    assert "\x01" in source
+    _check(version, "-O", source, ['"\\x01"', '"1"'], tmp_path, nested=nested)

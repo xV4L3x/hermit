@@ -3,6 +3,7 @@
 #include "decompiler/ast.h"
 #include "decompiler/expression.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -59,8 +60,11 @@ int precedence(const Node& n) {
         case Kind::Conditional:
         case Kind::Assign:
         case Kind::Yield:
-        case Kind::Function:    return ASSIGNMENT;
+        case Kind::Code:
+        case Kind::Function:
+        case Kind::Class:       return ASSIGNMENT;
         case Kind::Spread:
+        case Kind::Sequence:
         case Kind::Raw:         return ANY;
         default:                return PRIMARY;
     }
@@ -68,12 +72,28 @@ int precedence(const Node& n) {
 
 class Printer {
 public:
-    explicit Printer(std::string& out) : out_(out) {}
+    explicit Printer(std::string& out, int level = 0) : out_(out), level_(level) {}
 
     void print(const Node& n) {
         switch (n.kind) {
-            case Kind::Reg: case Kind::Name: case Kind::Literal: case Kind::Function:
+            case Kind::Reg: case Kind::Name: case Kind::Literal: case Kind::Captured: case Kind::Code:
                 out_ += n.text;
+                break;
+            case Kind::Function:
+                out_.append(n.text).append("\n");
+                lines(n.kids[0]->kids, level_ + 1);
+                indent(level_);
+                out_ += '}';
+                break;
+            case Kind::Class:
+                out_ += n.text;
+                if (n.kids.size() > 1) { out_ += " extends "; print(*n.kids[1], CALL); }
+                out_ += " {\n";
+                indent(++level_);
+                print(*n.kids[0]);
+                out_ += '\n';
+                indent(--level_);
+                out_ += '}';
                 break;
             case Kind::Member:
                 object(*n.kids[0]);
@@ -116,7 +136,7 @@ public:
             }
             case Kind::TypeIs: {
                 std::string value;
-                Printer(value).print(*n.kids[0], UNARY);
+                Printer(value, level_).print(*n.kids[0], UNARY);
                 out_ += typeIsText(value, n.number);
                 break;
             }
@@ -140,6 +160,8 @@ public:
                 out_ += n.text.empty() ? ": " : "]: ";
                 print(*n.kids[1], ASSIGNMENT);
                 break;
+            case Kind::Method: print(*n.kids[0]); print(*n.kids[1]); break;
+            case Kind::Sequence: commas(n, 0); break;
             case Kind::Spread:
                 out_ += "...";
                 print(*n.kids[0], ASSIGNMENT);
@@ -148,8 +170,10 @@ public:
             case Kind::Paren: out_ += '('; print(*n.kids[0]); out_ += ')'; break;
             case Kind::Raw:
                 for (size_t i = 0; i < n.text.size(); i++) {
-                    if (n.text[i] == '%' && i + 1 < n.text.size()) print(*n.kids.at(static_cast<size_t>(n.text[++i] - '1')), CALL);
-                    else out_ += n.text[i];
+                    if (n.text[i] != '%' || i + 1 == n.text.size()) { out_ += n.text[i]; continue; }
+                    const char which = n.text[++i];
+                    if (which >= 'a') print(*n.kids.at(static_cast<size_t>(which - 'a')));
+                    else print(*n.kids.at(static_cast<size_t>(which - '1')), CALL);
                 }
                 break;
             case Kind::Expression: print(*n.kids[0]); out_ += ';'; break;
@@ -167,6 +191,8 @@ public:
                 if (n.kids.size() > 2) { out_ += " else "; print(*n.kids[2]); }
                 break;
             case Kind::Var:     out_.append("var ").append(n.text).append(";"); break;
+            case Kind::Let:     out_.append("let ").append(n.text).append(";"); break;
+            case Kind::NewScope: break;
             case Kind::Comment: out_.append("/* ").append(n.text).append(" */"); break;
             case Kind::Break:
             case Kind::Continue:
@@ -181,29 +207,20 @@ public:
                 }
                 out_ += n.text;
                 break;
-            default: statement(n, 0); break;
+            default: statement(n, level_); break;
         }
     }
 
-    void lines(const std::vector<NodePtr>& all, int level) {
+    void lines(const Lines& all, int level) {
+        const int outside = level_;
+        level_ = level;
         for (const auto& n : all) statement(*n, level);
+        level_ = outside;
     }
 
 private:
     // A statement on lines of its own.
     void statement(const Node& n, int level) {
-        if (n.kind == Kind::Line) {
-            std::string text;
-            Printer(text).print(n);
-            size_t from = 0;  // more than one line: a nested function
-            for (size_t end; (end = text.find('\n', from)) != std::string::npos; from = end + 1) {
-                indent(level);
-                out_.append(text, from, end + 1 - from);
-            }
-            indent(level);
-            out_.append(text, from).append("\n");
-            return;
-        }
         indent(level);
         if (n.kind == Kind::Labeled) {
             out_.append(n.text).append(": ");
@@ -217,6 +234,7 @@ private:
     void compound(const Node& n, int level) {
         switch (n.kind) {
             case Kind::Note: out_.append("// ").append(n.text); break;
+            case Kind::Line: print(n); break;
             case Kind::Block: body(n, level); break;
             case Kind::If:
                 out_ += "if (";
@@ -315,6 +333,7 @@ private:
     }
 
     std::string& out_;
+    int level_;  // indentation of the statement being printed
 };
 
 } // namespace
@@ -361,7 +380,7 @@ NodePtr negate(NodePtr c) {
     return unary("!", paren(std::move(c)));
 }
 
-bool leaves(const std::vector<NodePtr>& lines) {
+bool leaves(const Lines& lines) {
     if (lines.empty() || lines.back()->kind != Kind::Line) return false;
     switch (lines.back()->kids.back()->kind) {
         case Kind::Return: case Kind::Throw: case Kind::Break: case Kind::Continue: return true;
@@ -375,7 +394,16 @@ std::string print(const Node& n) {
     return out;
 }
 
-std::string printLines(const std::vector<NodePtr>& lines, int level) {
+bool mentions(const Node& n, const std::string& word) {
+    auto inName = [&](size_t i) {
+        return i < n.text.size() && (isAsciiLetter(n.text[i]) || isAsciiDigit(n.text[i]) || n.text[i] == '_' || n.text[i] == '$');
+    };
+    for (size_t i = n.text.find(word); i != std::string::npos; i = n.text.find(word, i + 1))
+        if (!(i > 0 && inName(i - 1)) && !inName(i + word.size())) return true;
+    return std::any_of(n.kids.begin(), n.kids.end(), [&](const NodePtr& k) { return mentions(*k, word); });
+}
+
+std::string printLines(const Lines& lines, int level) {
     std::string out;
     Printer(out).lines(lines, level);
     return out;

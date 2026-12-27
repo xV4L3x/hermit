@@ -423,9 +423,7 @@ std::optional<Statements> Writer::spreadBuiltin(const std::string& builtin, std:
     if (builtin == "HermesBuiltin.getTemplateObject" && annot_ && !annot_->templateRaw.empty()) {
         std::string text;
         for (uint32_t id : annot_->templateRaw) text += (text.empty() ? "`" : "${0}") + strAt(ctx_, id);
-        const bool plainText = text.find(KEPT_NEWLINE) == std::string::npos && escapeSurrogates(text) == text;
-        std::replace(text.begin(), text.end(), '\n', KEPT_NEWLINE);
-        if (plainText) return setDest(js::function("((strings) => strings)" + text + "`"));
+        if (escapeSurrogates(text) == text) return setDest(js::code("((strings) => strings)" + text + "`"));
     }
 
     // Destructuring of null or undefined.
@@ -658,7 +656,7 @@ std::optional<Statements> Writer::classes() const {
             "!Reflect.set(%1, %2, %3, {}))) throw new TypeError(\"Cannot assign to read-only property\");",
             js::list(reg(0), reg(1), reg(2), reg(3))));
     }
-    if (mn_ == "CreatePrivateName" && op_.size() >= 2) return set(js::function(privateName(strAt(ctx_, op_[1].u32))));
+    if (mn_ == "CreatePrivateName" && op_.size() >= 2) return set(js::code(privateName(strAt(ctx_, op_[1].u32))));
     if (mn_ == "AddOwnPrivateBySym" && op_.size() >= 3) return does(js::construct(reg(2), js::list(reg(0), reg(1))));
     if (mn_ == "GetOwnPrivateBySym" && op_.size() >= 4)
         return set(js::call(js::member(reg(3), "get"), js::list(reg(1))));
@@ -669,8 +667,8 @@ std::optional<Statements> Writer::classes() const {
     if (mn_ == "CreateThisForSuper" && !op_.empty()) return set(js::undefined());  // super() makes it
     if (isClassCreation(mn_) && op_.size() > createdFunctionOperand(mn_)) {
         const uint32_t made = op_[createdFunctionOperand(mn_)].u32;
-        std::string text = ctx_.closureText ? ctx_.closureText(instr_, made) : "";
-        Statements out = set(text.empty() ? js::name(functionRefName(ctx_.functions, made)) : js::function(std::move(text)));
+        NodePtr written = ctx_.closure ? ctx_.closure(instr_, made) : nullptr;
+        Statements out = set(written ? std::move(written) : js::name(functionRefName(ctx_.functions, made)));
         // The class goes last in the VM too, when it is the same register.
         if (op_[0].u32 != op_[1].u32) out.nodes.push_back(store(plain(op_[1].u32), js::member(reg(0), "prototype")));
         return out;
@@ -745,31 +743,28 @@ std::optional<Statements> Writer::calls() const {
     }
     if (mn_ == "GetBuiltinClosure" && op_.size() >= 2) {
         const std::string name = builtinRef(ctx_, op_[1].u32);
-        return set(name == "HermesBuiltin.spawnAsync" ? js::function(SPAWN_ASYNC) : js::name(name));
+        return set(name == "HermesBuiltin.spawnAsync" ? js::code(SPAWN_ASYNC) : js::name(name));
     }
     if (mn_ == "DirectEval" && op_.size() >= 2) return set(js::call(js::name("eval"), js::list(reg(1))));
     return std::nullopt;
 }
 
 std::optional<Statements> Writer::closures() const {
-    if (isClosureOrGenerator(mn_) && op_.size() >= 3 && ctx_.closureText) {
-        std::string text = ctx_.closureText(instr_, op_[2].u32);
+    if (isClosureOrGenerator(mn_) && op_.size() >= 3 && ctx_.closure) {
+        NodePtr function = ctx_.closure(instr_, op_[2].u32);
         // CreateGenerator makes the generator object itself, with this call's
         // `this` and arguments.
-        const bool makesGenerator = !text.empty() && !isClosureCreation(mn_);
-        const bool isStep = text.rfind("function*", 0) != 0;
-        if (!text.empty()) {
-            NodePtr function = js::function(std::move(text));
-            if (!makesGenerator) return set(std::move(function));
+        if (function) {
+            if (isClosureCreation(mn_)) return set(std::move(function));
             // Static Hermes compiles the body to a plain step(action, value).
-            if (isStep)
+            if (function->kind != js::Kind::Function || !function->number)
                 return setRaw("((step) => Object.create({next: (v) => step(0, v), throw: (v) => step(1, v), "
                               "return: (v) => step(2, v), [Symbol.iterator]() { return this; }}))%1",
                               js::list(std::move(function)));
             NodePtr generator = js::call(js::member(std::move(function), "apply"),
                                          js::list(js::name("this"), js::name("arguments")));
             if (ctx_.resumedWithFlag && ctx_.resumedWithFlag(op_[2].u32))
-                return set(js::call(js::function(DRIVE_WITH_FLAG), js::list(std::move(generator))));
+                return set(js::call(js::code(DRIVE_WITH_FLAG), js::list(std::move(generator))));
             return set(std::move(generator));
         }
     }
@@ -818,18 +813,19 @@ std::optional<Statements> Writer::variables() const {
     // scope_variables(); any other environment (an outer function's, from
     // GetEnvironment) falls back to envSlot_N, see decompiler.h.
     auto variable = [&](uint32_t envReg, uint32_t slot) {
-        if (annot_ && !annot_->slotName.empty()) return annot_->slotName;
+        if (annot_ && !annot_->slotName.empty())
+            return annot_->variable ? js::node(js::Kind::Captured, annot_->slotName, {}, *annot_->variable) : js::name(annot_->slotName);
         if (static_cast<int64_t>(envReg) == ctx_.ownEnvReg &&
             slot < ctx_.envSlotNames.size() && isValidIdentifier(ctx_.envSlotNames[slot]))
-            return ctx_.envSlotNames[slot];
-        return "envSlot_" + std::to_string(slot);
+            return js::name(ctx_.envSlotNames[slot]);
+        return js::name("envSlot_" + std::to_string(slot));
     };
-    if (isEnvStore(mn_) && op_.size() >= 3) return put(js::name(variable(op_[0].u32, op_[1].u32)), reg(2));
+    if (isEnvStore(mn_) && op_.size() >= 3) return put(variable(op_[0].u32, op_[1].u32), reg(2));
     if (isEnvLoad(mn_) && op_.size() >= 3) {
-        const std::string slot = variable(op_[1].u32, op_[2].u32);
-        if (!annot_ || annot_->loadValue.empty()) return set(js::name(slot));
+        NodePtr slot = variable(op_[1].u32, op_[2].u32);
+        if (!annot_ || annot_->loadValue.empty()) return set(std::move(slot));
         Statements out = set(js::name(annot_->loadValue));
-        out.comment = "  // " + slot;
+        out.comment = "  // " + slot->text;
         return out;
     }
 
@@ -873,7 +869,7 @@ Statements Writer::write() {
         "StartGenerator", "CompleteGenerator", "ResumeGenerator",
         "SaveGenerator", "SaveGeneratorLong",
     };
-    if (annot_ && !annot_->newScope.empty()) return statements(js::raw(annot_->newScope));
+    if (annot_ && annot_->newScope) return statements(js::node(js::Kind::NewScope, "", {}, *annot_->newScope));
     if (SUPPRESSED.count(mn_) || (annot_ && annot_->drop)) return {};
 
     // Nothing to emit when the register is itself named after the parameter

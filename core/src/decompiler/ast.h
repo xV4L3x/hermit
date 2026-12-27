@@ -19,7 +19,10 @@ enum class Kind : uint8_t {
     Reg,          // register `number`; text: how it is written (r1, param_0, module_2.App)
     Name,         // text: a variable, or a path that has no side effects (Reflect.apply)
     Literal,      // text: a constant, or a regular expression
-    Function,     // text: the source of a function or class expression
+    Captured,     // `number`: which captured variable; text: its name
+    Code,         // text: the source of a function or class, on one line
+    Function,     // Block; text: up to the `{` and the comment after it; `number`: 1 for a function*
+    Class,        // Function (the constructor), and optionally the class it extends; text: "class" and its name
     Member,       // object; text: the property, any string
     Index,        // object, key
     Call,         // callee, arguments...
@@ -33,16 +36,21 @@ enum class Kind : uint8_t {
     Array,        // elements...
     Object,       // Property or Spread...
     Property,     // key, value; text: "[" if the key is computed
+    Method,       // key, Function: `key(...) {...}`
     Spread,       // operand
+    Sequence,     // expressions...
     Paren,        // operand: parentheses kept where the printer would not need them
     Yield,        // operand; text: "yield " or "yield* "
-    Raw,          // text: code with %1..%9 where the kids go, for what has no kind
+    Raw,          // text: code with %1..%9 where the kids go, for what has no kind; %a..%i
+                  // where a kid is the whole of an expression, and needs no parentheses
     // Statements. Raw is also one, printed without a semicolon.
     Expression,   // the expression
     Return,       // value, or nothing
     Throw,        // value
     If,           // test, then, and optionally else: a Block or one statement each
-    Var,          // text: the name
+    Var,          // text: the names
+    Let,          // text: the names
+    NewScope,     // `number`: which environment; marks where it is made, see declareInLoop()
     Comment,      // text: without its delimiters
     Break,        // text: the label, or ""
     Continue,     // text: the label, or ""
@@ -62,6 +70,7 @@ enum class Kind : uint8_t {
 
 struct Node;
 using NodePtr = std::unique_ptr<Node>;
+using Lines = std::vector<NodePtr>;  // the statements of a block
 
 struct Node {
     Kind                 kind;
@@ -86,7 +95,7 @@ std::vector<NodePtr> list(Nodes&&... nodes) {
 inline NodePtr reg(uint32_t index, std::string shown) { return node(Kind::Reg, std::move(shown), {}, index); }
 inline NodePtr name(std::string text) { return node(Kind::Name, std::move(text)); }
 inline NodePtr literal(std::string text) { return node(Kind::Literal, std::move(text)); }
-inline NodePtr function(std::string text) { return node(Kind::Function, std::move(text)); }
+inline NodePtr code(std::string text) { return node(Kind::Code, std::move(text)); }
 inline NodePtr undefined() { return literal("undefined"); }
 
 inline NodePtr member(NodePtr object, std::string property) {
@@ -144,7 +153,7 @@ inline NodePtr comment(std::string text) { return node(Kind::Comment, std::move(
 inline NodePtr throwStatement(NodePtr value) { return node(Kind::Throw, {}, list(std::move(value))); }
 inline NodePtr line(NodePtr statement) { return node(Kind::Line, {}, list(std::move(statement))); }
 inline NodePtr note(std::string text) { return node(Kind::Note, std::move(text)); }
-inline NodePtr block(std::vector<NodePtr> lines = {}) { return node(Kind::Block, {}, std::move(lines)); }
+inline NodePtr block(Lines lines = {}) { return node(Kind::Block, {}, std::move(lines)); }
 
 NodePtr clone(const Node& n);
 
@@ -153,12 +162,15 @@ NodePtr negate(NodePtr c);
 
 // Whether the code after `lines` is not reached from their end: the last one is a
 // `return`, `throw`, `break` or `continue`.
-bool leaves(const std::vector<NodePtr>& lines);
+bool leaves(const Lines& lines);
+
+// Whether `word` is anywhere in the code, comments and strings included.
+bool mentions(const Node& n, const std::string& word);
 
 // The code of an expression, or of a statement that goes on one line.
 std::string print(const Node& n);
 // The code of `lines`, indented by `level`.
-std::string printLines(const std::vector<NodePtr>& lines, int level);
+std::string printLines(const Lines& lines, int level);
 
 // Test of a TypeOfIs / JmpTypeOfIs mask (TypeOfIsTypes in the Hermes source).
 std::string typeIsText(const std::string& value, uint32_t mask);

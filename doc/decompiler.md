@@ -158,8 +158,10 @@ the functions that Babel makes of a class, and that is what hermit shows.
 7. **Printing** (`decompiler/ast.cpp`). The two steps before build a tree
    (`decompiler/ast.h`) in which every register read or written is a node, and every
    line keeps the offset of its instruction. The printer adds the parentheses and the
-   indentation. A function inside another one is still text in the tree of the outer
-   one.
+   indentation. With `--nested`, a function inside another one is part of the tree of
+   the outer one, and a captured variable is a node that says which variable it is.
+   Before printing, `decompiler/loop_scopes.cpp` finds where to declare the variables
+   that are new at each turn of a loop.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.

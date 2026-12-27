@@ -28,7 +28,7 @@ TEST_CASE("printer: callees and objects", "[decompiler]") {
     CHECK(print(*member(literal("5"), "x")) == "(5).x");
     CHECK(print(*member(binary(r(1), "+", r(2)), "length")) == "(r1 + r2).length");
     CHECK(print(*member(r(1), "not a name")) == "r1[\"not a name\"]");
-    CHECK(print(*call(function("() => 1"), {})) == "(() => 1)()");
+    CHECK(print(*call(code("() => 1"), {})) == "(() => 1)()");
     CHECK(print(*call(member(r(1), "f"), list(r(2), spread(r(3))))) == "r1.f(r2, ...r3)");
     // The parentheses decide what is constructed.
     CHECK(print(*construct(member(r(1), "C"), list(r(2)))) == "new r1.C(r2)");
@@ -92,7 +92,7 @@ TEST_CASE("printer: statements with blocks", "[decompiler]") {
 }
 
 TEST_CASE("printer: every line of a nested function is indented", "[decompiler]") {
-    auto s = line(expression(assign(r(1), function("function() {\n  return 1;\n}"))));
+    auto s = line(expression(assign(r(1), node(Kind::Function, "function() {", list(block(list(line(node(Kind::Return, "", list(literal("1")))))))))));
     s->text = "  // f";
     CHECK(printLines(list(std::move(s)), 1) == "  r1 = function() {\n    return 1;\n  };  // f\n");
 }
@@ -109,4 +109,33 @@ TEST_CASE("only a jump leaves, whatever a variable is called", "[decompiler]") {
     CHECK_FALSE(leaves(list(line(expression(assign(name("returnCode"), r(1)))))));
     // The jump is inside: the code after the block can run.
     CHECK_FALSE(leaves(list(node(Kind::If, "", list(r(1), block(list(line(node(Kind::Return)))))))));
+}
+
+static NodePtr returning(const char* head, NodePtr value) {
+    return node(Kind::Function, head, list(block(list(line(node(Kind::Return, "", list(std::move(value))))))));
+}
+
+TEST_CASE("printer: functions and classes inside other code", "[decompiler]") {
+    // The line break inside a template literal is part of its value: no indentation.
+    auto inner = line(expression(assign(r(1), returning("function() {", code("`a\nb`")))));
+    CHECK(printLines(list(node(Kind::If, "", list(r(2), block(list(std::move(inner)))))), 0) ==
+          "if (r2) {\n  r1 = function() {\n    return `a\nb`;\n  };\n}\n");
+
+    auto made = node(Kind::Class, "class A", list(returning("constructor() {", r(1)), r(2)));
+    CHECK(printLines(list(line(expression(assign(r(3), std::move(made))))), 1) ==
+          "  r3 = class A extends r2 {\n    constructor() {\n      return r1;\n    }\n  };\n");
+
+    auto method = object(list(node(Kind::Method, "", list(literal("\"a b\""), returning("() {", r(1))))));
+    CHECK(print(*member(paren(std::move(method)), "a b")) == "({\"a b\"() {\n  return r1;\n}})[\"a b\"]");
+
+    CHECK(print(*call(returning("function() {", r(1)), {})) == "(function() {\n  return r1;\n})()");
+    CHECK(print(*raw("x = %a", list(returning("() => {", r(1))))) == "x = () => {\n  return r1;\n}");
+}
+
+TEST_CASE("a word is found in any text, but only whole", "[decompiler]") {
+    auto s = assign(r(12), member(name("module"), "value"));
+    CHECK(mentions(*s, "value"));
+    CHECK(mentions(*s, "r12"));
+    CHECK_FALSE(mentions(*s, "r1"));
+    CHECK_FALSE(mentions(*s, "val"));
 }

@@ -49,7 +49,10 @@ struct SrcLookup {
 };
 
 using js::NodePtr;
-using Lines = std::vector<NodePtr>;  // the statements of a block
+using js::Lines;
+
+// `number` of the notes written by rawDump().
+constexpr uint32_t UNSTRUCTURED = 1;
 
 void append(Lines& to, Lines from) {
     if (to.empty()) to = std::move(from);
@@ -1493,7 +1496,7 @@ private:
         NodePtr value = reg(i.operands.at(0).u32), source = reg(i.operands.at(2).u32);
         if (resumedWithFlag_) {
             value = js::array(js::list(std::move(value), reg(i.operands[1].u32)));
-            source = js::call(js::function(DELEGATE_WITH_FLAG), js::list(std::move(source)));
+            source = js::call(js::code(DELEGATE_WITH_FLAG), js::list(std::move(source)));
         }
         return js::node(js::Kind::Line, "", js::list(js::expression(js::assign(std::move(value),
                                                          js::yield("yield* ", std::move(source))))), i.offset);
@@ -1542,7 +1545,7 @@ private:
         Lines out;
         for (const auto& n : nodes_) {
             if (n.ins.empty()) continue;
-            out.push_back(js::note("unstructured region: B" + std::to_string(n.blockId)));
+            out.push_back(js::node(js::Kind::Note, "unstructured region: B" + std::to_string(n.blockId), {}, UNSTRUCTURED));
             append(out, statements(n, 0));
         }
         return out;
@@ -1590,7 +1593,13 @@ private:
 
 } // namespace
 
-std::string structureCFG(
+bool isUnstructured(const Lines& code) {
+    return std::any_of(code.begin(), code.end(), [](const NodePtr& n) {
+        return (n->kind == js::Kind::Note && n->number == UNSTRUCTURED) || isUnstructured(n->kids);
+    });
+}
+
+Lines structureCFG(
     const CFGData& cfg,
     const std::vector<ExceptionHandlerInfo>& exceptionHandlers,
     const std::vector<SourceLocation>& srcLocs,
@@ -1598,7 +1607,7 @@ std::string structureCFG(
     BodyKind kind,
     bool* resumedWithFlag)
 {
-    if (cfg.blocks.empty()) return "";
+    if (cfg.blocks.empty()) return {};
 
     const SrcLookup srcLookup(srcLocs);
     std::set<uint32_t> notForOf;  // every failed attempt adds to it, or sets `flag`
@@ -1606,7 +1615,7 @@ std::string structureCFG(
     while (true)
         if (auto out = Structurer(cfg, exceptionHandlers, ctx, srcLookup, kind, notForOf, flag).run()) {
             if (resumedWithFlag) *resumedWithFlag = flag;
-            return js::printLines(*out, 1);
+            return std::move(*out);
         }
 }
 

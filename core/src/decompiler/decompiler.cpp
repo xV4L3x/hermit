@@ -4,6 +4,7 @@
 #include "decompiler/decompiler.h"
 #include "decompiler/expression.h"
 #include "decompiler/local_facts.h"
+#include "decompiler/loop_scopes.h"
 #include "decompiler/step_generator.h"
 #include "cfg/cfg.h"
 #include "analysis/dataflow.h"
@@ -18,7 +19,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +27,9 @@
 namespace hbc {
 
 namespace {
+
+using js::Lines;
+using js::NodePtr;
 
 // Register names: rN by default. A register loaded from a parameter takes the
 // parameter's name (`this` / param_N) when the two can be treated as one variable.
@@ -152,14 +155,25 @@ struct NestedScopes {
     std::string access(const EnvKey& env, uint32_t slot) {
         const EnvKey e = actual(env);
         used.insert({e, slot});
-        return (loopScopes.count(e) ? std::string(1, IN_LOOP) : "") + name(e, slot);
+        return name(e, slot);
+    }
+
+    // Which variable that is, in the nodes of the code.
+    uint32_t variable(const EnvKey& env, uint32_t slot) {
+        return variableIds.emplace(std::make_pair(actual(env), slot), static_cast<uint32_t>(variableIds.size())).first->second;
     }
 
     // The variables of `env` seen so far.
-    std::vector<std::string> variables(const EnvKey& env) const {
-        std::vector<std::string> out;
-        for (auto it = used.lower_bound({env, 0}); it != used.end() && it->first == env; ++it)
-            out.push_back(name(env, it->second));
+    std::vector<LoopVariable> variables(const EnvKey& env) {
+        const std::string f = "f" + std::to_string(env.function) + "_";
+        std::vector<LoopVariable> out;
+        for (auto it = used.lower_bound({env, 0}); it != used.end() && it->first == env; ++it) {
+            LoopVariable v{variable(env, it->second), name(env, it->second), ""};
+            v.property = v.name;
+            for (const std::string& prefix : {f + "env" + std::to_string(env.offset) + "_", f})
+                if (v.name.rfind(prefix, 0) == 0) { v.property = v.name.substr(prefix.size()); break; }
+            out.push_back(std::move(v));
+        }
         return out;
     }
 
@@ -211,11 +225,7 @@ struct NestedScopes {
     std::vector<uint32_t> active;  // functions being written, outermost first
     std::vector<std::pair<EnvKey, std::optional<EnvKey>>> standsFor;  // see enterCopy
     std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
-    // Environments created in a loop of a function being written. Their variables
-    // have IN_LOOP before the name until declareInLoop() has placed them.
-    static constexpr char IN_LOOP = '\x01', CREATED = '\x02';
-    std::set<EnvKey> loopScopes;
-    std::set<EnvKey> declaredInLoop;
+    std::set<EnvKey> declaredInLoop;     // see declareInLoop()
     std::set<EnvKey> unread;             // state of generators that keep it in registers now
 
 private:
@@ -256,12 +266,13 @@ private:
     std::set<uint32_t> tree;
     std::set<std::pair<EnvKey, uint32_t>> slots;  // every slot the tree reads or writes
     std::set<std::pair<EnvKey, uint32_t>> used;   // the ones written so far
+    std::map<std::pair<EnvKey, uint32_t>, uint32_t> variableIds;
     std::map<std::string, uint32_t> uses;
     std::set<std::string> globalVars;  // written as `var` in the global function
 };
 
-// `var r0, r1, ...;` for the registers the body mentions.
-std::string declareRegisters(const std::vector<Instruction>& instrs,
+// `r0, r1, ...`: the registers the body mentions.
+std::string mentionedRegisters(const std::vector<Instruction>& instrs,
                              const std::vector<std::string>& regNames, int64_t thisReg) {
     std::set<uint32_t> regs;
     for (const auto& instr : instrs) {
@@ -280,7 +291,7 @@ std::string declareRegisters(const std::vector<Instruction>& instrs,
         const std::string name = r < regNames.size() ? regNames[r] : "r" + std::to_string(r);
         if (name == "r" + std::to_string(r)) out += (out.empty() ? "" : ", ") + name;
     }
-    return out.empty() ? "" : "  var " + out + ";\n";
+    return out;
 }
 
 // Offsets of the instructions that create an environment and can run more than once.
@@ -295,127 +306,6 @@ std::set<uint32_t> scopesInLoops(const CFGData& cfg) {
     return out;
 }
 
-// Writes the variables of an environment that is new at each turn of a loop: a
-// `let` in the block that is left before the loop creates the next one. `mark`: the
-// line where the environment is created. If the function goes on using it after the
-// loop, they become properties of an object, which has a second name outside.
-// Returns what is to be declared for the whole function, or nullopt if it can't be
-// done. The code is one statement per line, indented by block.
-std::optional<std::string> declareInLoop(std::string& code, const std::string& mark,
-                                         const std::vector<std::string>& variables, const EnvKey& env) {
-    std::vector<std::string> lines;
-    std::istringstream in(code);
-    for (std::string l; std::getline(in, l);) lines.push_back(std::move(l));
-    auto indent = [&](size_t i) { return lines[i].find_first_not_of(' '); };  // npos: empty line
-    auto inside = [&](size_t i, size_t depth) { return indent(i) == std::string::npos || indent(i) >= depth; };
-    // Where the statement starts, after its label if it has one.
-    auto statementAt = [&](size_t i) {
-        const size_t at = indent(i);
-        size_t end = at + 1;
-        while (end < lines[i].size() && isAsciiDigit(lines[i][end])) end++;
-        return lines[i][at] == 'L' && end > at + 1 && lines[i].compare(end, 2, ": ") == 0 ? end + 2 : at;
-    };
-    auto startsWithAny = [&](size_t i, std::initializer_list<const char*> texts) {
-        const size_t at = statementAt(i);
-        return std::any_of(texts.begin(), texts.end(), [&](const char* t) { return lines[i].compare(at, strlen(t), t) == 0; });
-    };
-    // Position of the variable in the line, from `p` on.
-    auto findUse = [&](const std::string& l, const std::string& v, size_t p) {
-        const std::string marked = NestedScopes::IN_LOOP + v;
-        for (p = l.find(marked, p); p != std::string::npos; p = l.find(marked, p + 1)) {
-            const size_t end = p + marked.size();
-            if (end == l.size() || !(isAsciiLetter(l[end]) || isAsciiDigit(l[end]) || l[end] == '_' || l[end] == '$')) break;
-        }
-        return p;
-    };
-
-    std::set<size_t> marks, uses;
-    for (size_t i = 0; i < lines.size(); i++) {
-        if (indent(i) != std::string::npos && lines[i].compare(indent(i), std::string::npos, mark) == 0) marks.insert(i);
-        for (const auto& v : variables)
-            if (findUse(lines[i], v, 0) != std::string::npos) uses.insert(i);
-    }
-    if (marks.empty()) return uses.empty() ? std::optional<std::string>("") : std::nullopt;
-
-    // The smallest block around each mark that holds every use, up to the body of the
-    // loop. `first`: where the declaration goes.
-    struct Block { size_t first, last; };
-    std::vector<Block> blocks;
-    for (size_t m : marks) {
-        Block b{m, m};
-        for (size_t depth = indent(m);; depth = indent(b.first - 1)) {
-            const size_t from = b.first;
-            while (b.first > 0 && inside(b.first - 1, depth)) b.first--;
-            while (b.last + 1 < lines.size() && inside(b.last + 1, depth)) b.last++;
-            if (b.first == 0) return std::nullopt;  // not in a loop that was recognised
-            // Nothing can be declared for all the cases inside the switch.
-            const bool notScope = startsWithAny(b.first - 1, {"case ", "default:", "switch ("});
-            auto holdsAll = [&](size_t first) {
-                return !notScope && (uses.empty() || (*uses.begin() >= first && *uses.rbegin() <= b.last));
-            };
-            auto other = marks.lower_bound(b.first);
-            if (other != marks.end() && *other == m) ++other;
-            const bool alone = other == marks.end() || *other > b.last;
-            if (from == m && alone && holdsAll(m)) { b.first = m; break; }
-            // Any other block may be a loop.
-            const bool once = notScope || startsWithAny(b.first - 1, {"if (", "} else", "try {", "} catch", "} finally", "{"});
-            if (holdsAll(b.first) || !once) break;
-        }
-        blocks.push_back(b);
-    }
-    auto inBlock = [&](size_t i) {
-        return std::any_of(blocks.begin(), blocks.end(), [&](const Block& b) { return i >= b.first && i <= b.last; });
-    };
-    bool usedAfter = false;
-    for (size_t u : uses) {
-        if (inBlock(u)) continue;
-        usedAfter = true;
-        // A closure made there would have to keep the object of that moment.
-        for (size_t i = u, depth = indent(u); i-- > 0 && depth > 0;) {
-            if (inside(i, depth)) continue;
-            depth = indent(i);
-            const size_t text = statementAt(i);
-            static const char* const CONTROL[] = {"if (", "} else", "try {", "} catch", "} finally", "switch (", "case ",
-                                                  "default:", "while (", "do {", "for (", "{"};
-            if (std::none_of(std::begin(CONTROL), std::end(CONTROL), [&](const char* t) { return lines[i].compare(text, strlen(t), t) == 0; }))
-                return std::nullopt;
-        }
-    }
-
-    const std::string f = "f" + std::to_string(env.function);
-    const std::string object = f + "_scope" + std::to_string(env.offset), last = object + "_last";
-    std::string declaration;
-    for (const auto& v : variables) declaration += (declaration.empty() ? "let " : ", ") + v;
-    if (usedAfter) declaration = "let " + object + ";";
-    else if (!declaration.empty()) declaration += ";";
-    auto property = [&](const std::string& v) {
-        for (const std::string& prefix : {f + "_env" + std::to_string(env.offset) + "_", f + "_"})
-            if (v.rfind(prefix, 0) == 0) return v.substr(prefix.size());
-        return v;
-    };
-
-    std::set<size_t> before;
-    for (const Block& b : blocks) before.insert(b.first);
-    code.clear();
-    for (size_t i = 0; i < lines.size(); i++) {
-        if (before.count(i) && !declaration.empty()) {
-            size_t k = i;
-            while (indent(k) == std::string::npos) k++;
-            code += std::string(indent(k), ' ') + declaration + "\n";
-        }
-        if (marks.count(i)) {
-            if (usedAfter) code += std::string(indent(i), ' ') + object + " = " + last + " = {};\n";
-            continue;
-        }
-        if (usedAfter && uses.count(i))
-            for (const auto& v : variables)
-                for (size_t p = findUse(lines[i], v, 0); p != std::string::npos; p = findUse(lines[i], v, p))
-                    lines[i].replace(p, v.size() + 1, (inBlock(i) ? object : last) + "." + property(v));
-        code += lines[i] + "\n";
-    }
-    return usedAfter ? last : "";
-}
-
 // Whether an arrow function would find another `this`, `arguments` or `new.target`.
 bool usesOwnThis(const std::vector<Instruction>& instrs) {
     return std::any_of(instrs.begin(), instrs.end(), [](const Instruction& i) {
@@ -426,54 +316,60 @@ bool usesOwnThis(const std::vector<Instruction>& instrs) {
     });
 }
 
-bool mentions(const std::string& code, const std::string& name) {
-    auto inName = [&](size_t i) {
-        return i < code.size() && (isAsciiLetter(code[i]) || isAsciiDigit(code[i]) || code[i] == '_' || code[i] == '$');
-    };
-    for (size_t i = code.find(name); i != std::string::npos; i = code.find(name, i + 1))
-        if (!(i > 0 && inName(i - 1)) && !inName(i + name.size())) return true;
-    return false;
+NodePtr propertyKey(const std::string& name) { return isIdentifierName(name) ? js::name(name) : js::literal(jsStringLiteral(name)); }
+
+// `({key: value}).key`: how to give a function or a class its name without a variable.
+NodePtr namedByProperty(const std::string& name, NodePtr value, bool isMethod = false) {
+    const bool isPrototype = name == "__proto__";
+    NodePtr key = isPrototype ? js::literal("\"__proto__\"") : propertyKey(name);
+    NodePtr property = isMethod ? js::node(js::Kind::Method, "", js::list(isPrototype ? js::name(name) : std::move(key), std::move(value)))
+                                : js::property(std::move(key), std::move(value), isPrototype);
+    return js::member(js::paren(js::object(js::list(std::move(property)))), name);
+}
+
+// Not a plain `r1 = function...`, which would be named "r1".
+NodePtr anonymous(NodePtr value) {
+    return js::paren(js::node(js::Kind::Sequence, "", js::list(js::literal("0"), std::move(value))));
 }
 
 // A closure with the `name` of the original, and which `new` refuses if it did
-// there (arrows and methods). `rest`: from the parameters on.
-std::string functionExpression(const FunctionInfo& fi, const std::string& params, const std::string& rest,
-                               const std::string& body, bool ownThis, const std::string& keyword = "function") {
+// there (arrows and methods). `opening`: from after the parameters to the first line.
+NodePtr functionExpression(const FunctionInfo& fi, const std::string& params, const std::string& opening,
+                           NodePtr body, bool ownThis, const std::string& keyword = "function") {
     // `new` refuses an async function by itself.
     const bool constructs = !fi.prohibitConstruct || keyword != "function";
-    const std::string arrow = "(" + params + ") => " + rest.substr(params.size() + 3);
-    if (isAnonymous(fi)) {
-        // Not a plain `r1 = function...`, which would be named "r1".
-        if (constructs) return "(0, " + keyword + rest + ")";
-        if (!ownThis) return "(0, " + arrow + ")";
-        return "({\"\"" + rest + "})[\"\"]";
-    }
+    const bool isMethod = !constructs && ownThis;
     // The name of a function expression is a variable of its body: only if that
     // hides nothing.
-    if (constructs && isValidIdentifier(fi.name) && fi.name != "eval" && fi.name != "arguments" &&
-        !mentions(body, fi.name)) return keyword + " " + fi.name + rest;
-    std::string key = isIdentifierName(fi.name) ? fi.name : jsStringLiteral(fi.name);
-    if ((constructs || !ownThis) && fi.name == "__proto__") key = "[\"__proto__\"]";
-    const std::string value = constructs ? ": " + keyword + rest : ownThis ? rest : ": " + arrow;
-    return "({" + key + value + "})" + propAccess("", fi.name);
+    const bool ownName = constructs && !isAnonymous(fi) && isValidIdentifier(fi.name) && fi.name != "eval" &&
+                         fi.name != "arguments" && !js::mentions(*body, fi.name);
+    const std::string head = isMethod ? "" : !constructs ? "" : keyword + (ownName ? " " + fi.name : "");
+    const std::string arrow = !constructs && !ownThis ? " =>" : "";
+    NodePtr function = js::node(js::Kind::Function, head + "(" + params + ")" + arrow + opening, js::list(std::move(body)));
+    if (ownName) return function;
+    if (!isAnonymous(fi)) return namedByProperty(fi.name, std::move(function), isMethod);
+    return isMethod ? namedByProperty("", std::move(function), true) : anonymous(std::move(function));
 }
 
-// The class with this constructor. `rest`: from its parameters on.
-std::string classExpression(const FunctionInfo& fi, const std::string& heritage, const std::string& rest,
-                            const std::string& body) {
-    std::string constructor = "\n  constructor";
-    for (char c : rest) { constructor += c; if (c == '\n') constructor += "  "; }
-    const std::string text = heritage + " {" + constructor + "\n}";
-    if (isAnonymous(fi)) return "(0, class" + text + ")";
+// The class that a constructor is written in: `extends` the one in a register, if any.
+struct Heritage {
+    std::optional<uint32_t> parent;
+    std::string             parentName;
+};
+
+// The class with this constructor. `rest`: from its parameters to the first line.
+NodePtr classExpression(const FunctionInfo& fi, const Heritage& heritage, const std::string& rest, NodePtr body) {
     // Class code is strict, where more names are reserved.
     static const std::unordered_set<std::string> RESERVED = {
         "eval", "arguments", "let", "static", "yield", "await", "implements", "interface", "package",
         "private", "protected", "public"};
-    if (isValidIdentifier(fi.name) && !RESERVED.count(fi.name) && !mentions(body, fi.name))
-        return "class " + fi.name + text;
-    const std::string key = fi.name == "__proto__" ? "[\"__proto__\"]"
-                          : isIdentifierName(fi.name) ? fi.name : jsStringLiteral(fi.name);
-    return "({" + key + ": class" + text + "})" + propAccess("", fi.name);
+    const bool ownName = !isAnonymous(fi) && isValidIdentifier(fi.name) && !RESERVED.count(fi.name) &&
+                         !js::mentions(*body, fi.name);
+    auto kids = js::list(js::node(js::Kind::Function, "constructor" + rest, js::list(std::move(body))));
+    if (heritage.parent) kids.push_back(js::reg(*heritage.parent, heritage.parentName));
+    NodePtr made = js::node(js::Kind::Class, ownName ? "class " + fi.name : "class", std::move(kids));
+    if (ownName) return made;
+    return isAnonymous(fi) ? anonymous(std::move(made)) : namedByProperty(fi.name, std::move(made));
 }
 
 // Marks the object a base class constructor starts by making as `this`.
@@ -580,24 +476,24 @@ std::optional<LoweredParts> loweredParts(const HBCFile& self, uint32_t functionI
 
 // `creationVisible`: false for a function that no code can see, only its calls.
 // `lowered`: `functionIndex` is the body of this generator or async function.
-// `heritage`: it is the constructor of a class, which extends this ("" if none).
-// Returns "" if it can't be written as one function.
-std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+// `heritage`: it is the constructor of this class.
+// Returns an expression for an inner function, else a Block with the whole output;
+// nullptr if it can't be written as one function.
+NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
                               bool creationVisible = true, const LoweredParts* lowered = nullptr,
-                              const std::string* heritage = nullptr);
+                              const Heritage* heritage = nullptr);
 
 } // namespace
 
 std::string HBCFile::decompile(uint32_t functionIndex, bool nested) const {
-    std::string code;
+    NodePtr code;
     if (nested) {
         NestedScopes scopes(*this, functionIndex);
         code = decompileFunction(*this, functionIndex, &scopes);
     } else {
         code = decompileFunction(*this, functionIndex, nullptr);
     }
-    std::replace(code.begin(), code.end(), KEPT_NEWLINE, '\n');
-    return code;
+    return js::printLines(code->kids, 0);
 }
 
 namespace {
@@ -617,7 +513,7 @@ struct FunctionCode {
     const FormatVersion*                     format;
     const std::vector<std::string>&          envSlotNames;
     NestedScopes*                            nest;
-    const std::string*                       heritage;
+    const Heritage*                          heritage;
 };
 
 // It may have been an unpaired surrogate (see HBCFile::strings_wtf8).
@@ -802,7 +698,7 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
     annotateSpreads(self, cfg, code.thisReg, code.handlers, annots);
     annotateCalls(cfg, code.thisReg, code.handlers, annots);
     if (code.heritage) {
-        if (code.heritage->empty()) annotateThis(cfg, self.strings(), annots);
+        if (!code.heritage->parent) annotateThis(cfg, self.strings(), annots);
         annotateConstructor(cfg, code.thisReg, code.format, annots);
     }
 
@@ -820,7 +716,11 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
                 annots[i.offset].drop = !code.nest || code.nest->inThisCopy(*env);  // its variables have names
     for (const auto& a : self.env_accesses(code.index)) {
         if (a.resolved && unread.count(a.env)) annots[a.offset].drop = true;
-        else annots[a.offset].slotName = names.slot(a);
+        else {
+            InstrAnnot& an = annots[a.offset];
+            an.slotName = names.slot(a);
+            if (code.nest && !an.slotName.empty()) an.variable = code.nest->variable(a.env, a.slot);
+        }
     }
     for (const auto& rc : self.resolved_calls(code.index))
         if (rc.via == ResolvedCall::Via::Export) {
@@ -837,12 +737,13 @@ void annotateFunction(const FunctionCode& code, Annotations& annots) {
 
 // "show source" directive (see Function Source Table): Hermes kept the
 // function's original source, which beats any decompilation.
-std::string originalSource(const FunctionInfo& fi) {
-    return "// func[" + std::to_string(fi.index) + "] " + commentText(fi.name) +
-           " \xe2\x80\x94 ORIGINAL SOURCE, NOT decompiled\n"
-           "// Recovered verbatim from Hermes' Function Source Table "
-           "(\"show source\" directive) \xe2\x80\x94 comments and formatting are the author's.\n" +
-           fi.preservedSource + "\n";
+NodePtr originalSource(const FunctionInfo& fi) {
+    return js::block(js::list(
+        js::note("func[" + std::to_string(fi.index) + "] " + commentText(fi.name) +
+                 " \xe2\x80\x94 ORIGINAL SOURCE, NOT decompiled"),
+        js::note("Recovered verbatim from Hermes' Function Source Table "
+                 "(\"show source\" directive) \xe2\x80\x94 comments and formatting are the author's."),
+        js::line(js::code(fi.preservedSource))));
 }
 
 struct ParameterList {
@@ -872,8 +773,8 @@ ParameterList parameterList(const std::vector<std::string>& names, uint32_t coun
     return list;
 }
 
-std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
-                              bool creationVisible, const LoweredParts* lowered, const std::string* heritage) {
+NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedScopes* nest,
+                          bool creationVisible, const LoweredParts* lowered, const Heritage* heritage) {
     const bool isInner = nest && !nest->active.empty();  // written as a function expression
     const auto& funcs = self.functions();
     if (functionIndex >= funcs.size()) {
@@ -885,9 +786,9 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     if (!lowered)
         if (const auto parts = loweredParts(self, functionIndex);
             parts && !(funcs[functionIndex].hasPreservedSource && !funcs[functionIndex].sourceIsHidden && !isInner)) {
-            std::string code = decompileFunction(self, parts->body, nest, creationVisible, &*parts);
+            NodePtr code = decompileFunction(self, parts->body, nest, creationVisible, &*parts);
             // Not if something does read a variable of the functions left out.
-            if (!code.empty() &&
+            if (code &&
                 (!nest || (nest->declaredBy(parts->function).empty() && nest->declaredBy(parts->shell).empty())))
                 return code;
         }
@@ -957,10 +858,8 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const FunctionCode shared{self, functionIndex, fi, original, cfgData, step.has_value(), handlersAt,
                               thisReg, format, envSlotNames, nest, heritage};
     const std::set<uint32_t> loopScopes = nest ? scopesInLoops(cfgData) : std::set<uint32_t>{};
-    for (uint32_t offset : loopScopes) nest->loopScopes.insert(nest->actual({functionIndex, offset}));
     annotateFunction(shared, annots);
-    auto scopeMark = [](uint32_t offset) { return NestedScopes::CREATED + std::to_string(offset) + ";"; };
-    for (uint32_t offset : loopScopes) annots[offset].newScope = scopeMark(offset);
+    for (uint32_t offset : loopScopes) annots[offset].newScope = offset;
 
     std::vector<std::string> paramNames;
     // A function can read more parameters than its header counts (the step
@@ -973,21 +872,22 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     DecompileContext ctx{regNames, funcs, self.strings_wtf8(), envSlotNames, ownEnvReg,
                          self.array_buffer(), self.obj_key_buffer(), self.obj_value_buffer(), self.bigints(), &annots,
                          &paramNames, thisReg, format, {}};
-    ctx.inDerivedConstructor = heritage && !heritage->empty();
+    ctx.inDerivedConstructor = heritage && heritage->parent;
     if (nest) ctx.resumedWithFlag = [&](uint32_t f) { return nest->resumedWithFlag.count(f) != 0; };
     if (nest)
-        ctx.closureText = [&](const Instruction& at, uint32_t child) -> std::string {
-            if (!nest->inlined(child)) return "";
+        ctx.closure = [&](const Instruction& at, uint32_t child) -> NodePtr {
+            if (!nest->inlined(child)) return nullptr;
             const size_t outside = nest->standsFor.size();
             nest->enterCopy(child, self.captured_environment(child), self.closure_environment(functionIndex, at.offset));
             // The body of a generator is only ever called by the generator object.
-            std::string heritage;
-            if (at.mnemonic.rfind("CreateDerivedClass", 0) == 0) heritage = " extends " + regName(ctx, at.operands[3].u32);
+            Heritage heritage;
+            if (at.mnemonic.rfind("CreateDerivedClass", 0) == 0)
+                heritage = {at.operands[3].u32, regName(ctx, at.operands[3].u32)};
             const bool isClass = isClassCreation(at.mnemonic);
-            std::string text = decompileFunction(self, child, nest, isClass || isClosureCreation(at.mnemonic), nullptr,
-                                                 isClass ? &heritage : nullptr);
+            NodePtr made = decompileFunction(self, child, nest, isClass || isClosureCreation(at.mnemonic), nullptr,
+                                             isClass ? &heritage : nullptr);
             nest->standsFor.resize(outside);
-            return text;
+            return made;
         };
 
     std::vector<SourceLocation> srcLocs;
@@ -997,7 +897,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     // Declare the scope variables, or `count = ...;` would assign to an
     // undeclared identifier (ReferenceError in strict mode).
-    std::string body;
+    Lines body;
     std::string declared;
     for (const auto& name : envSlotNames) {
         if (!isValidIdentifier(name)) continue;
@@ -1013,7 +913,7 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     if (nest) nest->active.push_back(functionIndex);
     bool resumedWithFlag = false;
-    std::string code =
+    Lines code =
         structureCFG(cfgData, handlers, srcLocs, ctx,
                      {isGenerator, lowered && lowered->async, lowered && lowered->setupYield}, &resumedWithFlag);
     if (nest) nest->active.pop_back();
@@ -1022,22 +922,15 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     for (uint32_t offset : loopScopes) {
         const EnvKey env = nest->actual({functionIndex, offset});
         std::optional<std::string> placed;
-        if (code.find("// unstructured region") == std::string::npos)
-            placed = declareInLoop(code, scopeMark(offset), nest->variables(env), env);
+        // Not in code that isn't in blocks: as if it were not known when a turn ends.
+        const std::string object = "f" + std::to_string(env.function) + "_scope" + std::to_string(env.offset);
+        if (!isUnstructured(code)) placed = declareInLoop(code, offset, nest->variables(env), object);
         if (placed && !placed->empty()) lastScopes += ", " + *placed;
         if (placed) nest->declaredInLoop.insert(env);
         else nest->declaredInLoop.erase(env);
         sharedScope |= !placed;
-        nest->loopScopes.erase(env);
-        for (const auto& v : nest->variables(env))
-            for (size_t p = code.find(NestedScopes::IN_LOOP + v); p != std::string::npos; p = code.find(NestedScopes::IN_LOOP + v, p))
-                code.erase(p, 1);
-        for (size_t p = code.find(scopeMark(offset)); p != std::string::npos; p = code.find(scopeMark(offset))) {
-            const size_t start = code.rfind('\n', p) + 1;  // npos + 1 == 0
-            code.erase(start, code.find('\n', p) + 1 - start);
-        }
     }
-    if (lowered && resumedWithFlag) return "";
+    if (lowered && resumedWithFlag) return nullptr;
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
 
     const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
@@ -1046,34 +939,39 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
 
     // "use strict" is a SyntaxError in a function with such parameters: it goes
     // in one around it.
-    std::string strictOpen, strictClose;
+    bool strictAround = false;
+    auto strict = [&](NodePtr function) {
+        return strictAround ? js::raw("(function() { \"use strict\"; return %a; })()", js::list(std::move(function)))
+                            : std::move(function);
+    };
     if (nest) {
         const bool strictParent = isInner && funcs[nest->active.back()].isStrictMode;
         if (fi.isStrictMode && !strictParent && !heritage) {
-            if (simpleParams) body += "  \"use strict\";\n";
-            else { strictOpen = "(function() { \"use strict\"; return "; strictClose = "; })()"; }
+            if (simpleParams) body.push_back(js::line(js::expression(js::literal("\"use strict\""))));
+            else strictAround = true;
         }
         declared = nest->declaredBy(functionIndex) + lastScopes;
         if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
-        body += declareRegisters(instrs, regNames, thisReg);
+        const std::string registers = mentionedRegisters(instrs, regNames, thisReg);
+        if (!registers.empty()) body.push_back(js::line(js::node(js::Kind::Var, registers)));
         if (sharedScope)
-            body += "  // note: a captured scope is created once per iteration, shown here as shared\n";
+            body.push_back(js::note("note: a captured scope is created once per iteration, shown here as shared"));
     }
-    if (!declared.empty()) body += "  let " + declared + ";\n";
+    if (!declared.empty()) body.push_back(js::line(js::node(js::Kind::Let, declared)));
     if (resumedWithFlag)
-        body += "  // each yield gives [value, returning]: returning is true on .return(value)\n";
-    body += code;
+        body.push_back(js::note("each yield gives [value, returning]: returning is true on .return(value)"));
+    for (auto& line : code) body.push_back(std::move(line));
 
     if (isInner) {
-        const std::string rest = "(" + params + ") {  // func[" + std::to_string(shownIndex) + "] " +
-                                 commentText(shown.name) + (lowered ? ", body in func[" + std::to_string(functionIndex) + "]" : "") +
-                                 "\n" + body + "}";
-        if (heritage) return classExpression(fi, *heritage, rest, body);
-        if (lowered) return strictOpen + functionExpression(shown, params, rest, body, true, keyword) + strictClose;
+        const std::string opening = " {  // func[" + std::to_string(shownIndex) + "] " + commentText(shown.name) +
+                                    (lowered ? ", body in func[" + std::to_string(functionIndex) + "]" : "");
+        NodePtr block = js::block(std::move(body));
+        if (heritage) return classExpression(fi, *heritage, "(" + params + ")" + opening, std::move(block));
+        if (lowered) return strict(functionExpression(shown, params, opening, std::move(block), true, keyword));
         if (isGenerator || !creationVisible)
-            return strictOpen + keyword + rest + strictClose;
-        return strictOpen + functionExpression(fi, params, rest, body, usesOwnThis(instrs) || copiesArguments) +
-               strictClose;
+            return strict(js::node(js::Kind::Function, keyword + "(" + params + ")" + opening, js::list(std::move(block)),
+                                   isGenerator ? 1 : 0));
+        return strict(functionExpression(fi, params, opening, std::move(block), usesOwnThis(instrs) || copiesArguments));
     }
 
     // CallDirect is rare in RN: user functions are mostly closures (CreateClosure*).
@@ -1082,21 +980,20 @@ std::string decompileFunction(const HBCFile& self, uint32_t functionIndex, Neste
     const auto module = self.factory_module(shownIndex);
     const std::string name = functionRefName(funcs, shownIndex);
 
-    std::ostringstream out;
-    out << "// func[" << shownIndex << "] " << commentText(shown.name) << " \xe2\x80\x94 decompiled by hermit\n";
-    if (lowered) out << (lowered->async ? "// async function" : "// generator") << ", body in func[" << functionIndex << "]\n";
-    out << "// paramCount = " << shown.paramCount << " (this + " << jsParams
-        << (jsParams == 1 ? " param" : " params") << "), JS params = " << jsParams << "\n";
-    if (module && static_cast<int32_t>(*module) >= 0) out << "// module #" << *module << "\n";
+    Lines out;
+    out.push_back(js::note("func[" + std::to_string(shownIndex) + "] " + commentText(shown.name) + " \xe2\x80\x94 decompiled by hermit"));
+    if (lowered)
+        out.push_back(js::note(std::string(lowered->async ? "async function" : "generator") + ", body in func[" + std::to_string(functionIndex) + "]"));
+    out.push_back(js::note("paramCount = " + std::to_string(shown.paramCount) + " (this + " + std::to_string(jsParams) +
+                           (jsParams == 1 ? " param" : " params") + "), JS params = " + std::to_string(jsParams)));
+    if (module && static_cast<int32_t>(*module) >= 0) out.push_back(js::note("module #" + std::to_string(*module)));
 
-    if (calledDirectly && strictOpen.empty())
-        out << keyword << " " << name << "(" << params << ") {\n";
-    else
-        out << "const " << name << " = " << strictOpen << keyword << "(" << params << ") {\n";
-    out << body;
-    out << "}" << strictClose << "\n";
-
-    return out.str();
+    const bool declaration = calledDirectly && !strictAround;
+    NodePtr function = js::node(js::Kind::Function, keyword + (declaration ? " " + name : "") + "(" + params + ") {",
+                                js::list(js::block(std::move(body))));
+    out.push_back(js::line(declaration ? std::move(function)
+                                       : js::raw("const " + name + " = %a", js::list(strict(std::move(function))))));
+    return js::block(std::move(out));
 }
 
 } // namespace

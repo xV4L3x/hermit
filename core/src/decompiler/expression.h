@@ -11,10 +11,6 @@
 
 namespace hbc {
 
-// Stands for a line break inside a template literal, where indenting the next
-// line would change the text. HBCFile::decompile puts the line breaks back.
-inline constexpr char KEPT_NEWLINE = '\x01';
-
 // A leaf (non control-flow) instruction as a js::Kind::Line; also Ret and Throw. Jumps
 // are consumed by structureCFG. nullptr for VM bookkeeping with no JS equivalent
 // (CreateEnvironment, ProfilePoint, ...).
