@@ -349,3 +349,42 @@ TEST_CASE("clean view: object and array literals", "[decompiler]") {
     CHECK(clean(list(literals({}), put(a(), literal(text)), put(b(), literal(text)), ret(r(0)))) ==
           "return {\n  a: " + text + ",\n  b: " + text + "\n};\n");
 }
+
+TEST_CASE("clean view: a chain of tests as a switch", "[decompiler]") {
+    // if (r1 === 1) {bodies[0]} else if (r1 === 2) {bodies[1]} ... else {otherwise}
+    auto chain = [](std::vector<Lines> bodies, Lines otherwise = {}, uint32_t lastValue = 1) {
+        for (size_t i = bodies.size(); i-- > 0;) {
+            const uint32_t value = i + 1 == bodies.size() ? lastValue : 1;
+            auto kids = list(binary(literal(std::to_string(i + 1)), "===", r(value)), block(std::move(bodies[i])));
+            if (!otherwise.empty()) kids.push_back(block(std::move(otherwise)));
+            otherwise = list(node(Kind::If, "", std::move(kids)));
+        }
+        return otherwise;
+    };
+    auto bodies = [](Lines a, Lines b, Lines c) {
+        std::vector<Lines> all;
+        all.push_back(std::move(a)); all.push_back(std::move(b)); all.push_back(std::move(c));
+        return all;
+    };
+    auto leave = [](const char* label = "") { return line(node(Kind::Break, label)); };
+
+    CHECK(clean(chain(bodies(list(use(r(0))), list(ret(r(1))), list(use(r(2)))), list(use(r(4))))) ==
+          "switch (r1) {\n  case 1:\n    f(r0);\n    break;\n  case 2:\n    return r1;\n  case 3:\n    f(r2);\n    break;\n"
+          "  default:\n    f(r4);\n}\n");
+    CHECK(clean(chain(bodies(list(use(r(0))), list(use(r(1))), list(use(r(2)))))) ==
+          "switch (r1) {\n  case 1:\n    f(r0);\n    break;\n  case 2:\n    f(r1);\n    break;\n  case 3:\n    f(r2);\n}\n");
+    // Another variable, or too few.
+    const auto isSwitch = [](const std::string& code) { return code.find("switch") != std::string::npos; };
+    CHECK_FALSE(isSwitch(clean(chain(bodies(list(use(r(0))), list(use(r(1))), list(use(r(2)))), {}, 2))));
+    std::vector<Lines> two;
+    two.push_back(list(use(r(0)))); two.push_back(list(use(r(2))));
+    CHECK_FALSE(isSwitch(clean(chain(std::move(two)))));
+    // A `break` of the loop around would end the `switch` instead.
+    auto inLoop = [&](Lines body) {
+        return clean(list(node(Kind::While, "", list(literal("true"), block(chain(bodies(std::move(body), list(use(r(1))), list(use(r(2))))))))));
+    };
+    CHECK_FALSE(isSwitch(inLoop(list(leave()))));
+    CHECK_FALSE(isSwitch(inLoop(list(node(Kind::If, "", list(r(0), block(list(leave()))))))));
+    CHECK(isSwitch(inLoop(list(node(Kind::While, "", list(r(0), block(list(leave()))))))));
+    CHECK(isSwitch(inLoop(list(line(node(Kind::Continue))))));
+}

@@ -5,7 +5,7 @@
 
 namespace hbc {
 
-// `else if`, and tests without needless negations. The last step of the clean view: an
+// `else if`, `switch`, tests without needless negations, literals on more lines. The last step of the clean view: an
 // If can then have another one as its `else`, instead of a Block.
 void improveShapes(js::Lines& code);
 

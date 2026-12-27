@@ -1211,6 +1211,12 @@ CLEAN_SAMPLES = {
         " var q = {n: function () {}, m() {}, a: () => 1, get w() { return g(11); }, i: (0, function () {}), __proto__: {up: 1}};"
         " all.push(q.w, q.up, [q.n, q.m, q.a, q.i].map((x) => x.name), Object.keys(q)); } catch (e) { log.push('caught', o === undefined); }"
         " return [log, all]; }", ["0", "3", "7", "9", "11"]),
+    "short_switches": (
+        "function f(a) { var out = []; for (var i = 0; i < 6; i++) { switch (i) { case 0: out.push('zero'); break; case 1: out.push('one');"
+        " case 2: if (a === 2) break; out.push('two'); break; case '3': out.push('text'); break; case 4: continue; default: out.push(i); }"
+        " if (a === 0) { out.push('A'); } else if (a === 1) { out.push('B'); if (i === 3) break; } else if (a === null) { out.push('C'); }"
+        " else if (a === undefined) out.push('U'); else if (a === NaN) out.push('N'); else if (a === 'x') return out; else out.push('D'); }"
+        " return out; }", ["0", "1", "2", "null", "", "NaN", "'x'", "-0"]),
     "loop_tests": (
         "function f(n) { var out = [], fs = [], i = 0; do { let j = i * 2; fs.push(() => j++); out.push(i); i += 1; } while (fs[i - 1]() < n);"
         " do { i--; if (i === 2) continue; out.push(-i); } while (out[out.length - 1] < 0 && i > 0);"

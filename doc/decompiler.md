@@ -70,7 +70,9 @@ assignment, as `o.a = 1` in the source, stays: it could call an inherited setter
 
 The clean view also writes `else if`, and tests without needless negations: `a !== b`
 for `!(a === b)`, but `!(a < b)` stays, because `a >= b` is not the same with `NaN`. An
-`if` with a negative test and an `else` has its branches swapped.
+`if` with a negative test and an `else` has its branches swapped. Three or more tests
+of one variable with `===` in a row become a `switch`: Hermes compiles a short one to
+the same instructions as the `if`s.
 
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the

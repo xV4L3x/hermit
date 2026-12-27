@@ -79,11 +79,15 @@ Node* onlyIf(Node& block) {
     return lines.size() == 1 || lines[0]->kind == Kind::Note ? lines.back().get() : nullptr;
 }
 
+void improve(Node& n);
+
 void improveIf(Node& n) {
     simplifyTest(n.kids[0]);
     improveShapes(n.kids[1]->kids);
     if (n.kids.size() < 3) return;
-    improveShapes(n.kids[2]->kids);
+    // Not improveShapes(), which would make a `switch` of the end of a longer chain.
+    if (onlyIf(*n.kids[2])) improve(*n.kids[2]->kids.back());
+    else improveShapes(n.kids[2]->kids);
     if (isNegative(*n.kids[0]) && !onlyIf(*n.kids[2])) {
         NodePtr opposite = js::unary("!", std::move(n.kids[0]));
         simplifyTest(opposite);
@@ -98,6 +102,79 @@ void improveIf(Node& n) {
         NodePtr otherwise = std::move(lines.back());
         n.kids[2] = std::move(otherwise);
     }
+}
+
+// ---- `if (x === 1) {...} else if (x === 2) {...} ...` to a `switch` ------------
+
+constexpr size_t MIN_CASES = 3;
+
+// The constant that `test` compares with `value`, or with any variable if that is
+// nullptr: it becomes `value`.
+NodePtr* comparedWith(Node& test, const Node*& value) {
+    if (test.kind != Kind::Binary || test.text != "===") return nullptr;
+    for (size_t i = 0; i < 2; i++) {
+        const Node& constant = *test.kids[i];
+        const Node& other = *test.kids[1 - i];
+        if (constant.kind != Kind::Literal || constant.text[0] == '/') continue;
+        if (other.kind != Kind::Reg && other.kind != Kind::Captured) continue;
+        if (value && (value->kind != other.kind || value->number != other.number || value->text != other.text)) continue;
+        value = &other;
+        return &test.kids[i];
+    }
+    return nullptr;
+}
+
+// Whether a `break` in it is for the loop or `switch` around it.
+bool breaksOut(const Node& n) {
+    switch (n.kind) {
+        case Kind::Break: return n.text.empty();
+        case Kind::Function: case Kind::While: case Kind::DoWhile: case Kind::For: case Kind::Switch: return false;
+        default: break;
+    }
+    for (const auto& k : n.kids) if (breaksOut(*k)) return true;
+    return false;
+}
+
+bool canBeCase(const Node& body) {
+    for (const auto& n : body.kids)
+        if (n->kind == Kind::Line)
+            for (const auto& s : n->kids) if (s->kind == Kind::Let) return false;  // the cases are one block
+    return !breaksOut(body);
+}
+
+void toSwitch(NodePtr& statement) {
+    const Node* value = nullptr;
+    size_t cases = 0;
+    Node* n = statement.get();
+    for (;; n = n->kids[2].get()) {
+        if (!comparedWith(*n->kids[0], value) || !canBeCase(*n->kids[1])) return;
+        cases++;
+        if (n->kids.size() < 3) break;
+        if (n->kids[2]->kind == Kind::If) continue;
+        if (!canBeCase(*n->kids[2])) return;
+        break;
+    }
+    if (cases < MIN_CASES) return;
+
+    auto kids = js::list(js::clone(*value));
+    value = nullptr;
+    NodePtr rest = std::move(statement);
+    while (rest) {
+        const bool isDefault = rest->kind == Kind::Block;
+        NodePtr body = isDefault ? std::move(rest) : std::move(rest->kids[1]);
+        NodePtr next = !isDefault && rest->kids.size() > 2 ? std::move(rest->kids[2]) : nullptr;
+        if (next && js::fallsThrough(body->kids)) body->kids.push_back(js::line(js::node(Kind::Break)));
+        std::vector<NodePtr> parts;
+        if (!isDefault) {
+            if (!rest->text.empty()) body->kids.insert(body->kids.begin(), js::note(rest->text.substr(5)));  // after "  // "
+            parts.push_back(std::move(*comparedWith(*rest->kids[0], value)));
+            value = nullptr;  // it goes away with the test
+        }
+        parts.push_back(std::move(body));
+        kids.push_back(js::node(Kind::Case, isDefault ? "default" : "", std::move(parts)));
+        rest = std::move(next);
+    }
+    statement = js::node(Kind::Switch, "", std::move(kids));
 }
 
 void improve(Node& n) {
@@ -122,7 +199,10 @@ void improve(Node& n) {
 } // namespace
 
 void improveShapes(Lines& code) {
-    for (auto& n : code) improve(*n);
+    for (auto& n : code) {
+        improve(*n);
+        if (n->kind == Kind::If) toSwitch(n);
+    }
 }
 
 } // namespace hbc
