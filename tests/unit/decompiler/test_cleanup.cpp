@@ -95,7 +95,7 @@ TEST_CASE("clean view: assignments that nothing reads, across blocks", "[decompi
                      node(Kind::If, "", list(r(2), block(list(set(4, r(1))))))))
           == "r0 = r1.x;\n");
     CHECK(clean(list(node(Kind::If, "", list(r(1), block(list(set(0, r(2)))), block(list(use(r(2)))))))) ==
-          "if (!(r1)) {\n  f(r2);\n}\n");
+          "if (!r1) {\n  f(r2);\n}\n");
 
     // Read by the next turn: r0 through r2, two turns later.
     CHECK(clean(list(node(Kind::While, "", list(literal("true"),
@@ -270,4 +270,35 @@ TEST_CASE("clean view: joined expressions keep their meaning", "[decompiler]") {
     auto noted = set(0, x(1));
     noted->text = "  // r1.x, here";
     CHECK(clean(list(std::move(noted), use(r(0)))) == "f(r1.x);  // here\n");
+}
+
+TEST_CASE("clean view: else if, and tests without needless negations", "[decompiler]") {
+    auto when = [](NodePtr test, Lines then, Lines otherwise = {}) {
+        auto kids = list(std::move(test), block(std::move(then)));
+        if (!otherwise.empty()) kids.push_back(block(std::move(otherwise)));
+        return node(Kind::If, "", std::move(kids));
+    };
+    auto equal = [](const char* op) { return binary(r(0), op, r(1)); };
+
+    CHECK(clean(list(when(r(0), list(use(r(0))), list(when(r(1), list(use(r(1))), list(use(r(2)))))))) ==
+          "if (r0) {\n  f(r0);\n} else if (r1) {\n  f(r1);\n} else {\n  f(r2);\n}\n");
+    // Something else in the `else`.
+    CHECK(clean(list(when(r(0), list(use(r(0))), list(when(r(1), list(use(r(1)))), use(r(2)))))) ==
+          "if (r0) {\n  f(r0);\n} else {\n  if (r1) {\n    f(r1);\n  }\n  f(r2);\n}\n");
+    // The line number stays.
+    CHECK(clean(list(when(r(0), list(use(r(0))), list(note("line 7"), when(r(1), list(use(r(1)))))))) ==
+          "if (r0) {\n  f(r0);\n} else if (r1) {  // line 7\n  f(r1);\n}\n");
+
+    CHECK(clean(list(when(negate(equal("===")), list(use(r(2)))))) == "if (r0 !== r1) {\n  f(r2);\n}\n");
+    CHECK(clean(list(ret(negate(equal("!="))))) == "return r0 == r1;\n");
+    // Not the same with NaN.
+    CHECK(clean(list(when(negate(equal("<")), list(use(r(2)))))) == "if (!(r0 < r1)) {\n  f(r2);\n}\n");
+    // `!!x` is x in a test only.
+    CHECK(clean(list(when(unary("!", unary("!", r(0))), list(use(r(2)))))) == "if (r0) {\n  f(r2);\n}\n");
+    CHECK(clean(list(ret(unary("!", unary("!", r(0)))))) == "return !!r0;\n");
+    // The branch of a positive test goes first, unless an `else if` would be lost.
+    CHECK(clean(list(when(negate(r(0)), list(use(r(1))), list(use(r(2)))))) ==
+          "if (r0) {\n  f(r2);\n} else {\n  f(r1);\n}\n");
+    CHECK(clean(list(when(negate(r(0)), list(use(r(1))), list(when(r(1), list(use(r(2)))))))) ==
+          "if (!r0) {\n  f(r1);\n} else if (r1) {\n  f(r2);\n}\n");
 }

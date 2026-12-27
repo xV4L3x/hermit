@@ -240,8 +240,12 @@ private:
                 out_ += "if (";
                 print(*n.kids[0]);
                 out_ += ") ";
-                body(*n.kids[1], level);
-                if (n.kids.size() > 2) { out_ += " else "; body(*n.kids[2], level); }
+                body(*n.kids[1], level, n.text);
+                if (n.kids.size() > 2) {
+                    out_ += " else ";
+                    if (n.kids[2]->kind == Kind::If) { compound(*n.kids[2], level); return; }
+                    body(*n.kids[2], level);
+                }
                 break;
             case Kind::While:
                 out_ += "while (";
@@ -283,8 +287,8 @@ private:
         out_ += '\n';
     }
 
-    void body(const Node& block, int level) {
-        out_ += "{\n";
+    void body(const Node& block, int level, const std::string& comment = {}) {
+        out_.append("{").append(comment).append("\n");
         lines(block.kids, level + 1);
         indent(level);
         out_ += '}';

@@ -64,6 +64,10 @@ is there when the exception comes. Nothing moves past a `yield` or an `await`, i
 code that may not run, or where the line would get much longer than 100 characters.
 `(0, o.f)(x)` is a call of `o.f` without `this`.
 
+The clean view also writes `else if`, and tests without needless negations: `a !== b`
+for `!(a === b)`, but `!(a < b)` stays, because `a >= b` is not the same with `NaN`. An
+`if` with a negative test and an `else` has its branches swapped.
+
 Nested output can be run when it starts from the outermost function involved. A
 function decompiled on its own still refers to the captured variables of the
 functions around it (`f0_slot2` is slot 2 of the environment of function 0).

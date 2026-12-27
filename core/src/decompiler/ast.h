@@ -49,7 +49,8 @@ enum class Kind : uint8_t {
     Expression,   // the expression
     Return,       // value, or nothing
     Throw,        // value
-    If,           // test, then, and optionally else: a Block or one statement each
+    If,           // test, then, and optionally else: a Block or one statement each, or an If for
+                  // `else if`; text: a comment after the first `{`, with its `//`
     Var,          // text: the names
     Let,          // text: the names
     NewScope,     // `number`: which environment; marks where it is made, see declareInLoop()

@@ -19,7 +19,8 @@ struct CleanupFacts {
 // Writes constants and copies of a register in place of the registers that hold them,
 // where every way to that point gives the register the same one. Then removes the
 // assignments that nothing in the function can read, keeping what their value does, and
-// joins expressions (see joinExpressions()). Functions inside this one are left alone: their
+// joins expressions and improves
+// the shapes (see joinExpressions() and improveShapes()). Functions inside this one are left alone: their
 // registers are other variables. The code must not be isUnstructured().
 void cleanUp(js::Lines& code, const CleanupFacts& facts);
 

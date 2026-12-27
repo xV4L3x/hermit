@@ -3,6 +3,7 @@
 #include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
 #include "decompiler/join.h"
+#include "decompiler/shapes.h"
 #include "decompiler/variables.h"
 
 #include <algorithm>
@@ -50,6 +51,7 @@ public:
         } while (removed_);
         joinExpressions(code, variables_);
         tidy(code);
+        improveShapes(code);
     }
 
 private:
