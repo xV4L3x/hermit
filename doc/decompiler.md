@@ -153,8 +153,10 @@ the functions that Babel makes of a class, and that is what hermit shows.
    read from", "this array is a spread argument", "this copy is not needed".
 5. **Structuring** (`Structurer` in `decompiler/structurer.cpp`): the graph
    becomes nested statements, using its dominator tree.
-6. **Emission** (`emitExpression` in `decompiler/expression.cpp`): each instruction
-   becomes a line of text.
+6. **Emission** (`emitInstruction` in `decompiler/expression.cpp`): each instruction
+   becomes one or more statements, as a small tree (`decompiler/ast.h`) in which every
+   register read or written is a node. The printer adds the parentheses. The
+   structurer still puts the statements together as text.
 
 Differences between versions belong in the `FormatVersion` modules or in the
 opcode tables, not in `if (version >= 98)` checks.
@@ -212,6 +214,9 @@ the Hermes VM of that version. Results, and the order of side effects, must matc
 
 `UNSUPPORTED` in `test_language.py` lists what doesn't work yet. Those tests are
 expected to fail, and one that starts to pass must be taken off the list.
+
+A change that should not alter the output can be checked on real bundles, byte for
+byte, with `tests/fuzz/decompiler_snapshot.py`: `save` before it, `check` after.
 
 Run the fuzzer after any change to the decompiler, on seeds not used before:
 

@@ -52,62 +52,6 @@ std::string indentStr(int level) {
     return std::string(static_cast<size_t>(level) * 2, ' ');
 }
 
-// JS boolean expression for the last instruction of a conditional block.
-// Invariant: true exactly when the CondTaken edge is followed, so callers can
-// always write `if (cond) { <CondTaken> } else { <CondFallThru> }` whatever
-// the jump mnemonic.
-std::string conditionText(const Instruction& instr, const DecompileContext& ctx) {
-    const auto& op = instr.operands;
-    const std::string& mn = instr.mnemonic;
-    auto reg = [&](size_t i) { return regName(ctx, op[i].u32); };
-
-    if (op.size() < 2) return "/* " + mn + " */true";
-
-    if (mn.rfind("JmpTrue", 0) == 0)      return reg(1);
-    if (mn.rfind("JmpFalse", 0) == 0)     return "!(" + reg(1) + ")";
-    if (mn.rfind("JmpUndefined", 0) == 0) return reg(1) + " === undefined";
-
-    if (op.size() < 3) return "/* " + mn + " */true";
-
-    if (mn.rfind("JmpBuiltinIs", 0) == 0)
-        return reg(2) + (mn.rfind("JmpBuiltinIsNot", 0) == 0 ? " !== " : " === ") + builtinRef(ctx, op[1].u32);
-
-    if (mn == "JmpTypeOfIs") return typeOfIsText(reg(1), op[2].u32);
-
-    // The "Long" variants (Addr32 target) have the same semantics.
-    std::string base = mn;
-    if (base.size() > 4 && base.compare(base.size() - 4, 4, "Long") == 0)
-        base = base.substr(0, base.size() - 4);
-
-    // {symbol, negated}: "Not<cmp>" mnemonics negate the base comparison.
-    static const std::unordered_map<std::string, std::pair<std::string, bool>> J_CMP = {
-        {"JLess", {"<", false}},          {"JLessN", {"<", false}},
-        {"JNotLess", {"<", true}},        {"JNotLessN", {"<", true}},
-        {"JLessEqual", {"<=", false}},    {"JLessEqualN", {"<=", false}},
-        {"JNotLessEqual", {"<=", true}},  {"JNotLessEqualN", {"<=", true}},
-        {"JGreater", {">", false}},       {"JGreaterN", {">", false}},
-        {"JNotGreater", {">", true}},     {"JNotGreaterN", {">", true}},
-        {"JGreaterEqual", {">=", false}}, {"JGreaterEqualN", {">=", false}},
-        {"JNotGreaterEqual", {">=", true}}, {"JNotGreaterEqualN", {">=", true}},
-        {"JEqual", {"==", false}},        {"JNotEqual", {"==", true}},
-        {"JStrictEqual", {"===", false}}, {"JStrictNotEqual", {"===", true}},
-    };
-    auto it = J_CMP.find(base);
-    if (it != J_CMP.end()) {
-        std::string cmp = reg(1) + " " + it->second.first + " " + reg(2);
-        return it->second.second ? ("!(" + cmp + ")") : cmp;
-    }
-    return "/* " + mn + " */true";
-}
-
-// Logical negation of a condition string, unwrapping a single `!(...)` layer so
-// repeated negation doesn't pile up parentheses.
-std::string negateCond(const std::string& c) {
-    if (c.size() > 3 && c.compare(0, 2, "!(") == 0 && c.back() == ')')
-        return c.substr(2, c.size() - 3);
-    return "!(" + c + ")";
-}
-
 uint32_t findBlockAtOffset(const CFGData& cfg, uint32_t offset) {
     for (const auto& bb : cfg.blocks)
         if (bb.startOffset == offset) return bb.id;
@@ -1303,14 +1247,14 @@ private:
         const Node& n = nodes_[b];
         uint32_t t = n.succ[0], e = n.succ[1];
         if (t == e) return jump(t, follow, indent, out);
-        std::string cond = conditionText(*n.ins.back(), ctx_);
+        js::NodePtr cond = condition(*n.ins.back(), ctx_);
 
         // Last thing in a loop body, one side repeats and the other leaves: do-while.
         if (!scopes_.empty()) {
             Scope& s = scopes_.back();
             if (s.kind == Scope::Loop && s.allowTail && !s.contUsed && indent == s.bodyIndent &&
                 follow == s.cont && ((t == s.cont && e == s.brk) || (e == s.cont && t == s.brk))) {
-                s.tailCond = (t == s.cont) ? cond : negateCond(cond);
+                s.tailCond = js::print(*(t == s.cont ? std::move(cond) : js::negate(std::move(cond))));
                 return NO_BLOCK;
             }
         }
@@ -1320,11 +1264,11 @@ private:
         const bool both = eLeaves && tLeaves;
         if (t == follow || (eLeaves && !tLeaves)) {
             std::swap(t, e);
-            cond = negateCond(cond);
+            cond = js::negate(std::move(cond));
         }
         const std::string ind = indentStr(indent);
         const size_t before = out.size();
-        out += ind + "if (" + cond + ") {\n";
+        out += ind + "if (" + js::print(*cond) + ") {\n";
         const std::string body = branch(t, follow, indent + 1);
         out += body;
         if (e == follow) { out += ind + "}\n"; return NO_BLOCK; }
@@ -1335,7 +1279,7 @@ private:
         const std::string other = branch(e, follow, indent + 1);
         if (body.empty()) {  // the `then` side had nothing to say
             out.resize(before);
-            out += ind + "if (" + negateCond(cond) + ") {\n" + other + ind + "}\n";
+            out += ind + "if (" + js::print(*js::negate(std::move(cond))) + ") {\n" + other + ind + "}\n";
             return NO_BLOCK;
         }
         out += ind + "} else {\n" + other + ind + "}\n";
@@ -1363,8 +1307,9 @@ private:
             else if (isForIn)
                 keys = regName(ctx_, n.ins[0]->operands[0].u32) + " in " +
                        regName(ctx_, n.ins[0]->operands[2].u32);
-            cond = conditionText(*n.ins.back(), ctx_);
-            if (n.succ[0] == follow) cond = negateCond(cond);
+            js::NodePtr test = condition(*n.ins.back(), ctx_);
+            if (n.succ[0] == follow) test = js::negate(std::move(test));
+            cond = js::print(*test);
             const uint32_t in = n.succ[0] == follow ? n.succ[1] : n.succ[0];
             scopes_.push_back(s);
             const uint32_t rest = emitThen(merges_[b], b, indent + 1, body,
@@ -1542,7 +1487,7 @@ private:
         for (size_t i = 0; i + skip < n.ins.size(); i++) {
             if (dropped_.count(n.ins[i]) || (!plainForIn_ && forInLists_.count(n.ins[i]))) continue;
             std::string line = n.ins[i]->mnemonic == "YieldStar" ? yieldStar(*n.ins[i])
-                                                                 : emitExpression(*n.ins[i], ctx_);
+                                                                 : print(emitInstruction(*n.ins[i], ctx_));
             if (line.empty()) continue;
             const SourceLocation* loc = src_.lookup(n.ins[i]->offset);
             if (loc && loc->line && (!prev || loc->line != prev->line)) {

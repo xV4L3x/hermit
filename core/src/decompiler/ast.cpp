@@ -1,0 +1,251 @@
+// Decompiler: the tree of the JavaScript to write, and its printer.
+
+#include "decompiler/ast.h"
+#include "decompiler/expression.h"
+
+#include <cstddef>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hbc::js {
+
+namespace {
+
+constexpr uint32_t ALL_TYPES = (1u << 9) - 1;
+
+int typesIn(uint32_t mask) {
+    int count = 0;
+    for (uint32_t i = 0; i < 9; i++) count += (mask >> i) & 1u;
+    return count;
+}
+
+// How tightly an expression holds together, as in the grammar of the language: one
+// that is looser than its place asks for goes in parentheses.
+enum Precedence : int {
+    ANY = 0, ASSIGNMENT, OR, AND, BIT_OR, BIT_XOR, BIT_AND, EQUALITY, RELATIONAL, SHIFT,
+    ADDITIVE, MULTIPLICATIVE, POWER, UNARY, POSTFIX, CALL, MEMBER, PRIMARY,
+};
+
+int binaryPrecedence(const std::string& op) {
+    static const std::unordered_map<std::string, int> TABLE = {
+        {"||", OR}, {"&&", AND}, {"|", BIT_OR}, {"^", BIT_XOR}, {"&", BIT_AND},
+        {"==", EQUALITY}, {"!=", EQUALITY}, {"===", EQUALITY}, {"!==", EQUALITY},
+        {"<", RELATIONAL}, {"<=", RELATIONAL}, {">", RELATIONAL}, {">=", RELATIONAL},
+        {"instanceof", RELATIONAL}, {"in", RELATIONAL},
+        {"<<", SHIFT}, {">>", SHIFT}, {">>>", SHIFT}, {"+", ADDITIVE}, {"-", ADDITIVE},
+        {"*", MULTIPLICATIVE}, {"/", MULTIPLICATIVE}, {"%", MULTIPLICATIVE}, {"**", POWER},
+    };
+    const auto it = TABLE.find(op);
+    return it == TABLE.end() ? ANY : it->second;
+}
+
+int precedence(const Node& n) {
+    switch (n.kind) {
+        case Kind::Literal:     return n.text[0] == '-' ? UNARY : PRIMARY;
+        case Kind::Member:
+        case Kind::Index:
+            // `new a.b()` constructs a.b, but `new a().b()` constructs a.
+            return precedence(*n.kids[0]) == CALL ? CALL : MEMBER;
+        case Kind::Call:        return CALL;
+        case Kind::New:         return MEMBER;
+        case Kind::Postfix:     return POSTFIX;
+        case Kind::Unary:       return UNARY;
+        case Kind::Binary:      return binaryPrecedence(n.text);
+        case Kind::TypeIs: {
+            const int types = typesIn(n.number & ALL_TYPES);
+            return types == 0 || types == 9 ? PRIMARY : types > 4 ? UNARY : types > 1 ? OR : AND;
+        }
+        case Kind::Conditional:
+        case Kind::Assign:
+        case Kind::Function:    return ASSIGNMENT;
+        case Kind::Spread:
+        case Kind::Raw:         return ANY;
+        default:                return PRIMARY;
+    }
+}
+
+class Printer {
+public:
+    explicit Printer(std::string& out) : out_(out) {}
+
+    void print(const Node& n) {
+        switch (n.kind) {
+            case Kind::Reg: case Kind::Name: case Kind::Literal: case Kind::Function:
+                out_ += n.text;
+                break;
+            case Kind::Member:
+                object(*n.kids[0]);
+                propertyAccess(n.text);
+                break;
+            case Kind::Index:
+                object(*n.kids[0]);
+                out_ += '[';
+                print(*n.kids[1]);
+                out_ += ']';
+                break;
+            case Kind::Call:
+                print(*n.kids[0], CALL);
+                arguments(n);
+                break;
+            case Kind::New:
+                out_ += "new ";
+                print(*n.kids[0], MEMBER);
+                arguments(n);
+                break;
+            case Kind::Unary: {
+                out_ += n.text;
+                const size_t at = out_.size();
+                print(*n.kids[0], UNARY);
+                // `- -x`, or it would read as `--x`.
+                if (at < out_.size() && out_[at] == n.text.back() && (n.text == "-" || n.text == "+")) out_.insert(at, " ");
+                break;
+            }
+            case Kind::Postfix:
+                print(*n.kids[0], POSTFIX);
+                out_ += n.text;
+                break;
+            case Kind::Binary: {
+                const int p = binaryPrecedence(n.text);
+                // `**` groups to the right, and takes no unary operator on its left.
+                print(*n.kids[0], p == POWER ? POSTFIX : p);
+                out_.append(" ").append(n.text).append(" ");
+                print(*n.kids[1], p == POWER ? p : p + 1);
+                break;
+            }
+            case Kind::TypeIs: {
+                std::string value;
+                Printer(value).print(*n.kids[0], UNARY);
+                out_ += typeIsText(value, n.number);
+                break;
+            }
+            case Kind::Conditional:
+                print(*n.kids[0], OR);
+                out_ += " ? ";
+                print(*n.kids[1], ASSIGNMENT);
+                out_ += " : ";
+                print(*n.kids[2], ASSIGNMENT);
+                break;
+            case Kind::Assign:
+                print(*n.kids[0]);
+                out_ += " = ";
+                print(*n.kids[1]);
+                break;
+            case Kind::Array:  out_ += '['; commas(n, 0); out_ += ']'; break;
+            case Kind::Object: out_ += '{'; commas(n, 0); out_ += '}'; break;
+            case Kind::Property:
+                out_ += n.text;
+                print(*n.kids[0]);
+                out_ += n.text.empty() ? ": " : "]: ";
+                print(*n.kids[1], ASSIGNMENT);
+                break;
+            case Kind::Spread:
+                out_ += "...";
+                print(*n.kids[0], ASSIGNMENT);
+                break;
+            case Kind::Paren: out_ += '('; print(*n.kids[0]); out_ += ')'; break;
+            case Kind::Raw:
+                for (size_t i = 0; i < n.text.size(); i++) {
+                    if (n.text[i] == '%' && i + 1 < n.text.size()) print(*n.kids.at(static_cast<size_t>(n.text[++i] - '1')), CALL);
+                    else out_ += n.text[i];
+                }
+                break;
+            case Kind::Expression: print(*n.kids[0]); out_ += ';'; break;
+            case Kind::Return: out_ += "return "; print(*n.kids[0]); out_ += ';'; break;
+            case Kind::Throw:  out_ += "throw ";  print(*n.kids[0]); out_ += ';'; break;
+            case Kind::If:
+                out_ += "if (";
+                print(*n.kids[0]);
+                out_ += ") ";
+                print(*n.kids[1]);
+                if (n.kids.size() > 2) { out_ += " else "; print(*n.kids[2]); }
+                break;
+            case Kind::Var:     out_.append("var ").append(n.text).append(";"); break;
+            case Kind::Comment: out_.append("/* ").append(n.text).append(" */"); break;
+        }
+    }
+
+private:
+    void print(const Node& n, int atLeast) {
+        const bool parens = precedence(n) < atLeast;
+        if (parens) out_ += '(';
+        print(n);
+        if (parens) out_ += ')';
+    }
+
+    // Before `.x` or `[x]`. Digits would take the dot as their own.
+    void object(const Node& n) {
+        const bool digits = n.kind == Kind::Literal && isAsciiDigit(n.text[0]);
+        if (digits) out_ += '(';
+        print(n, CALL);
+        if (digits) out_ += ')';
+    }
+
+    void propertyAccess(const std::string& name) {
+        if (isIdentifierName(name)) out_.append(".").append(name);
+        else out_.append("[").append(jsStringLiteral(name)).append("]");
+    }
+
+    void arguments(const Node& n) { out_ += '('; commas(n, 1); out_ += ')'; }
+
+    void commas(const Node& n, size_t from) {
+        for (size_t i = from; i < n.kids.size(); i++) {
+            if (i > from) out_ += ", ";
+            print(*n.kids[i], n.kids[i]->kind == Kind::Spread ? ANY : ASSIGNMENT);
+        }
+    }
+
+    std::string& out_;
+};
+
+} // namespace
+
+std::string typeIsText(const std::string& value, uint32_t mask) {
+    static const char* const NAMES[] = {"undefined", "object", "string", "symbol", "boolean",
+                                        "number", "bigint", "function"};
+    constexpr uint32_t OBJECT = 1u << 1, NULL_BIT = 1u << 8;
+    mask &= ALL_TYPES;
+    if (mask == ALL_TYPES) return "true";
+    auto any = [&](uint32_t bits) {
+        std::vector<std::string> tests;
+        for (uint32_t i = 0; i < 8; i++) {
+            if (!(bits & (1u << i))) continue;
+            std::string t = "typeof " + value + " === \"" + NAMES[i] + "\"";
+            // "object" means non-null here, unless null is accepted as well.
+            if ((1u << i) == OBJECT && !(bits & NULL_BIT)) t = "(" + t + " && " + value + " !== null)";
+            tests.push_back(t);
+        }
+        if ((bits & NULL_BIT) && !(bits & OBJECT)) tests.push_back(value + " === null");
+        std::string out;
+        for (const auto& t : tests) out += (out.empty() ? "" : " || ") + t;
+        return out.empty() ? std::string("false") : out;
+    };
+    return typesIn(mask) <= 4 ? any(mask) : "!(" + any(ALL_TYPES & ~mask) + ")";
+}
+
+NodePtr clone(const Node& n) {
+    std::vector<NodePtr> kids;
+    kids.reserve(n.kids.size());
+    for (const auto& k : n.kids) kids.push_back(clone(*k));
+    return node(n.kind, n.text, std::move(kids), n.number);
+}
+
+NodePtr negate(NodePtr c) {
+    if (c->kind == Kind::Unary && c->text == "!" && c->kids[0]->kind == Kind::Paren)
+        return std::move(c->kids[0]->kids[0]);
+    // Written as `!(...)` when the types left out are fewer.
+    if (c->kind == Kind::TypeIs)
+        if (const int types = typesIn(c->number & ALL_TYPES); types > 4 && types < 9) {
+            c->number = ALL_TYPES & ~c->number;
+            return c;
+        }
+    return unary("!", paren(std::move(c)));
+}
+
+std::string print(const Node& n) {
+    std::string out;
+    Printer(out).print(n);
+    return out;
+}
+
+} // namespace hbc::js

@@ -119,14 +119,15 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   `new C(...a)`, `{...o}` when the array or object is built in one basic block;
   otherwise `Reflect.apply` / `Reflect.construct` and explicit stores. Remaining:
   object rest is spelled out instead of `{a, ...rest} = o`.
-- **[planned]** `B53` build a JavaScript AST instead of text, to clean the code up
+- **[wip]** `B53` build a JavaScript AST instead of text, to clean the code up
   before it is printed. Today each instruction becomes a string and the structurer
   concatenates strings, so nothing can be simplified afterwards. The AST is built
   straight from the bytecode, not by parsing the emitted JS: that would lose the
   registers each instruction reads and writes, what can throw or have side effects,
   and the bytecode offsets. Each node keeps its offsets, so that a line of clean
   code still leads to the instructions to patch. Steps:
-  1. nodes and printer, with the output unchanged byte for byte;
+  1. nodes and printer, with the output unchanged byte for byte (done for the
+     instructions and the conditions; the structurer still joins text);
   2. pruning: constants and copies moved to where they are used, dead stores removed;
   3. shapes: object literals, short `switch`, `else if`, `[a, b] = o`, `f(...a)`;
   4. names and declarations: `const status = order.status` instead of `r2`.

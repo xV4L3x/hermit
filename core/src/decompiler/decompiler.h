@@ -124,12 +124,6 @@ struct DecompileContext {
     bool inDerivedConstructor = false;
 };
 
-// One leaf (non control-flow) instruction as a line of pseudo-JS; also Ret and
-// Throw. Jumps are consumed by structureCFG. Returns "" for VM bookkeeping with
-// no JS equivalent (CreateEnvironment, ProfilePoint, ...): the caller skips it
-// without emitting an empty line.
-std::string emitExpression(const Instruction& instr, const DecompileContext& ctx);
-
 struct BodyKind {
     bool generator = false;  // has yields (starts with StartGenerator)
     bool async     = false;  // ... which are the awaits of an async function

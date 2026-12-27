@@ -23,6 +23,7 @@ add_library(hbc STATIC
     src/analysis/analysis.cpp
     src/analysis/environments.cpp
     src/analysis/values.cpp
+    src/decompiler/ast.cpp
     src/decompiler/decompiler.cpp
     src/decompiler/expression.cpp
     src/decompiler/local_facts.cpp

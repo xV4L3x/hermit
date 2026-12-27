@@ -1,4 +1,4 @@
-// Decompiler: one instruction as a line of pseudo-JS.
+// Decompiler: one instruction as JavaScript statements.
 
 #include "decompiler/expression.h"
 #include "decompiler/local_facts.h"
@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace hbc {
@@ -129,32 +130,6 @@ std::string builtinRef(const DecompileContext& ctx, uint32_t id) {
     return name ? name : "builtin_" + std::to_string(id);
 }
 
-// Test for a TypeOfIs / JmpTypeOfIs mask (TypeOfIsTypes in the Hermes source).
-std::string typeOfIsText(const std::string& value, uint32_t mask) {
-    static const char* const NAMES[] = {"undefined", "object", "string", "symbol", "boolean",
-                                        "number", "bigint", "function"};
-    constexpr uint32_t OBJECT = 1u << 1, NULL_BIT = 1u << 8, ALL = (1u << 9) - 1;
-    mask &= ALL;
-    if (mask == ALL) return "true";
-    auto any = [&](uint32_t bits) {
-        std::vector<std::string> tests;
-        for (uint32_t i = 0; i < 8; i++) {
-            if (!(bits & (1u << i))) continue;
-            std::string t = "typeof " + value + " === \"" + NAMES[i] + "\"";
-            // "object" means non-null here, unless null is accepted as well.
-            if ((1u << i) == OBJECT && !(bits & NULL_BIT)) t = "(" + t + " && " + value + " !== null)";
-            tests.push_back(t);
-        }
-        if ((bits & NULL_BIT) && !(bits & OBJECT)) tests.push_back(value + " === null");
-        std::string out;
-        for (const auto& t : tests) out += (out.empty() ? "" : " || ") + t;
-        return out.empty() ? std::string("false") : out;
-    };
-    size_t count = 0;
-    for (uint32_t i = 0; i < 9; i++) count += (mask >> i) & 1u;
-    return count <= 4 ? any(mask) : "!(" + any(ALL & ~mask) + ")";
-}
-
 // obj.prop or obj["non-identifier prop"]
 std::string propAccess(const std::string& objExpr, const std::string& propName) {
     if (isIdentifierName(propName)) return objExpr + "." + propName;
@@ -174,205 +149,7 @@ static std::string formatDouble(double d) {
     return oss.str();
 }
 
-// SerializedLiteral (SLP) rendering of the array/object literal buffers. The
-// buffer decoding itself is in util/slp.h.
-namespace {
-
-// nullopt on a truncated or malformed buffer: the caller falls back to an
-// untyped placeholder instead of failing.
-std::optional<std::vector<std::string>> decodeSLPElements(
-    const std::string& buf, uint32_t start, uint32_t count, const DecompileContext& ctx)
-{
-    auto elems = decodeSLP(buf, start, count, ctx.format && ctx.format->literalTag6IsUndefined());
-    if (!elems) return std::nullopt;
-
-    std::vector<std::string> out;
-    out.reserve(elems->size());
-    for (const SLPElement& e : *elems) {
-        switch (e.tag) {
-            case SLPTag::Null:    out.push_back("null");  break;
-            case SLPTag::Undefined: out.push_back("undefined"); break;
-            case SLPTag::True:    out.push_back("true");  break;
-            case SLPTag::False:   out.push_back("false"); break;
-            case SLPTag::Number:  out.push_back(formatDouble(e.number)); break;
-            case SLPTag::Integer: out.push_back(std::to_string(e.integer)); break;
-            case SLPTag::LongString: case SLPTag::ShortString: case SLPTag::ByteString:
-                out.push_back(jsStringLiteral(strAt(ctx, e.stringIndex)));
-                break;
-        }
-    }
-    return out;
-}
-
-// "" (never a valid literal, which is at least "[]"/"{}") means decode failure.
-std::string renderArrayLiteral(uint32_t bufOffset, uint32_t count, const DecompileContext& ctx) {
-    auto elems = decodeSLPElements(ctx.arrayBuffer, bufOffset, count, ctx);
-    if (!elems) return "";
-    std::string s = "[";
-    for (size_t i = 0; i < elems->size(); i++) {
-        if (i) s += ", ";
-        s += (*elems)[i];
-    }
-    return s + "]";
-}
-
-std::string renderObjectLiteral(uint32_t keyBufOffset, uint32_t valBufOffset, uint32_t count,
-                                const DecompileContext& ctx)
-{
-    auto keys = decodeSLPElements(ctx.objKeyBuffer, keyBufOffset, count, ctx);
-    auto vals = decodeSLPElements(ctx.objValueBuffer, valBufOffset, count, ctx);
-    if (!keys || !vals || keys->size() != vals->size()) return "";
-    std::string s = "{";
-    for (size_t i = 0; i < keys->size(); i++) {
-        if (i) s += ", ";
-        // Decoded keys are a quoted string or a bare integer: both valid as `key: value`.
-        // Plain `"__proto__": v` would set the prototype.
-        s += ((*keys)[i] == "\"__proto__\"" ? "[" + (*keys)[i] + "]" : (*keys)[i]) + ": " + (*vals)[i];
-    }
-    return s + "}";
-}
-
-} // namespace
-
-static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx);
-
-// `a, b, ...c`: the elements of an array literal, or the arguments of a call.
-static std::string listText(const ListText& list, const DecompileContext& ctx) {
-    std::string out;
-    if (list.literal) {
-        out = renderArrayLiteral(list.literal->operands[3].u32, list.literal->operands[2].u32, ctx);
-        if (out.size() > 2) out = out.substr(1, out.size() - 2) + ", ";
-        else out.clear();
-    }
-    for (uint32_t r : list.regs) out += regName(ctx, r) + ", ";
-    return out + "..." + regName(ctx, list.spread);
-}
-
-// The VM helpers behind spread, object rest and `__proto__: v`, which JS can't
-// reach. `args` are their arguments, from index 1 on. "" for any other builtin.
-static std::string spreadBuiltinText(const Instruction& instr, const std::string& builtin,
-                                     const std::vector<std::string>& args, const InstrAnnot* annot,
-                                     const DecompileContext& ctx) {
-    const std::string dest = regName(ctx, instr.operands[0].u32);
-    auto assignTo = [&](const std::vector<uint32_t>& regs) {
-        std::string out;
-        for (uint32_t r : regs) out += regName(ctx, r) + " = ";
-        return out;
-    };
-
-    // arraySpread(array, source, index) stores the elements of `source` from
-    // `index` on and returns the index after the last one.
-    if (builtin == "HermesBuiltin.arraySpread" && args.size() >= 4) {
-        if (annot && annot->spread) {
-            const auto& targets = annot->spread->targets;
-            const std::string array = "[" + listText(*annot->spread->list, ctx) + "]";
-            if (targets.empty()) return dest + " = " + array + ".length;";
-            return assignTo(targets) + array + "; " + dest + " = " + regName(ctx, targets.front()) + ".length;";
-        }
-        // Holes before the spread count in the length even if it adds nothing, as
-        // the language says. The VM forgets those after another spread when
-        // `source` is an empty iterable but not an array.
-        return dest + " = [..." + args[2] + "].reduce((i, v) => (" + args[1] + "[i] = v, i + 1), " + args[1] +
-               ".length = " + args[3] + ");";
-    }
-
-    // apply(callee, array[, this]): a construction without the third argument.
-    if (builtin == "HermesBuiltin.apply" && args.size() >= 3) {
-        const bool construct = args.size() == 3;
-        if (annot && annot->apply) {
-            const std::string list = listText(annot->apply->list, ctx);
-            if (construct) return dest + " = new " + args[1] + "(" + list + ");";
-            if (annot->apply->methodId)
-                return dest + " = " + propAccess(args[3], strAt(ctx, *annot->apply->methodId)) + "(" + list + ");";
-            if (annot->lastIsUndefined) return dest + " = " + args[1] + "(" + list + ");";
-            return dest + " = Reflect.apply(" + args[1] + ", " + args[3] + ", [" + list + "]);";
-        }
-        if (construct) return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ");";
-        return dest + " = Reflect.apply(" + args[1] + ", " + args[3] + ", " + args[2] + ");";
-    }
-    if (builtin == "HermesBuiltin.applyWithNewTarget" && ctx.inDerivedConstructor && args.size() >= 5)
-        return dest + " = super(..." + args[2] + ");";
-    if (builtin == "HermesBuiltin.applyWithNewTarget" && args.size() >= 5)
-        return dest + " = Reflect.construct(" + args[1] + ", " + args[2] + ", " + args[4] + ");";
-    // applyArguments(callee, this[, newTarget]) passes on the caller's arguments.
-    if (builtin == "HermesBuiltin.applyArguments" && args.size() >= 3) {
-        if (ctx.inDerivedConstructor && args.size() >= 4 && !(annot && annot->lastIsUndefined))
-            return dest + " = super(...arguments);";
-        if (args.size() >= 4 && !(annot && annot->lastIsUndefined))
-            return dest + " = " + args[3] + " === undefined ? Reflect.apply(" + args[1] + ", " + args[2] +
-                   ", arguments) : Reflect.construct(" + args[1] + ", arguments, " + args[3] + ");";
-        return dest + " = Reflect.apply(" + args[1] + ", " + args[2] + ", arguments);";
-    }
-
-    // copyDataProperties(target, source[, excluded]) defines the own enumerable
-    // properties of `source` that aren't own properties of `excluded`, and
-    // returns `target`.
-    if (builtin == "HermesBuiltin.copyDataProperties" && args.size() >= 3) {
-        const std::string &target = args[1], &source = args[2];
-        if (annot && annot->spread) {
-            const auto& base = annot->spread->base;
-            return assignTo(annot->spread->targets) + "{" + (base ? "..." + regName(ctx, *base) + ", " : "") +
-                   "..." + source + "};";
-        }
-        if (args.size() == 3 || (annot && annot->lastIsUndefined))
-            return dest + " = Object.defineProperties(" + target +
-                   ", Object.getOwnPropertyDescriptors({..." + source + "}));";
-        // The getters of the excluded properties must not run.
-        return "Reflect.ownKeys(Object(" + source + ")).forEach((k) => { if (!Object.prototype.hasOwnProperty.call(" +
-               args[3] + " ?? {}, k) && Object.prototype.propertyIsEnumerable.call(" + source +
-               ", k)) Object.defineProperty(" + target + ", k, {value: " + source +
-               "[k], writable: true, enumerable: true, configurable: true}); }); " + dest + " = " + target + ";";
-    }
-
-    // silentSetPrototypeOf(object, parent) ignores a parent that can't be one.
-    if (builtin == "HermesBuiltin.silentSetPrototypeOf" && args.size() >= 3) {
-        const std::string set = "Reflect.setPrototypeOf(" + args[1] + ", " + args[2] + "); ";
-        const std::string test = annot && annot->lastIsNull ? ""
-            : "if (" + args[2] + " === null || Object(" + args[2] + ") === " + args[2] + ") ";
-        return test + set + dest + " = undefined;";
-    }
-
-    if (builtin == "HermesBuiltin.exponentiationOperator" && args.size() >= 3)
-        return dest + " = " + args[1] + " ** " + args[2] + ";";
-
-    // A regexp literal sets up the names of its groups by itself.
-    if (builtin == "HermesBuiltin.initRegexNamedGroups") return dest + " = undefined;";
-
-    // The strings of a tagged template, one object per place in the source: only
-    // a tagged template makes one.
-    if (builtin == "HermesBuiltin.getTemplateObject" && annot && !annot->templateRaw.empty()) {
-        std::string text;
-        for (uint32_t id : annot->templateRaw) text += (text.empty() ? "`" : "${0}") + strAt(ctx, id);
-        const bool plain = text.find(KEPT_NEWLINE) == std::string::npos && escapeSurrogates(text) == text;
-        std::replace(text.begin(), text.end(), '\n', KEPT_NEWLINE);
-        if (plain) return dest + " = ((strings) => strings)" + text + "`;";
-    }
-
-    // Destructuring of null or undefined.
-    if (builtin == "HermesBuiltin.throwTypeError" && args.size() >= 2)
-        return "throw new TypeError(\"\" + " + args[1] + ");";
-    return "";
-}
-
-std::string emitExpression(const Instruction& instr, const DecompileContext& ctx) {
-    std::string out = emitExpressionImpl(instr, ctx);
-    if (out.empty() || !ctx.annots) return out;
-    auto it = ctx.annots->find(instr.offset);
-    if (it != ctx.annots->end() && !it->second.comment.empty())
-        out += "  // " + it->second.comment;
-    return out;
-}
-
-// Makes a generator whose yields give [value, returning] behave as usual from
-// outside. Suspended at a yield, .return() resumes it, so that its `finally` runs;
-// in any other state the native method does.
-static const char* const DRIVE_WITH_FLAG =
-    "((g) => { let paused = false, busy = false; const {next, throw: thrown, return: ret} = g; "
-    "const run = (f, v) => { if (busy) return f.call(g, v); busy = true; paused = false; "
-    "try { const r = f.call(g, v); paused = !r.done; return r; } finally { busy = false; } }; "
-    "return Object.defineProperties(g, {next: {value: (v) => run(next, [v, false])}, "
-    "throw: {value: (v) => run(thrown, v)}, "
-    "return: {value: (v) => paused ? run(next, [v, true]) : run(ret, v)}}); })";
+using js::NodePtr;
 
 // `yield*` in such a generator: gives [value, returning] too. Otherwise what the
 // VM does for it.
@@ -388,6 +165,17 @@ const char* const DELEGATE_WITH_FLAG =
     "if (returning) { const ret = it.return; if (ret == null) return [v, true]; "
     "r = check(ret.call(it, v), \"iterator.return() did not return\"); } "
     "else r = check(next.call(it, v), \"iterator.next() did not return\"); } })";
+
+// Makes a generator whose yields give [value, returning] behave as usual from
+// outside. Suspended at a yield, .return() resumes it, so that its `finally` runs;
+// in any other state the native method does.
+static const char* const DRIVE_WITH_FLAG =
+    "(g) => { let paused = false, busy = false; const {next, throw: thrown, return: ret} = g; "
+    "const run = (f, v) => { if (busy) return f.call(g, v); busy = true; paused = false; "
+    "try { const r = f.call(g, v); paused = !r.done; return r; } finally { busy = false; } }; "
+    "return Object.defineProperties(g, {next: {value: (v) => run(next, [v, false])}, "
+    "throw: {value: (v) => run(thrown, v)}, "
+    "return: {value: (v) => paused ? run(next, [v, true]) : run(ret, v)}}); }";
 
 // HermesBuiltin.spawnAsync, where the async function could not be rebuilt.
 static const char* const SPAWN_ASYNC =
@@ -405,23 +193,669 @@ static std::string privateName(const std::string& description) {
            " = v; } static has(o) { return " + name + " in o; } }";
 }
 
-static std::string emitExpressionImpl(const Instruction& instr, const DecompileContext& ctx) {
-    const auto& op = instr.operands;
-    const std::string& mn = instr.mnemonic;
+// SerializedLiteral (SLP) decoding of the array/object literal buffers is in util/slp.h.
+namespace {
 
-    const InstrAnnot* annot = nullptr;
-    if (ctx.annots) {
-        auto it = ctx.annots->find(instr.offset);
-        if (it != ctx.annots->end()) annot = &it->second;
+// nullopt on a truncated or malformed buffer: the caller falls back to an
+// untyped placeholder instead of failing.
+std::optional<std::vector<NodePtr>> decodeSLPElements(
+    const std::string& buf, uint32_t start, uint32_t count, const DecompileContext& ctx)
+{
+    auto elems = decodeSLP(buf, start, count, ctx.format && ctx.format->literalTag6IsUndefined());
+    if (!elems) return std::nullopt;
+
+    std::vector<NodePtr> out;
+    out.reserve(elems->size());
+    for (const SLPElement& e : *elems) {
+        switch (e.tag) {
+            case SLPTag::Null:    out.push_back(js::literal("null"));  break;
+            case SLPTag::Undefined: out.push_back(js::undefined()); break;
+            case SLPTag::True:    out.push_back(js::literal("true"));  break;
+            case SLPTag::False:   out.push_back(js::literal("false")); break;
+            case SLPTag::Number:  out.push_back(js::literal(formatDouble(e.number))); break;
+            case SLPTag::Integer: out.push_back(js::literal(std::to_string(e.integer))); break;
+            case SLPTag::LongString: case SLPTag::ShortString: case SLPTag::ByteString:
+                out.push_back(js::literal(jsStringLiteral(strAt(ctx, e.stringIndex))));
+                break;
+        }
     }
-    // A source register holding a named value is printed as that name.
-    auto reg = [&](size_t i) {
-        if (annot && i < annot->operandNames.size() && !annot->operandNames[i].empty())
-            return annot->operandNames[i];
-        return regName(ctx, op[i].u32);
-    };
+    return out;
+}
 
-    // ---- Suppressed: VM bookkeeping with no JS equivalent ----
+// The elements of an array literal.
+std::optional<std::vector<NodePtr>> arrayLiteral(const Instruction& instr, const DecompileContext& ctx) {
+    return decodeSLPElements(ctx.arrayBuffer, instr.operands[3].u32, instr.operands[2].u32, ctx);
+}
+
+// The properties of an object literal.
+std::optional<std::vector<NodePtr>> objectLiteral(const LiteralRef& at, const DecompileContext& ctx) {
+    auto keys = decodeSLPElements(ctx.objKeyBuffer, at.keys, at.count, ctx);
+    auto vals = decodeSLPElements(ctx.objValueBuffer, at.values, at.count, ctx);
+    if (!keys || !vals || keys->size() != vals->size()) return std::nullopt;
+    std::vector<NodePtr> out;
+    out.reserve(keys->size());
+    for (size_t i = 0; i < keys->size(); i++) {
+        // Decoded keys are a quoted string or a bare integer: both valid as `key: value`.
+        // Plain `"__proto__": v` would set the prototype.
+        const bool computed = (*keys)[i]->text == "\"__proto__\"";
+        out.push_back(js::property(std::move((*keys)[i]), std::move((*vals)[i]), computed));
+    }
+    return out;
+}
+
+// The statements of one instruction, as they are built.
+class Writer {
+public:
+    Writer(const Instruction& instr, const DecompileContext& ctx)
+        : instr_(instr), op_(instr.operands), mn_(instr.mnemonic), ctx_(ctx) {
+        if (!ctx.annots) return;
+        auto it = ctx.annots->find(instr.offset);
+        if (it != ctx.annots->end()) annot_ = &it->second;
+    }
+
+    Statements write();
+
+private:
+    // The register in an operand. A source one holding a named value is printed as
+    // that name.
+    NodePtr reg(size_t i) const {
+        if (annot_ && i < annot_->operandNames.size() && !annot_->operandNames[i].empty())
+            return js::reg(op_[i].u32, annot_->operandNames[i]);
+        return plain(op_[i].u32);
+    }
+    NodePtr plain(uint32_t r) const { return js::reg(r, regName(ctx_, r)); }
+    NodePtr string(uint32_t id) const { return js::literal(jsStringLiteral(strAt(ctx_, id))); }
+    static NodePtr number(uint32_t n) { return js::literal(std::to_string(n)); }
+    std::string paramText(uint32_t jsIndex) const {
+        return ctx_.paramNames && jsIndex < ctx_.paramNames->size() ? (*ctx_.paramNames)[jsIndex]
+                                                                    : "param_" + std::to_string(jsIndex);
+    }
+
+    template <typename... Nodes>
+    static Statements statements(Nodes&&... nodes) { return {js::list(std::forward<Nodes>(nodes)...), ""}; }
+    // `value;`, `target = value;` and `rD = value;`
+    static Statements does(NodePtr value) { return statements(js::expression(std::move(value))); }
+    static NodePtr store(NodePtr target, NodePtr value) {
+        return js::expression(js::assign(std::move(target), std::move(value)));
+    }
+    static Statements put(NodePtr target, NodePtr value) { return statements(store(std::move(target), std::move(value))); }
+    Statements set(NodePtr value) const { return put(reg(0), std::move(value)); }
+    Statements setRaw(const char* code, std::vector<NodePtr> kids) const { return set(js::raw(code, std::move(kids))); }
+    static NodePtr error(const char* type, std::string message) {
+        return js::throwStatement(js::construct(js::name(type), js::list(js::literal(jsStringLiteral(message)))));
+    }
+    // a = b = ... = value
+    NodePtr storeInAll(const std::vector<uint32_t>& regs, NodePtr value) const {
+        for (size_t i = regs.size(); i-- > 0;) value = js::assign(plain(regs[i]), std::move(value));
+        return js::expression(std::move(value));
+    }
+    std::vector<NodePtr> list(const ListText& l) const;
+
+    std::optional<Statements> operators() const;
+    std::optional<Statements> constants() const;
+    std::optional<Statements> literals() const;
+    std::optional<Statements> properties() const;
+    std::optional<Statements> classes() const;
+    NodePtr call(NodePtr callee, std::vector<NodePtr> args) const;
+    std::optional<Statements> calls() const;
+    std::optional<Statements> spreadBuiltin(const std::string& builtin, std::vector<NodePtr>& args) const;
+    std::optional<Statements> closures() const;
+    std::optional<Statements> iteration() const;
+    std::optional<Statements> variables() const;
+    NodePtr unknown() const;
+
+    const Instruction&          instr_;
+    const std::vector<Operand>& op_;
+    const std::string&          mn_;
+    const DecompileContext&     ctx_;
+    const InstrAnnot*           annot_ = nullptr;
+};
+
+// `a, b, ...c`: the elements of an array literal, or the arguments of a call.
+std::vector<NodePtr> Writer::list(const ListText& l) const {
+    std::vector<NodePtr> out;
+    if (l.literal)
+        if (auto elements = arrayLiteral(*l.literal, ctx_)) out = std::move(*elements);
+    for (uint32_t r : l.regs) out.push_back(plain(r));
+    out.push_back(js::spread(plain(l.spread)));
+    return out;
+}
+
+// The VM helpers behind spread, object rest and `__proto__: v`, which JS can't
+// reach. `args` are their arguments, from index 1 on. nullopt for any other builtin.
+std::optional<Statements> Writer::spreadBuiltin(const std::string& builtin, std::vector<NodePtr>& args) const {
+    // These write the destination without its name (see reg()).
+    auto dest = [&] { return plain(op_[0].u32); };
+    auto setDest = [&](NodePtr value) { return put(dest(), std::move(value)); };
+    auto arg = [&](size_t i) { return std::move(args[i]); };
+
+    // arraySpread(array, source, index) stores the elements of `source` from
+    // `index` on and returns the index after the last one.
+    if (builtin == "HermesBuiltin.arraySpread" && args.size() >= 4) {
+        if (annot_ && annot_->spread) {
+            const auto& targets = annot_->spread->targets;
+            NodePtr array = js::array(list(*annot_->spread->list));
+            if (targets.empty()) return setDest(js::member(std::move(array), "length"));
+            return statements(storeInAll(targets, std::move(array)),
+                              store(dest(), js::member(plain(targets.front()), "length")));
+        }
+        // Holes before the spread count in the length even if it adds nothing, as
+        // the language says. The VM forgets those after another spread when
+        // `source` is an empty iterable but not an array.
+        return setDest(js::raw("[...%2].reduce((i, v) => (%1[i] = v, i + 1), %1.length = %3)",
+                               js::list(arg(1), arg(2), arg(3))));
+    }
+
+    // apply(callee, array[, this]): a construction without the third argument.
+    if (builtin == "HermesBuiltin.apply" && args.size() >= 3) {
+        const bool isConstruct = args.size() == 3;
+        if (annot_ && annot_->apply) {
+            auto elements = list(annot_->apply->list);
+            if (isConstruct) return setDest(js::construct(arg(1), std::move(elements)));
+            if (annot_->apply->methodId)
+                return setDest(js::call(js::member(arg(3), strAt(ctx_, *annot_->apply->methodId)), std::move(elements)));
+            if (annot_->lastIsUndefined) return setDest(js::call(arg(1), std::move(elements)));
+            return setDest(js::call(js::name("Reflect.apply"), js::list(arg(1), arg(3), js::array(std::move(elements)))));
+        }
+        if (isConstruct) return setDest(js::call(js::name("Reflect.construct"), js::list(arg(1), arg(2))));
+        return setDest(js::call(js::name("Reflect.apply"), js::list(arg(1), arg(3), arg(2))));
+    }
+    if (builtin == "HermesBuiltin.applyWithNewTarget" && ctx_.inDerivedConstructor && args.size() >= 5)
+        return setDest(js::call(js::name("super"), js::list(js::spread(arg(2)))));
+    if (builtin == "HermesBuiltin.applyWithNewTarget" && args.size() >= 5)
+        return setDest(js::call(js::name("Reflect.construct"), js::list(arg(1), arg(2), arg(4))));
+    // applyArguments(callee, this[, newTarget]) passes on the caller's arguments.
+    if (builtin == "HermesBuiltin.applyArguments" && args.size() >= 3) {
+        const bool hasNewTarget = args.size() >= 4 && !(annot_ && annot_->lastIsUndefined);
+        if (ctx_.inDerivedConstructor && hasNewTarget)
+            return setDest(js::call(js::name("super"), js::list(js::spread(js::name("arguments")))));
+        if (hasNewTarget)
+            return setDest(js::raw("%3 === undefined ? Reflect.apply(%1, %2, arguments) : "
+                                   "Reflect.construct(%1, arguments, %3)", js::list(arg(1), arg(2), arg(3))));
+        return setDest(js::call(js::name("Reflect.apply"), js::list(arg(1), arg(2), js::name("arguments"))));
+    }
+
+    // copyDataProperties(target, source[, excluded]) defines the own enumerable
+    // properties of `source` that aren't own properties of `excluded`, and
+    // returns `target`.
+    if (builtin == "HermesBuiltin.copyDataProperties" && args.size() >= 3) {
+        if (annot_ && annot_->spread) {
+            std::vector<NodePtr> properties;
+            if (annot_->spread->base) properties.push_back(js::spread(plain(*annot_->spread->base)));
+            properties.push_back(js::spread(arg(2)));
+            return statements(storeInAll(annot_->spread->targets, js::object(std::move(properties))));
+        }
+        if (args.size() == 3 || (annot_ && annot_->lastIsUndefined))
+            return setDest(js::call(js::name("Object.defineProperties"), js::list(arg(1),
+                js::call(js::name("Object.getOwnPropertyDescriptors"), js::list(js::object(js::list(js::spread(arg(2)))))))));
+        // The getters of the excluded properties must not run.
+        NodePtr target = js::clone(*args[1]);
+        return statements(
+            js::raw("Reflect.ownKeys(Object(%2)).forEach((k) => { if (!Object.prototype.hasOwnProperty.call(%3 ?? {}, k) && "
+                    "Object.prototype.propertyIsEnumerable.call(%2, k)) Object.defineProperty(%1, k, {value: %2[k], "
+                    "writable: true, enumerable: true, configurable: true}); });", js::list(arg(1), arg(2), arg(3))),
+            store(dest(), std::move(target)));
+    }
+
+    // silentSetPrototypeOf(object, parent) ignores a parent that can't be one.
+    if (builtin == "HermesBuiltin.silentSetPrototypeOf" && args.size() >= 3) {
+        const bool known = annot_ && annot_->lastIsNull;
+        return statements(js::raw(known ? "Reflect.setPrototypeOf(%1, %2);"
+                                        : "if (%2 === null || Object(%2) === %2) Reflect.setPrototypeOf(%1, %2);",
+                                  js::list(arg(1), arg(2))),
+                          store(dest(), js::undefined()));
+    }
+
+    if (builtin == "HermesBuiltin.exponentiationOperator" && args.size() >= 3)
+        return setDest(js::binary(arg(1), "**", arg(2)));
+
+    // A regexp literal sets up the names of its groups by itself.
+    if (builtin == "HermesBuiltin.initRegexNamedGroups") return setDest(js::undefined());
+
+    // The strings of a tagged template, one object per place in the source: only
+    // a tagged template makes one.
+    if (builtin == "HermesBuiltin.getTemplateObject" && annot_ && !annot_->templateRaw.empty()) {
+        std::string text;
+        for (uint32_t id : annot_->templateRaw) text += (text.empty() ? "`" : "${0}") + strAt(ctx_, id);
+        const bool plainText = text.find(KEPT_NEWLINE) == std::string::npos && escapeSurrogates(text) == text;
+        std::replace(text.begin(), text.end(), '\n', KEPT_NEWLINE);
+        if (plainText) return setDest(js::function("((strings) => strings)" + text + "`"));
+    }
+
+    // Destructuring of null or undefined.
+    if (builtin == "HermesBuiltin.throwTypeError" && args.size() >= 2)
+        return statements(js::throwStatement(js::construct(js::name("TypeError"),
+            js::list(js::binary(js::literal("\"\""), "+", arg(1))))));
+    return std::nullopt;
+}
+
+// A variable whose declaration hasn't run yet, or `this` before super(), holds a
+// value of the VM that no JS value is equal to.
+NodePtr emptyValue() { return js::call(js::name("Symbol.for"), js::list(js::literal("\"uninitialized\""))); }
+
+std::optional<Statements> Writer::operators() const {
+    // dest = left <op> right
+    static const std::unordered_map<std::string, const char*> BINARY = {
+        {"Add", "+"}, {"AddN", "+"}, {"AddS", "+"}, {"Sub", "-"}, {"SubN", "-"},
+        {"Mul", "*"}, {"MulN", "*"}, {"Div", "/"}, {"DivN", "/"}, {"Mod", "%"},
+        {"BitAnd", "&"}, {"BitOr", "|"}, {"BitXor", "^"},
+        {"LShift", "<<"}, {"RShift", ">>"}, {"URshift", ">>>"},
+        {"Eq", "=="}, {"StrictEq", "==="}, {"Neq", "!="}, {"StrictNeq", "!=="},
+        {"Less", "<"}, {"LessEq", "<="}, {"Greater", ">"}, {"GreaterEq", ">="},
+        {"InstanceOf", "instanceof"}, {"IsIn", "in"},
+    };
+    if (op_.size() >= 3) {
+        const auto it = BINARY.find(mn_);
+        if (it != BINARY.end()) return set(js::binary(reg(1), it->second, reg(2)));
+        if (mn_ == "TypeOfIs") return set(js::typeIs(reg(1), op_[2].u32));
+    }
+
+    // dest = <op> src
+    if (op_.size() >= 2) {
+        if (mn_ == "Negate") return set(js::unary("-", reg(1)));
+        if (mn_ == "Not")    return set(js::unary("!", reg(1)));
+        if (mn_ == "BitNot") return set(js::unary("~", reg(1)));
+        if (mn_ == "TypeOf") return set(js::unary("typeof ", reg(1)));
+        // Not `x + 1`: Inc converts to a number first ("1" becomes 2).
+        if (mn_ == "Inc" || mn_ == "Dec") {
+            NodePtr step = js::expression(js::postfix(reg(0), mn_ == "Inc" ? "++" : "--"));
+            if (op_[0].u32 == op_[1].u32) return statements(std::move(step));
+            return statements(store(reg(0), reg(1)), std::move(step));
+        }
+        if (mn_ == "ToNumber" || mn_ == "ToNumeric") return set(js::unary("+", reg(1)));
+        if (mn_ == "ToInt32") return set(js::binary(reg(1), "|", js::literal("0")));
+        if (mn_ == "CoerceThisNS" || isMove(mn_)) return set(reg(1));
+        if (mn_ == "AddEmptyString") return set(js::binary(js::literal("\"\""), "+", reg(1)));
+    }
+    if (mn_ == "ThrowIfThisInitialized" && !op_.empty()) {
+        NodePtr fail = error("ReferenceError", "Cannot call super constructor twice");
+        if (annot_ && annot_->isEmpty) return statements(std::move(fail));
+        return statements(js::node(js::Kind::If, "", js::list(js::binary(reg(0), "!==", emptyValue()), std::move(fail))));
+    }
+    if ((mn_ == "ThrowIfEmpty" || mn_ == "ThrowIfUndefined") && op_.size() >= 2) {
+        NodePtr copy = op_[0].u32 == op_[1].u32 ? nullptr : store(reg(0), reg(1));
+        if (annot_ && annot_->isEmpty == false) return copy ? statements(std::move(copy)) : Statements{};
+        NodePtr fail = error("ReferenceError", "accessing an uninitialized variable");
+        if (annot_ && annot_->isEmpty == true) return statements(std::move(fail));
+        NodePtr test = js::binary(reg(1), "===", mn_ == "ThrowIfEmpty" ? emptyValue() : js::undefined());
+        Statements out = statements(js::node(js::Kind::If, "", js::list(std::move(test), std::move(fail))));
+        if (copy) out.nodes.push_back(std::move(copy));
+        return out;
+    }
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::constants() const {
+    if (mn_.rfind("LoadConst", 0) != 0) return std::nullopt;
+    if (op_.size() >= 2) {
+        if (mn_ == "LoadConstUInt8")  return set(number(op_[1].u32));
+        if (mn_ == "LoadConstInt")    return set(js::literal(std::to_string(op_[1].i32)));
+        if (mn_ == "LoadConstDouble") return set(js::literal(formatDouble(op_[1].f64)));
+        if (mn_ == "LoadConstString" || mn_ == "LoadConstStringLongIndex") return set(string(op_[1].u32));
+    }
+    if (mn_ == "LoadConstBigInt" || mn_ == "LoadConstBigIntLongIndex") {
+        const uint32_t id = op_.size() >= 2 ? op_[1].u32 : 0;
+        if (id < ctx_.bigints.size() && ctx_.bigints[id].ok) return set(js::literal(ctx_.bigints[id].decimal + "n"));
+        // An id outside the table or an unreadable entry: keep a visible placeholder.
+        return statements(store(reg(0), js::literal("0n")),
+                          js::comment("BigInt table #" + std::to_string(id) + ", not resolved"));
+    }
+    if (mn_ == "LoadConstEmpty")     return set(emptyValue());
+    if (mn_ == "LoadConstUndefined") return set(js::undefined());
+    if (mn_ == "LoadConstNull")      return set(js::literal("null"));
+    if (mn_ == "LoadConstTrue")      return set(js::literal("true"));
+    if (mn_ == "LoadConstFalse")     return set(js::literal("false"));
+    if (mn_ == "LoadConstZero")      return set(js::literal("0"));
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::literals() const {
+    auto unresolved = [&](NodePtr value) {
+        return statements(store(reg(0), std::move(value)), js::comment("buffer literal, content not resolved"));
+    };
+    if (mn_ == "NewObject") return set(js::object({}));
+    // Like the opcode, `__proto__:` ignores a parent that is neither an object nor
+    // null, where Object.create would throw.
+    if (mn_ == "NewObjectWithParent" && annot_ && annot_->isThis) return set(js::name("this"));
+    if ((mn_ == "NewObjectWithParent" || mn_ == "NewObjectWithBufferAndParent") && op_.size() >= 2) {
+        auto properties = js::list(js::property(js::name("__proto__"), reg(1)));
+        if (mn_ == "NewObjectWithParent") return set(js::object(std::move(properties)));
+        if (annot_ && annot_->literal)
+            if (auto own = objectLiteral(*annot_->literal, ctx_); own && !own->empty()) {
+                for (auto& p : *own) properties.push_back(std::move(p));
+                return set(js::object(std::move(properties)));
+            }
+        return unresolved(js::object(std::move(properties)));
+    }
+    if (mn_ == "NewObjectWithBuffer" || mn_ == "NewObjectWithBufferLong") {
+        std::optional<LiteralRef> at;
+        if (annot_ && annot_->literal) at = annot_->literal;
+        else if (op_.size() >= 5) at = LiteralRef{op_[3].u32, op_[2].u32, op_[4].u32};
+        if (at)
+            if (auto own = objectLiteral(*at, ctx_)) return set(js::object(std::move(*own)));
+        return unresolved(js::object({}));
+    }
+    if (mn_ == "NewArray") return set(js::array({}));
+    if (mn_ == "NewArrayWithBuffer" || mn_ == "NewArrayWithBufferLong") {
+        if (op_.size() >= 4)
+            if (auto elements = arrayLiteral(instr_, ctx_)) return set(js::array(std::move(*elements)));
+        return unresolved(js::array({}));
+    }
+    if (mn_ == "CreateRegExp" && op_.size() >= 3)
+        return set(js::literal("/" + escapeSurrogates(strAt(ctx_, op_[1].u32)) + "/" + strAt(ctx_, op_[2].u32)));
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::properties() const {
+    // An own property store that must not run a setter.
+    if (annot_ && annot_->defineOwn) {
+        NodePtr key;
+        bool enumerable = true;
+        if (mn_ == "PutOwnByVal" || mn_ == "DefineOwnByVal") {
+            key = reg(2);
+            enumerable = op_.size() < 4 || op_[3].u32;
+        } else if (annot_->slotKey) {
+            key = string(*annot_->slotKey);
+        } else if (annot_->slotIndex) {
+            key = number(*annot_->slotIndex);
+        } else if (mn_.find("ByIndex") != std::string::npos) {
+            key = number(op_[2].u32);
+        } else {
+            key = string(op_[mn_.rfind("DefineOwnById", 0) == 0 ? 3 : 2].u32);
+            enumerable = mn_.rfind("PutNewOwnNE", 0) != 0;
+        }
+        auto flag = [](const char* name, bool on) { return js::property(js::name(name), js::literal(on ? "true" : "false")); };
+        return does(js::call(js::name("Object.defineProperty"), js::list(reg(0), std::move(key), js::object(js::list(
+            js::property(js::name("value"), reg(1)), flag("writable", true), flag("enumerable", enumerable),
+            flag("configurable", true))))));
+    }
+    if (mn_ == "PutOwnByIndex" || mn_ == "PutOwnByIndexL" ||
+        mn_ == "DefineOwnByIndex" || mn_ == "DefineOwnByIndexL" ||
+        mn_ == "DefineOwnInDenseArray" || mn_ == "DefineOwnInDenseArrayL") {
+        if (op_.size() >= 3) return put(js::index(reg(0), number(op_[2].u32)), reg(1));
+    }
+
+    // Defines only the accessors that are there: the other one of an existing
+    // pair stays as it is.
+    if (isAccessorDefinition(mn_) && op_.size() >= 5) {
+        std::vector<NodePtr> desc;
+        auto accessor = [&](const char* name, size_t i, std::optional<bool> present) {
+            if (present && !*present) return;
+            if (present) desc.push_back(js::property(js::name(name), reg(i)));
+            else desc.push_back(js::spread(js::raw("(%1 && {" + std::string(name) + ": %1})", js::list(reg(i)))));
+        };
+        accessor("get", 2, annot_ ? annot_->hasGetter : std::nullopt);
+        accessor("set", 3, annot_ ? annot_->hasSetter : std::nullopt);
+        desc.push_back(js::property(js::name("enumerable"), js::literal(op_[4].u32 ? "true" : "false")));
+        desc.push_back(js::property(js::name("configurable"), js::literal("true")));
+        return does(js::call(js::name("Object.defineProperty"), js::list(reg(0), reg(1), js::object(std::move(desc)))));
+    }
+    // Conversion to a string or symbol, done once: the key may be an object.
+    if (mn_ == "ToPropertyKey" && op_.size() >= 2) {
+        NodePtr key = reg(1);
+        if (key->text[0] == '"') return set(std::move(key));
+        return setRaw("Reflect.ownKeys({[%1]: 0})[0]", js::list(std::move(key)));
+    }
+
+    // By string (GetById*/PutById*).
+    if (annot_ && !annot_->globalName.empty()) return set(js::name(annot_->globalName));
+    if (isGetById(mn_) && op_.size() >= 4) return set(js::member(reg(1), strAt(ctx_, op_[3].u32)));
+
+    static const std::unordered_set<std::string> PUT_BY_ID = {
+        "PutById", "PutByIdLong", "TryPutById", "TryPutByIdLong",
+        "PutByIdLoose", "PutByIdStrict", "PutByIdLooseLong", "PutByIdStrictLong",
+        "TryPutByIdLoose", "TryPutByIdStrict", "TryPutByIdLooseLong", "TryPutByIdStrictLong",
+        "DefineOwnById", "DefineOwnByIdLong",
+    };
+    if (op_.size() >= 4 && PUT_BY_ID.count(mn_)) return put(js::member(reg(0), strAt(ctx_, op_[3].u32)), reg(1));
+
+    static const std::unordered_set<std::string> PUT_NEW_OWN_BY_ID = {
+        "PutNewOwnByIdShort", "PutNewOwnById", "PutNewOwnByIdLong",
+        "PutNewOwnNEById", "PutNewOwnNEByIdLong",
+    };
+    if (op_.size() >= 3 && PUT_NEW_OWN_BY_ID.count(mn_)) return put(js::member(reg(0), strAt(ctx_, op_[2].u32)), reg(1));
+
+    if ((mn_ == "PutOwnBySlotIdx" || mn_ == "PutOwnBySlotIdxLong") && annot_ && annot_->slotKey)
+        return put(js::member(reg(0), strAt(ctx_, *annot_->slotKey)), reg(1));
+    if ((mn_ == "PutOwnBySlotIdx" || mn_ == "PutOwnBySlotIdxLong") && annot_ && annot_->slotIndex)
+        return put(js::index(reg(0), number(*annot_->slotIndex)), reg(1));
+
+    if (op_.size() < 3) return std::nullopt;
+    if (mn_ == "DelById" || mn_ == "DelByIdLong")
+        return set(js::unary("delete ", js::member(reg(1), strAt(ctx_, op_[2].u32))));
+
+    // By value (GetByVal/PutByVal).
+    if (mn_ == "GetByVal")   return set(js::index(reg(1), reg(2)));
+    if (mn_ == "GetByIndex") return set(js::index(reg(1), number(op_[2].u32)));
+    if (mn_ == "PutByVal" || mn_ == "PutByValLoose" || mn_ == "PutByValStrict")
+        return put(js::index(reg(0), reg(1)), reg(2));
+    // Unlike PutByVal, these take the value before the key.
+    if (mn_ == "PutOwnByVal" || mn_ == "DefineOwnByVal") return put(js::index(reg(0), reg(2)), reg(1));
+    if (mn_ == "DelByVal") return set(js::unary("delete ", js::index(reg(1), reg(2))));
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::classes() const {
+    if (mn_ == "LoadParentNoTraps" && op_.size() >= 2)
+        return set(js::call(js::name("Object.getPrototypeOf"), js::list(reg(1))));
+    if (mn_ == "GetByIdWithReceiverLong" && op_.size() >= 5)
+        return set(js::call(js::name("Reflect.get"), js::list(reg(1), string(op_[4].u32), reg(3))));
+    if (mn_ == "GetByValWithReceiver" && op_.size() >= 4)
+        return set(js::call(js::name("Reflect.get"), js::list(reg(1), reg(2), reg(3))));
+    if (mn_ == "PutByValWithReceiver" && op_.size() >= 5) {
+        if (!op_[4].u32) return does(js::call(js::name("Reflect.set"), js::list(reg(0), reg(1), reg(2), reg(3))));
+        // The language throws whenever the store fails. The VM doesn't if what refuses
+        // it is a property the receiver already has, or a primitive receiver: it does
+        // if a property can't be added, or if the parent refuses (then so does `{}`).
+        return statements(js::raw(
+            "if (!Reflect.set(%1, %2, %3, %4) && ((Object(%4) === %4 && !Object.prototype.hasOwnProperty.call(%4, %2)) || "
+            "!Reflect.set(%1, %2, %3, {}))) throw new TypeError(\"Cannot assign to read-only property\");",
+            js::list(reg(0), reg(1), reg(2), reg(3))));
+    }
+    if (mn_ == "CreatePrivateName" && op_.size() >= 2) return set(js::function(privateName(strAt(ctx_, op_[1].u32))));
+    if (mn_ == "AddOwnPrivateBySym" && op_.size() >= 3) return does(js::construct(reg(2), js::list(reg(0), reg(1))));
+    if (mn_ == "GetOwnPrivateBySym" && op_.size() >= 4)
+        return set(js::call(js::member(reg(3), "get"), js::list(reg(1))));
+    if (mn_ == "PutOwnPrivateBySym" && op_.size() >= 4)
+        return does(js::call(js::member(reg(3), "set"), js::list(reg(0), reg(1))));
+    if (mn_ == "PrivateIsIn" && op_.size() >= 3)
+        return set(js::call(js::member(reg(1), "has"), js::list(reg(2))));
+    if (mn_ == "CreateThisForSuper" && !op_.empty()) return set(js::undefined());  // super() makes it
+    if (isClassCreation(mn_) && op_.size() > createdFunctionOperand(mn_)) {
+        const uint32_t made = op_[createdFunctionOperand(mn_)].u32;
+        std::string text = ctx_.closureText ? ctx_.closureText(instr_, made) : "";
+        Statements out = set(text.empty() ? js::name(functionRefName(ctx_.functions, made)) : js::function(std::move(text)));
+        // The class goes last in the VM too, when it is the same register.
+        if (op_[0].u32 != op_[1].u32) out.nodes.push_back(store(plain(op_[1].u32), js::member(reg(0), "prototype")));
+        return out;
+    }
+    return std::nullopt;
+}
+
+// `args` starts with `this`. Passing it is implicit when it is undefined or
+// the object the method comes from, else it takes an explicit .call().
+NodePtr Writer::call(NodePtr callee, std::vector<NodePtr> args) const {
+    if (annot_ && (annot_->dropThis || annot_->methodCall)) return js::call(std::move(callee), std::move(args), 1);  // the name already reads base.m
+    if (annot_ && annot_->methodId && !args.empty()) {
+        NodePtr method = js::member(std::move(args[0]), strAt(ctx_, *annot_->methodId));
+        return js::call(std::move(method), std::move(args), 1);
+    }
+    return js::call(js::member(std::move(callee), "call"), std::move(args));
+}
+
+std::optional<Statements> Writer::calls() const {
+    if ((mn_ == "Call1" || mn_ == "Call2" || mn_ == "Call3" || mn_ == "Call4") && op_.size() >= 3) {
+        std::vector<NodePtr> args;
+        for (size_t i = 2; i < op_.size(); i++) args.push_back(reg(i));
+        return set(call(reg(1), std::move(args)));
+    }
+    if (const FrameArgs frame = frameArgs(instr_); frame.used) {
+        const bool known = ctx_.thisReg >= 0 && static_cast<int64_t>(frame.count) <= ctx_.thisReg + 1;
+        std::vector<NodePtr> args;  // `this` first
+        for (uint32_t i = 0; known && i < frame.count; i++) args.push_back(plain(static_cast<uint32_t>(ctx_.thisReg) - i));
+
+        // The callee must stay a valid identifier once comments are stripped:
+        // "= /* comment */(...)" becomes "= (...)", a SyntaxError (seen on ridemovi.hbc).
+        const std::string builtin = mn_.rfind("CallBuiltin", 0) == 0 ? builtinRef(ctx_, op_[1].u32) : "";
+        if (!isRestArgsCopy(instr_, ctx_.format)) {
+            if (builtin == "HermesBuiltin.setFunctionName" && args.size() >= 3) {
+                static const char* const PREFIXES[] = {"", "\"get \" + ", "\"set \" + "};
+                std::string prefix;
+                auto kids = js::list(std::move(args[1]), std::move(args[2]));
+                if (annot_ && annot_->lastArg && *annot_->lastArg < 3) prefix = PREFIXES[*annot_->lastArg];
+                else if (args.size() >= 4) {
+                    prefix = "[\"\", \"get \", \"set \"][%3] + ";
+                    kids.push_back(std::move(args[3]));
+                }
+                return set(js::raw("void Object.defineProperty(%1, \"name\", {value: " + prefix +
+                                   "(typeof %2 !== \"symbol\" ? %2 : %2.description === undefined ? \"\" : "
+                                   "\"[\" + %2.description + \"]\"), configurable: true})", std::move(kids)));
+            }
+            if (auto out = spreadBuiltin(builtin, args)) return out;
+        }
+
+        // The arguments after `this`.
+        auto passed = [&] {
+            std::vector<NodePtr> out;
+            if (!known) out.push_back(js::comment(std::to_string(frame.count) + " arg(s), not resolved"));
+            for (size_t i = 1; i < args.size(); i++) out.push_back(std::move(args[i]));
+            return out;
+        };
+        // The VM's version reads the frame of its caller: out of reach from JS.
+        if (isRestArgsCopy(instr_, ctx_.format)) {
+            if (annot_ && annot_->isRestParam && annot_->lastArg) return set(js::name(paramText(*annot_->lastArg)));
+            auto kids = passed();
+            kids.insert(kids.begin(), js::name("arguments"));
+            return set(js::call(js::name("Array.prototype.slice.call"), std::move(kids)));
+        }
+        if (!builtin.empty()) return set(js::call(js::name(builtin), passed()));
+        if (mn_.rfind("Construct", 0) == 0)
+            return put(annot_ && annot_->newInto ? plain(*annot_->newInto) : reg(0), js::construct(reg(1), passed()));
+        if (mn_ == "CallWithNewTarget" && ctx_.inDerivedConstructor) return set(js::call(js::name("super"), passed()));
+        if (mn_ == "CallWithNewTarget")
+            return set(js::call(js::name("Reflect.construct"), js::list(reg(1), js::array(passed()), reg(2))));
+        NodePtr callee = mn_.rfind("CallDirect", 0) == 0 ? js::name(functionRefName(ctx_.functions, op_[2].u32)) : reg(1);
+        return set(known ? call(std::move(callee), std::move(args)) : js::call(std::move(callee), passed()));
+    }
+    if (mn_ == "GetBuiltinClosure" && op_.size() >= 2) {
+        const std::string name = builtinRef(ctx_, op_[1].u32);
+        return set(name == "HermesBuiltin.spawnAsync" ? js::function(SPAWN_ASYNC) : js::name(name));
+    }
+    if (mn_ == "DirectEval" && op_.size() >= 2) return set(js::call(js::name("eval"), js::list(reg(1))));
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::closures() const {
+    if (isClosureOrGenerator(mn_) && op_.size() >= 3 && ctx_.closureText) {
+        std::string text = ctx_.closureText(instr_, op_[2].u32);
+        // CreateGenerator makes the generator object itself, with this call's
+        // `this` and arguments.
+        const bool makesGenerator = !text.empty() && !isClosureCreation(mn_);
+        const bool isStep = text.rfind("function*", 0) != 0;
+        if (!text.empty()) {
+            NodePtr function = js::function(std::move(text));
+            if (!makesGenerator) return set(std::move(function));
+            // Static Hermes compiles the body to a plain step(action, value).
+            if (isStep)
+                return setRaw("((step) => Object.create({next: (v) => step(0, v), throw: (v) => step(1, v), "
+                              "return: (v) => step(2, v), [Symbol.iterator]() { return this; }}))%1",
+                              js::list(std::move(function)));
+            NodePtr generator = js::call(js::member(std::move(function), "apply"),
+                                         js::list(js::name("this"), js::name("arguments")));
+            if (ctx_.resumedWithFlag && ctx_.resumedWithFlag(op_[2].u32))
+                return set(js::call(js::function(DRIVE_WITH_FLAG), js::list(std::move(generator))));
+            return set(std::move(generator));
+        }
+    }
+    if (isClosureOrGenerator(mn_) && op_.size() >= 3) return set(js::name(functionRefName(ctx_.functions, op_[2].u32)));
+
+    if (mn_ == "CreateThis" && op_.size() >= 2) return set(js::call(js::name("Object.create"), js::list(reg(1))));
+    if (mn_ == "CreateThisForNew" && op_.size() >= 2)
+        return set(js::call(js::name("Object.create"), js::list(js::member(reg(1), "prototype"))));
+    if (mn_ == "SelectObject" && op_.size() >= 3) {
+        if (annot_ && annot_->selectsNew) return op_[0].u32 == op_[2].u32 ? Statements{} : set(reg(2));
+        return set(js::conditional(js::paren(js::binary(reg(2), "instanceof", js::name("Object"))), reg(2), reg(1)));
+    }
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::iteration() const {
+    // for-in, when the loop itself could not be rebuilt (see Structurer::findForIn).
+    if (mn_ == "GetPNameList" && op_.size() >= 4)
+        return statements(store(reg(0), js::conditional(js::binary(reg(1), "==", js::literal("null")), js::undefined(), js::array({}))),
+                          js::raw("for (%1 in %2) %3.push(%1);", js::list(plain(op_[2].u32), reg(1), reg(0))));
+    if (mn_ == "GetNextPName" && op_.size() >= 5)
+        return statements(js::raw("do { %1 = %2?.shift(); } while (%1 !== undefined && !(%1 in Object(%3)));",
+                                  js::list(reg(0), reg(1), reg(2))));
+    // The iterator protocol, spelled out where no for-of was found (see
+    // Structurer::findForOf), e.g. in array destructuring. `undefined` in the
+    // iterator register means "done", as in the VM. The register that holds the
+    // source is left alone: the VM caches `next` in it.
+    if (mn_ == "IteratorBegin" && op_.size() >= 2)
+        return set(js::call(js::index(reg(1), js::name("Symbol.iterator")), {}));
+    if (mn_ == "IteratorNext" && op_.size() >= 3)
+        return statements(store(reg(0), js::call(js::member(reg(1), "next"), {})),
+                          js::node(js::Kind::If, "", js::list(js::member(reg(0), "done"),
+                                                              store(reg(0), js::assign(reg(1), js::undefined())),
+                                                              store(reg(0), js::member(reg(0), "value")))));
+    if (mn_ == "IteratorClose" && op_.size() >= 2)
+        return statements(js::raw(op_[1].u32 ? "try { %1?.return?.(); } catch (ignored) {}" : "%1?.return?.();",
+                                  js::list(reg(0))));
+    return std::nullopt;
+}
+
+std::optional<Statements> Writer::variables() const {
+    if (mn_ == "GetGlobalObject") return set(js::name("globalThis"));
+    if (mn_ == "GetNewTarget")    return set(js::name("new.target"));
+
+    // Slots of the function's own environment (ctx.ownEnvReg) are named via
+    // scope_variables(); any other environment (an outer function's, from
+    // GetEnvironment) falls back to envSlot_N, see decompiler.h.
+    auto variable = [&](uint32_t envReg, uint32_t slot) {
+        if (annot_ && !annot_->slotName.empty()) return annot_->slotName;
+        if (static_cast<int64_t>(envReg) == ctx_.ownEnvReg &&
+            slot < ctx_.envSlotNames.size() && isValidIdentifier(ctx_.envSlotNames[slot]))
+            return ctx_.envSlotNames[slot];
+        return "envSlot_" + std::to_string(slot);
+    };
+    if (isEnvStore(mn_) && op_.size() >= 3) return put(js::name(variable(op_[0].u32, op_[1].u32)), reg(2));
+    if (isEnvLoad(mn_) && op_.size() >= 3) {
+        const std::string slot = variable(op_[1].u32, op_[2].u32);
+        if (!annot_ || annot_->loadValue.empty()) return set(js::name(slot));
+        Statements out = set(js::name(annot_->loadValue));
+        out.comment = "  // " + slot;
+        return out;
+    }
+
+    if (mn_ == "DeclareGlobalVar" && op_.size() >= 1)
+        return statements(js::node(js::Kind::Var, strAt(ctx_, op_[0].u32)));
+    if (mn_.rfind("ReifyArguments", 0) == 0 && !op_.empty()) return set(js::name("arguments"));
+    if (mn_ == "GetArgumentsLength" && op_.size() >= 2) return set(js::member(js::name("arguments"), "length"));
+    if ((mn_ == "GetArgumentsPropByVal" || mn_ == "GetArgumentsPropByValLoose" ||
+         mn_ == "GetArgumentsPropByValStrict") && op_.size() >= 3)
+        return set(js::index(js::name("arguments"), reg(1)));
+    return std::nullopt;
+}
+
+// Unmapped mnemonic: a raw comment, never a crash.
+NodePtr Writer::unknown() const {
+    std::string text = mn_;
+    for (const auto& o : op_) {
+        text += " ";
+        switch (o.type) {
+            case Operand::Type::StringID: text += jsStringLiteral(strAt(ctx_, o.u32)); break;
+            case Operand::Type::Double:   text += formatDouble(o.f64); break;
+            case Operand::Type::Imm32:    text += std::to_string(o.i32); break;
+            case Operand::Type::Reg8:
+            case Operand::Type::Reg32:    text += regName(ctx_, o.u32); break;
+            default:                      text += std::to_string(o.u32);
+        }
+    }
+    return js::comment(std::move(text));
+}
+
+Statements Writer::write() {
+    // VM bookkeeping with no JS equivalent.
     static const std::unordered_set<std::string> SUPPRESSED = {
         "CreateEnvironment", "GetEnvironment", "GetParentEnvironment",
         "CreateInnerEnvironment", "CreateFunctionEnvironment", "CreateTopLevelEnvironment",
@@ -433,433 +867,90 @@ static std::string emitExpressionImpl(const Instruction& instr, const DecompileC
         "StartGenerator", "CompleteGenerator", "ResumeGenerator",
         "SaveGenerator", "SaveGeneratorLong",
     };
-    if (annot && !annot->newScope.empty()) return annot->newScope;
-    if (SUPPRESSED.count(mn) || (annot && annot->drop)) return "";
+    if (annot_ && !annot_->newScope.empty()) return statements(js::raw(annot_->newScope));
+    if (SUPPRESSED.count(mn_) || (annot_ && annot_->drop)) return {};
 
-    auto paramText = [&](uint32_t jsIndex) {
-        return ctx.paramNames && jsIndex < ctx.paramNames->size() ? (*ctx.paramNames)[jsIndex]
-                                                                  : "param_" + std::to_string(jsIndex);
-    };
     // Nothing to emit when the register is itself named after the parameter
     // (see buildRegNames); otherwise it is a real copy.
-    if (const auto index = loadedParam(instr)) {
+    if (const auto index = loadedParam(instr_)) {
         const std::string source = *index > 0 ? paramText(*index - 1) : "this";
-        const std::string dest = regName(ctx, op[0].u32);
-        return dest == source ? "" : dest + " = " + source + ";";
+        NodePtr dest = plain(op_[0].u32);
+        return dest->text == source ? Statements{} : put(std::move(dest), js::name(source));
     }
 
-    // ---- Binary arithmetic: dest = left <op> right ----
-    static const std::unordered_map<std::string, std::string> BIN_ARITH = {
-        {"Add", "+"}, {"AddN", "+"}, {"AddS", "+"}, {"Sub", "-"}, {"SubN", "-"},
-        {"Mul", "*"}, {"MulN", "*"}, {"Div", "/"}, {"DivN", "/"}, {"Mod", "%"},
-        {"BitAnd", "&"}, {"BitOr", "|"}, {"BitXor", "^"},
-        {"LShift", "<<"}, {"RShift", ">>"}, {"URshift", ">>>"},
+    if (auto out = operators())  return std::move(*out);
+    if (auto out = constants())  return std::move(*out);
+    if (auto out = literals())   return std::move(*out);
+    if (auto out = properties()) return std::move(*out);
+    if (auto out = classes())    return std::move(*out);
+    if (auto out = calls())      return std::move(*out);
+    if (auto out = closures())   return std::move(*out);
+    if (auto out = iteration())  return std::move(*out);
+    if (auto out = variables())  return std::move(*out);
+
+    if (mn_ == "Ret" && op_.size() >= 1)   return statements(js::node(js::Kind::Return, "", js::list(reg(0))));
+    if (mn_ == "Throw" && op_.size() >= 1) return statements(js::throwStatement(reg(0)));
+    if (mn_ == "Unreachable")              return statements(error("Error", "unreachable"));
+    return statements(unknown());
+}
+
+} // namespace
+
+Statements emitInstruction(const Instruction& instr, const DecompileContext& ctx) {
+    Statements out = Writer(instr, ctx).write();
+    if (out.nodes.empty() || !ctx.annots) return out;
+    auto it = ctx.annots->find(instr.offset);
+    if (it != ctx.annots->end() && !it->second.comment.empty()) out.comment += "  // " + it->second.comment;
+    return out;
+}
+
+std::string print(const Statements& statements) {
+    std::string out;
+    for (const auto& s : statements.nodes) out += (out.empty() ? "" : " ") + js::print(*s);
+    return out + statements.comment;
+}
+
+NodePtr condition(const Instruction& instr, const DecompileContext& ctx) {
+    const auto& op = instr.operands;
+    const std::string& mn = instr.mnemonic;
+    auto reg = [&](size_t i) { return js::reg(op[i].u32, regName(ctx, op[i].u32)); };
+    auto unknown = [&] { return js::raw("/* " + mn + " */true"); };
+
+    if (op.size() < 2) return unknown();
+
+    if (mn.rfind("JmpTrue", 0) == 0)      return reg(1);
+    if (mn.rfind("JmpFalse", 0) == 0)     return js::negate(reg(1));
+    if (mn.rfind("JmpUndefined", 0) == 0) return js::binary(reg(1), "===", js::undefined());
+
+    if (op.size() < 3) return unknown();
+
+    if (mn.rfind("JmpBuiltinIs", 0) == 0)
+        return js::binary(reg(2), mn.rfind("JmpBuiltinIsNot", 0) == 0 ? "!==" : "===", js::name(builtinRef(ctx, op[1].u32)));
+
+    if (mn == "JmpTypeOfIs") return js::typeIs(reg(1), op[2].u32);
+
+    // The "Long" variants (Addr32 target) have the same semantics.
+    std::string base = mn;
+    if (base.size() > 4 && base.compare(base.size() - 4, 4, "Long") == 0)
+        base = base.substr(0, base.size() - 4);
+
+    // {symbol, negated}: "Not<cmp>" mnemonics negate the base comparison.
+    static const std::unordered_map<std::string, std::pair<const char*, bool>> J_CMP = {
+        {"JLess", {"<", false}},          {"JLessN", {"<", false}},
+        {"JNotLess", {"<", true}},        {"JNotLessN", {"<", true}},
+        {"JLessEqual", {"<=", false}},    {"JLessEqualN", {"<=", false}},
+        {"JNotLessEqual", {"<=", true}},  {"JNotLessEqualN", {"<=", true}},
+        {"JGreater", {">", false}},       {"JGreaterN", {">", false}},
+        {"JNotGreater", {">", true}},     {"JNotGreaterN", {">", true}},
+        {"JGreaterEqual", {">=", false}}, {"JGreaterEqualN", {">=", false}},
+        {"JNotGreaterEqual", {">=", true}}, {"JNotGreaterEqualN", {">=", true}},
+        {"JEqual", {"==", false}},        {"JNotEqual", {"==", true}},
+        {"JStrictEqual", {"===", false}}, {"JStrictNotEqual", {"===", true}},
     };
-    {
-        auto it = BIN_ARITH.find(mn);
-        if (it != BIN_ARITH.end() && op.size() >= 3)
-            return reg(0) + " = " + reg(1) + " " + it->second + " " + reg(2) + ";";
-    }
-
-    // ---- Comparisons: dest = left <op> right ----
-    static const std::unordered_map<std::string, std::string> COMPARE = {
-        {"Eq", "=="}, {"StrictEq", "==="}, {"Neq", "!="}, {"StrictNeq", "!=="},
-        {"Less", "<"}, {"LessEq", "<="}, {"Greater", ">"}, {"GreaterEq", ">="},
-    };
-    {
-        auto it = COMPARE.find(mn);
-        if (it != COMPARE.end() && op.size() >= 3)
-            return reg(0) + " = " + reg(1) + " " + it->second + " " + reg(2) + ";";
-    }
-    if (mn == "InstanceOf" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + " instanceof " + reg(2) + ";";
-    if (mn == "IsIn" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + " in " + reg(2) + ";";
-
-    if (mn == "TypeOfIs" && op.size() >= 3)
-        return reg(0) + " = " + typeOfIsText(reg(1), op[2].u32) + ";";
-
-    // ---- Unary: dest = <op> src ----
-    if (mn == "Negate" && op.size() >= 2) return reg(0) + " = -" + reg(1) + ";";
-    if (mn == "Not" && op.size() >= 2)    return reg(0) + " = !" + reg(1) + ";";
-    if (mn == "BitNot" && op.size() >= 2) return reg(0) + " = ~" + reg(1) + ";";
-    if (mn == "TypeOf" && op.size() >= 2) return reg(0) + " = typeof " + reg(1) + ";";
-    // Not `x + 1`: Inc converts to a number first ("1" becomes 2).
-    if ((mn == "Inc" || mn == "Dec") && op.size() >= 2) {
-        const std::string step = reg(0) + (mn == "Inc" ? "++;" : "--;");
-        return op[0].u32 == op[1].u32 ? step : reg(0) + " = " + reg(1) + "; " + step;
-    }
-    if ((mn == "ToNumber" || mn == "ToNumeric") && op.size() >= 2)
-        return reg(0) + " = +" + reg(1) + ";";
-    if (mn == "ToInt32" && op.size() >= 2) return reg(0) + " = " + reg(1) + " | 0;";
-    if (mn == "CoerceThisNS" && op.size() >= 2) return reg(0) + " = " + reg(1) + ";";
-    if (mn == "AddEmptyString" && op.size() >= 2) return reg(0) + " = \"\" + " + reg(1) + ";";
-    // A variable whose declaration hasn't run yet, or `this` before super(), holds a
-    // value of the VM that no JS value is equal to.
-    static const std::string EMPTY = "Symbol.for(\"uninitialized\")";
-    if (mn == "ThrowIfThisInitialized" && !op.empty())
-        return (annot && annot->isEmpty ? "" : "if (" + reg(0) + " !== " + EMPTY + ") ") +
-               "throw new ReferenceError(\"Cannot call super constructor twice\");";
-    if ((mn == "ThrowIfEmpty" || mn == "ThrowIfUndefined") && op.size() >= 2) {
-        const std::string copy = op[0].u32 == op[1].u32 ? "" : reg(0) + " = " + reg(1) + ";";
-        if (annot && annot->isEmpty == false) return copy;
-        const std::string fail = "throw new ReferenceError(\"accessing an uninitialized variable\");";
-        if (annot && annot->isEmpty == true) return fail;
-        return "if (" + reg(1) + " === " + (mn == "ThrowIfEmpty" ? EMPTY : "undefined") + ") " + fail +
-               (copy.empty() ? "" : " " + copy);
-    }
-
-    // ---- Mov ----
-    if (isMove(mn) && op.size() >= 2)
-        return reg(0) + " = " + reg(1) + ";";
-
-    // ---- Constants ----
-    if (mn == "LoadConstUInt8" && op.size() >= 2) return reg(0) + " = " + std::to_string(op[1].u32) + ";";
-    if (mn == "LoadConstInt" && op.size() >= 2)    return reg(0) + " = " + std::to_string(op[1].i32) + ";";
-    if (mn == "LoadConstDouble" && op.size() >= 2) return reg(0) + " = " + formatDouble(op[1].f64) + ";";
-    if (mn == "LoadConstString" || mn == "LoadConstStringLongIndex") {
-        if (op.size() >= 2) return reg(0) + " = " + jsStringLiteral(strAt(ctx, op[1].u32)) + ";";
-    }
-    if (mn == "LoadConstBigInt" || mn == "LoadConstBigIntLongIndex") {
-        const uint32_t id = op.size() >= 2 ? op[1].u32 : 0;
-        if (id < ctx.bigints.size() && ctx.bigints[id].ok)
-            return reg(0) + " = " + ctx.bigints[id].decimal + "n;";
-        // An id outside the table or an unreadable entry: keep a visible placeholder.
-        return reg(0) + " = 0n; /* BigInt table #" + std::to_string(id) + ", not resolved */";
-    }
-    if (mn == "LoadConstEmpty")     return reg(0) + " = " + EMPTY + ";";
-    if (mn == "LoadConstUndefined") return reg(0) + " = undefined;";
-    if (mn == "LoadConstNull")      return reg(0) + " = null;";
-    if (mn == "LoadConstTrue")      return reg(0) + " = true;";
-    if (mn == "LoadConstFalse")     return reg(0) + " = false;";
-    if (mn == "LoadConstZero")      return reg(0) + " = 0;";
-
-    // ---- Objects / arrays ----
-    if (mn == "NewObject") return reg(0) + " = {};";
-    // Like the opcode, `__proto__:` ignores a parent that is neither an object nor
-    // null, where Object.create would throw.
-    if (mn == "NewObjectWithParent" && annot && annot->isThis) return reg(0) + " = this;";
-    if (mn == "NewObjectWithParent" && op.size() >= 2) return reg(0) + " = {__proto__: " + reg(1) + "};";
-    if (mn == "NewObjectWithBufferAndParent" && op.size() >= 2) {
-        const std::string proto = reg(0) + " = {__proto__: " + reg(1);
-        if (annot && annot->literal) {
-            const LiteralRef& l = *annot->literal;
-            const std::string lit = renderObjectLiteral(l.keys, l.values, l.count, ctx);
-            if (lit.size() > 2) return proto + ", " + lit.substr(1) + ";";
-        }
-        return proto + "}; /* buffer literal, content not resolved */";
-    }
-    if (mn == "NewObjectWithBuffer" || mn == "NewObjectWithBufferLong") {
-        if (annot && annot->literal) {
-            const LiteralRef& l = *annot->literal;
-            const std::string lit = renderObjectLiteral(l.keys, l.values, l.count, ctx);
-            if (!lit.empty()) return reg(0) + " = " + lit + ";";
-        } else if (op.size() >= 5) {
-            std::string lit = renderObjectLiteral(op[3].u32, op[4].u32, op[2].u32, ctx);
-            if (!lit.empty()) return reg(0) + " = " + lit + ";";
-        }
-        return reg(0) + " = {}; /* buffer literal, content not resolved */";
-    }
-    if (mn == "NewArray") return reg(0) + " = [];";
-    if (mn == "NewArrayWithBuffer" || mn == "NewArrayWithBufferLong") {
-        if (op.size() >= 4) {
-            std::string lit = renderArrayLiteral(op[3].u32, op[2].u32, ctx);
-            if (!lit.empty()) return reg(0) + " = " + lit + ";";
-        }
-        return reg(0) + " = []; /* buffer literal, content not resolved */";
-    }
-    // An own property store that must not run a setter.
-    if (annot && annot->defineOwn) {
-        std::string key;
-        bool enumerable = true;
-        if (mn == "PutOwnByVal" || mn == "DefineOwnByVal") {
-            key = reg(2);
-            enumerable = op.size() < 4 || op[3].u32;
-        } else if (annot->slotKey) {
-            key = jsStringLiteral(strAt(ctx, *annot->slotKey));
-        } else if (annot->slotIndex) {
-            key = std::to_string(*annot->slotIndex);
-        } else if (mn.find("ByIndex") != std::string::npos) {
-            key = std::to_string(op[2].u32);
-        } else {
-            key = jsStringLiteral(strAt(ctx, op[mn.rfind("DefineOwnById", 0) == 0 ? 3 : 2].u32));
-            enumerable = mn.rfind("PutNewOwnNE", 0) != 0;
-        }
-        return "Object.defineProperty(" + reg(0) + ", " + key + ", {value: " + reg(1) +
-               ", writable: true, enumerable: " + (enumerable ? "true" : "false") + ", configurable: true});";
-    }
-    if (mn == "PutOwnByIndex" || mn == "PutOwnByIndexL" ||
-        mn == "DefineOwnByIndex" || mn == "DefineOwnByIndexL" ||
-        mn == "DefineOwnInDenseArray" || mn == "DefineOwnInDenseArrayL") {
-        if (op.size() >= 3) return reg(0) + "[" + std::to_string(op[2].u32) + "] = " + reg(1) + ";";
-    }
-
-    // ---- Accessors ----
-    // Defines only the accessors that are there: the other one of an existing
-    // pair stays as it is.
-    if (isAccessorDefinition(mn) && op.size() >= 5) {
-        std::string desc;
-        auto accessor = [&](const char* name, size_t i, std::optional<bool> present) {
-            if (present && !*present) return;
-            const std::string field = std::string(name) + ": " + reg(i);
-            desc += present ? field + ", " : "...(" + reg(i) + " && {" + field + "}), ";
-        };
-        accessor("get", 2, annot ? annot->hasGetter : std::nullopt);
-        accessor("set", 3, annot ? annot->hasSetter : std::nullopt);
-        return "Object.defineProperty(" + reg(0) + ", " + reg(1) + ", {" + desc +
-               "enumerable: " + (op[4].u32 ? "true" : "false") + ", configurable: true});";
-    }
-    // Conversion to a string or symbol, done once: the key may be an object.
-    if (mn == "ToPropertyKey" && op.size() >= 2) {
-        const std::string key = reg(1);
-        return reg(0) + " = " + (key[0] == '"' ? key : "Reflect.ownKeys({[" + key + "]: 0})[0]") + ";";
-    }
-
-    // ---- Property access by string (GetById*/PutById*) ----
-    if (annot && !annot->globalName.empty()) return reg(0) + " = " + annot->globalName + ";";
-    if (isGetById(mn) && op.size() >= 4)
-        return reg(0) + " = " + propAccess(reg(1), strAt(ctx, op[3].u32)) + ";";
-
-    static const std::unordered_set<std::string> PUT_BY_ID = {
-        "PutById", "PutByIdLong", "TryPutById", "TryPutByIdLong",
-        "PutByIdLoose", "PutByIdStrict", "PutByIdLooseLong", "PutByIdStrictLong",
-        "TryPutByIdLoose", "TryPutByIdStrict", "TryPutByIdLooseLong", "TryPutByIdStrictLong",
-        "DefineOwnById", "DefineOwnByIdLong",
-    };
-    if (PUT_BY_ID.count(mn) && op.size() >= 4)
-        return propAccess(reg(0), strAt(ctx, op[3].u32)) + " = " + reg(1) + ";";
-
-    static const std::unordered_set<std::string> PUT_NEW_OWN_BY_ID = {
-        "PutNewOwnByIdShort", "PutNewOwnById", "PutNewOwnByIdLong",
-        "PutNewOwnNEById", "PutNewOwnNEByIdLong",
-    };
-    if (PUT_NEW_OWN_BY_ID.count(mn) && op.size() >= 3)
-        return propAccess(reg(0), strAt(ctx, op[2].u32)) + " = " + reg(1) + ";";
-
-    if ((mn == "DelById" || mn == "DelByIdLong") && op.size() >= 3)
-        return reg(0) + " = delete " + propAccess(reg(1), strAt(ctx, op[2].u32)) + ";";
-
-    // ---- Property access by value (GetByVal/PutByVal) ----
-    if (mn == "GetByVal" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + "[" + reg(2) + "];";
-    if (mn == "GetByIndex" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + "[" + std::to_string(op[2].u32) + "];";
-    if ((mn == "PutByVal" || mn == "PutByValLoose" || mn == "PutByValStrict") && op.size() >= 3)
-        return reg(0) + "[" + reg(1) + "] = " + reg(2) + ";";
-    // Unlike PutByVal, these take the value before the key.
-    if ((mn == "PutOwnByVal" || mn == "DefineOwnByVal") && op.size() >= 3)
-        return reg(0) + "[" + reg(2) + "] = " + reg(1) + ";";
-    if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && annot && annot->slotKey)
-        return propAccess(reg(0), strAt(ctx, *annot->slotKey)) + " = " + reg(1) + ";";
-    if ((mn == "PutOwnBySlotIdx" || mn == "PutOwnBySlotIdxLong") && annot && annot->slotIndex)
-        return reg(0) + "[" + std::to_string(*annot->slotIndex) + "] = " + reg(1) + ";";
-    if (mn == "DelByVal" && op.size() >= 3)
-        return reg(0) + " = delete " + reg(1) + "[" + reg(2) + "];";
-
-    // ---- Classes ----
-    if (mn == "LoadParentNoTraps" && op.size() >= 2)
-        return reg(0) + " = Object.getPrototypeOf(" + reg(1) + ");";
-    if (mn == "GetByIdWithReceiverLong" && op.size() >= 5)
-        return reg(0) + " = Reflect.get(" + reg(1) + ", " + jsStringLiteral(strAt(ctx, op[4].u32)) + ", " + reg(3) + ");";
-    if (mn == "GetByValWithReceiver" && op.size() >= 4)
-        return reg(0) + " = Reflect.get(" + reg(1) + ", " + reg(2) + ", " + reg(3) + ");";
-    if (mn == "PutByValWithReceiver" && op.size() >= 5) {
-        auto set = [&](const std::string& receiver) {
-            return "Reflect.set(" + reg(0) + ", " + reg(1) + ", " + reg(2) + ", " + receiver + ")";
-        };
-        if (!op[4].u32) return set(reg(3)) + ";";
-        // The language throws whenever the store fails. The VM doesn't if what refuses
-        // it is a property the receiver already has, or a primitive receiver: it does
-        // if a property can't be added, or if the parent refuses (then so does `{}`).
-        return "if (!" + set(reg(3)) + " && ((Object(" + reg(3) + ") === " + reg(3) +
-               " && !Object.prototype.hasOwnProperty.call(" + reg(3) + ", " + reg(1) + ")) || !" + set("{}") +
-               ")) throw new TypeError(\"Cannot assign to read-only property\");";
-    }
-    if (mn == "CreatePrivateName" && op.size() >= 2)
-        return reg(0) + " = " + privateName(strAt(ctx, op[1].u32)) + ";";
-    if (mn == "AddOwnPrivateBySym" && op.size() >= 3)
-        return "new " + reg(2) + "(" + reg(0) + ", " + reg(1) + ");";
-    if (mn == "GetOwnPrivateBySym" && op.size() >= 4)
-        return reg(0) + " = " + reg(3) + ".get(" + reg(1) + ");";
-    if (mn == "PutOwnPrivateBySym" && op.size() >= 4)
-        return reg(3) + ".set(" + reg(0) + ", " + reg(1) + ");";
-    if (mn == "PrivateIsIn" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + ".has(" + reg(2) + ");";
-    if (mn == "CreateThisForSuper" && !op.empty()) return reg(0) + " = undefined;";  // super() makes it
-    if (isClassCreation(mn) && op.size() > createdFunctionOperand(mn)) {
-        const uint32_t made = op[createdFunctionOperand(mn)].u32;
-        const std::string text = ctx.closureText ? ctx.closureText(instr, made) : "";
-        // The class goes last in the VM too, when it is the same register.
-        return reg(0) + " = " + (text.empty() ? functionRefName(ctx.functions, made) : text) + ";" +
-               (op[0].u32 == op[1].u32 ? "" : " " + regName(ctx, op[1].u32) + " = " + reg(0) + ".prototype;");
-    }
-
-    // ---- Calls ----
-    // `args` starts with `this`. Passing it is implicit when it is undefined or
-    // the object the method comes from, else it takes an explicit .call().
-    auto call = [&](const std::string& callee, const std::vector<std::string>& args) {
-        std::string target = callee;
-        size_t first = 1;
-        if (annot && (annot->dropThis || annot->methodCall)) {}  // the name already reads base.m
-        else if (annot && annot->methodId && !args.empty())
-            target = propAccess(args[0], strAt(ctx, *annot->methodId));
-        else { target += ".call"; first = 0; }
-        std::string list;
-        for (size_t i = first; i < args.size(); i++) list += (i > first ? ", " : "") + args[i];
-        return target + "(" + list + ")";
-    };
-    if ((mn == "Call1" || mn == "Call2" || mn == "Call3" || mn == "Call4") && op.size() >= 3) {
-        std::vector<std::string> args;
-        for (size_t i = 2; i < op.size(); i++) args.push_back(reg(i));
-        return reg(0) + " = " + call(reg(1), args) + ";";
-    }
-    if (const FrameArgs frame = frameArgs(instr); frame.used) {
-        const bool known = ctx.thisReg >= 0 && static_cast<int64_t>(frame.count) <= ctx.thisReg + 1;
-        std::vector<std::string> args;  // `this` first
-        for (uint32_t i = 0; known && i < frame.count; i++)
-            args.push_back(regName(ctx, static_cast<uint32_t>(ctx.thisReg) - i));
-        std::string list = known ? "" : "/* " + std::to_string(frame.count) + " arg(s), not resolved */";
-        for (size_t i = 1; i < args.size(); i++) list += (i > 1 ? ", " : "") + args[i];
-
-        // The callee must stay a valid identifier once comments are stripped:
-        // "= /* comment */(...)" becomes "= (...)", a SyntaxError (seen on ridemovi.hbc).
-        const std::string builtin = mn.rfind("CallBuiltin", 0) == 0 ? builtinRef(ctx, op[1].u32) : "";
-        // The VM's version reads the frame of its caller: out of reach from JS.
-        if (isRestArgsCopy(instr, ctx.format)) {
-            if (annot && annot->isRestParam && annot->lastArg)
-                return reg(0) + " = " + paramText(*annot->lastArg) + ";";
-            return reg(0) + " = Array.prototype.slice.call(arguments, " + list + ");";
-        }
-        if (builtin == "HermesBuiltin.setFunctionName" && args.size() >= 3) {
-            static const char* const PREFIXES[] = {"", "\"get \" + ", "\"set \" + "};
-            const std::string& key = args[2];
-            std::string prefix;
-            if (annot && annot->lastArg && *annot->lastArg < 3) prefix = PREFIXES[*annot->lastArg];
-            else if (args.size() >= 4) prefix = "[\"\", \"get \", \"set \"][" + args[3] + "] + ";
-            return reg(0) + " = void Object.defineProperty(" + args[1] + ", \"name\", {value: " + prefix +
-                   "(typeof " + key + " !== \"symbol\" ? " + key + " : " + key +
-                   ".description === undefined ? \"\" : \"[\" + " + key + ".description + \"]\"), configurable: true});";
-        }
-        if (const std::string text = spreadBuiltinText(instr, builtin, args, annot, ctx); !text.empty())
-            return text;
-        if (!builtin.empty())
-            return reg(0) + " = " + builtin + "(" + list + ");";
-        if (mn.rfind("Construct", 0) == 0)
-            return (annot && annot->newInto ? regName(ctx, *annot->newInto) : reg(0)) +
-                   " = new " + reg(1) + "(" + list + ");";
-        if (mn == "CallWithNewTarget" && ctx.inDerivedConstructor) return reg(0) + " = super(" + list + ");";
-        if (mn == "CallWithNewTarget")
-            return reg(0) + " = Reflect.construct(" + reg(1) + ", [" + list + "], " + reg(2) + ");";
-        const std::string callee = mn.rfind("CallDirect", 0) == 0 ? functionRefName(ctx.functions, op[2].u32) : reg(1);
-        return reg(0) + " = " + (known ? call(callee, args) : callee + "(" + list + ")") + ";";
-    }
-    if (mn == "GetBuiltinClosure" && op.size() >= 2) {
-        const std::string name = builtinRef(ctx, op[1].u32);
-        return reg(0) + " = " + (name == "HermesBuiltin.spawnAsync" ? SPAWN_ASYNC : name) + ";";
-    }
-
-    // ---- Closures ----
-    if (isClosureOrGenerator(mn) && op.size() >= 3 && ctx.closureText) {
-        const std::string text = ctx.closureText(instr, op[2].u32);
-        // CreateGenerator makes the generator object itself, with this call's
-        // `this` and arguments.
-        const bool makesGenerator = !text.empty() && !isClosureCreation(mn);
-        // Static Hermes compiles the body to a plain step(action, value).
-        if (makesGenerator && text.rfind("function*", 0) != 0)
-            return reg(0) + " = ((step) => Object.create({next: (v) => step(0, v), throw: (v) => step(1, v), "
-                   "return: (v) => step(2, v), [Symbol.iterator]() { return this; }}))(" + text + ");";
-        if (makesGenerator && ctx.resumedWithFlag && ctx.resumedWithFlag(op[2].u32))
-            return reg(0) + " = " + DRIVE_WITH_FLAG + "((" + text + ").apply(this, arguments));";
-        if (makesGenerator) return reg(0) + " = (" + text + ").apply(this, arguments);";
-        if (!text.empty()) return reg(0) + " = " + text + ";";
-    }
-    if (isClosureOrGenerator(mn) && op.size() >= 3)
-        return reg(0) + " = " + functionRefName(ctx.functions, op[2].u32) + ";";
-
-    if (mn == "CreateThis" && op.size() >= 2)
-        return reg(0) + " = Object.create(" + reg(1) + ");";
-    if (mn == "CreateThisForNew" && op.size() >= 2)
-        return reg(0) + " = Object.create(" + reg(1) + ".prototype);";
-    if (mn == "SelectObject" && op.size() >= 3 && annot && annot->selectsNew)
-        return op[0].u32 == op[2].u32 ? "" : reg(0) + " = " + reg(2) + ";";
-    // for-in, when the loop itself could not be rebuilt (see Structurer::findForIn).
-    if (mn == "GetPNameList" && op.size() >= 4)
-        return reg(0) + " = " + reg(1) + " == null ? undefined : []; for (" + regName(ctx, op[2].u32) +
-               " in " + reg(1) + ") " + reg(0) + ".push(" + regName(ctx, op[2].u32) + ");";
-    if (mn == "GetNextPName" && op.size() >= 5)
-        return "do { " + reg(0) + " = " + reg(1) + "?.shift(); } while (" + reg(0) + " !== undefined && !(" +
-               reg(0) + " in Object(" + reg(2) + ")));";
-    // The iterator protocol, spelled out where no for-of was found (see
-    // Structurer::findForOf), e.g. in array destructuring. `undefined` in the
-    // iterator register means "done", as in the VM. The register that holds the
-    // source is left alone: the VM caches `next` in it.
-    if (mn == "IteratorBegin" && op.size() >= 2)
-        return reg(0) + " = " + reg(1) + "[Symbol.iterator]();";
-    if (mn == "IteratorNext" && op.size() >= 3)
-        return reg(0) + " = " + reg(1) + ".next(); if (" + reg(0) + ".done) " + reg(0) + " = " + reg(1) +
-               " = undefined; else " + reg(0) + " = " + reg(0) + ".value;";
-    if (mn == "IteratorClose" && op.size() >= 2) {
-        const std::string close = reg(0) + "?.return?.();";
-        return op[1].u32 ? "try { " + close + " } catch (ignored) {}" : close;
-    }
-    if (mn == "SelectObject" && op.size() >= 3)
-        return reg(0) + " = (" + reg(2) + " instanceof Object) ? " + reg(2) + " : " + reg(1) + ";";
-    if (mn == "GetGlobalObject") return reg(0) + " = globalThis;";
-    if (mn == "GetNewTarget")    return reg(0) + " = new.target;";
-
-    // ---- Environment (closure-captured variables) ----
-    // Slots of the function's own environment (ctx.ownEnvReg) are named via
-    // scope_variables(); any other environment (an outer function's, from
-    // GetEnvironment) falls back to envSlot_N, see decompiler.h.
-    auto envSlotName = [&](uint32_t envReg, uint32_t slot) {
-        if (annot && !annot->slotName.empty()) return annot->slotName;
-        if (static_cast<int64_t>(envReg) == ctx.ownEnvReg &&
-            slot < ctx.envSlotNames.size() && isValidIdentifier(ctx.envSlotNames[slot]))
-            return ctx.envSlotNames[slot];
-        return "envSlot_" + std::to_string(slot);
-    };
-    if (isEnvStore(mn) && op.size() >= 3)
-        return envSlotName(op[0].u32, op[1].u32) + " = " + reg(2) + ";";
-    if (isEnvLoad(mn) && op.size() >= 3) {
-        if (annot && !annot->loadValue.empty())
-            return reg(0) + " = " + annot->loadValue + ";  // " + envSlotName(op[1].u32, op[2].u32);
-        return reg(0) + " = " + envSlotName(op[1].u32, op[2].u32) + ";";
-    }
-
-    // ---- Miscellaneous ----
-    if (mn == "DeclareGlobalVar" && op.size() >= 1)
-        return "var " + strAt(ctx, op[0].u32) + ";";
-    if (mn.rfind("ReifyArguments", 0) == 0 && !op.empty()) return reg(0) + " = arguments;";
-    if (mn == "GetArgumentsLength" && op.size() >= 2)
-        return reg(0) + " = arguments.length;";
-    if ((mn == "GetArgumentsPropByVal" || mn == "GetArgumentsPropByValLoose" ||
-         mn == "GetArgumentsPropByValStrict") && op.size() >= 3)
-        return reg(0) + " = arguments[" + reg(1) + "];";
-    if (mn == "DirectEval" && op.size() >= 2)
-        return reg(0) + " = eval(" + reg(1) + ");";
-    if (mn == "CreateRegExp" && op.size() >= 3)
-        return reg(0) + " = /" + escapeSurrogates(strAt(ctx, op[1].u32)) + "/" + strAt(ctx, op[2].u32) + ";";
-
-    // ---- "Leaf" control flow (Ret/Throw - Jmp* is handled by structureCFG) ----
-    if (mn == "Ret" && op.size() >= 1)   return "return " + reg(0) + ";";
-    if (mn == "Throw" && op.size() >= 1) return "throw " + reg(0) + ";";
-    if (mn == "Unreachable")             return "throw new Error(\"unreachable\");";
-
-    // ---- Fallback: unmapped mnemonic - raw comment, never a crash ----
-    std::string raw = "/* " + mn;
-    for (const auto& o : op) {
-        raw += " ";
-        switch (o.type) {
-            case Operand::Type::StringID: raw += jsStringLiteral(strAt(ctx, o.u32)); break;
-            case Operand::Type::Double:   raw += formatDouble(o.f64); break;
-            case Operand::Type::Imm32:    raw += std::to_string(o.i32); break;
-            case Operand::Type::Reg8:
-            case Operand::Type::Reg32:    raw += regName(ctx, o.u32); break;
-            default:                      raw += std::to_string(o.u32);
-        }
-    }
-    raw += " */";
-    return raw;
+    auto it = J_CMP.find(base);
+    if (it == J_CMP.end()) return unknown();
+    NodePtr comparison = js::binary(reg(1), it->second.first, reg(2));
+    return it->second.second ? js::negate(std::move(comparison)) : std::move(comparison);
 }
 
 } // namespace hbc

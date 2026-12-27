@@ -1,0 +1,138 @@
+// Private header: the JavaScript that the decompiler writes, as a tree.
+//
+// The nodes are made from the bytecode, so a register that is read or written is a
+// node of its own (Kind::Reg): what a piece of code uses can be found without
+// parsing any text.
+#pragma once
+
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace hbc::js {
+
+enum class Kind : uint8_t {
+    // Expressions. `text` and `kids` hold:
+    Reg,          // register `number`; text: how it is written (r1, param_0, module_2.App)
+    Name,         // text: a variable, or a path that has no side effects (Reflect.apply)
+    Literal,      // text: a constant, or a regular expression
+    Function,     // text: the source of a function or class expression
+    Member,       // object; text: the property, any string
+    Index,        // object, key
+    Call,         // callee, arguments...
+    New,          // callee, arguments...
+    Unary,        // operand; text: the operator, before it
+    Postfix,      // operand; text: the operator, after it
+    Binary,       // left, right; text: the operator
+    TypeIs,       // operand; `number`: mask of TypeOfIs, see typeIsText()
+    Conditional,  // test, then, else
+    Assign,       // target, value
+    Array,        // elements...
+    Object,       // Property or Spread...
+    Property,     // key, value; text: "[" if the key is computed
+    Spread,       // operand
+    Paren,        // operand: parentheses kept where the printer would not need them
+    Raw,          // text: code with %1..%9 where the kids go, for what has no kind
+    // Statements. Raw is also one, printed without a semicolon.
+    Expression,   // the expression
+    Return,       // value
+    Throw,        // value
+    If,           // test, then, and optionally else: one statement each
+    Var,          // text: the name
+    Comment,      // text: without its delimiters
+};
+
+struct Node;
+using NodePtr = std::unique_ptr<Node>;
+
+struct Node {
+    Kind                 kind;
+    uint32_t             number = 0;
+    std::string          text;
+    std::vector<NodePtr> kids;
+};
+
+inline NodePtr node(Kind kind, std::string text = {}, std::vector<NodePtr> kids = {}, uint32_t number = 0) {
+    return std::make_unique<Node>(Node{kind, number, std::move(text), std::move(kids)});
+}
+
+// A vector of nodes: an initializer_list can't be moved from.
+template <typename... Nodes>
+std::vector<NodePtr> list(Nodes&&... nodes) {
+    std::vector<NodePtr> out;
+    out.reserve(sizeof...(nodes));
+    (out.push_back(std::forward<Nodes>(nodes)), ...);
+    return out;
+}
+
+inline NodePtr reg(uint32_t index, std::string shown) { return node(Kind::Reg, std::move(shown), {}, index); }
+inline NodePtr name(std::string text) { return node(Kind::Name, std::move(text)); }
+inline NodePtr literal(std::string text) { return node(Kind::Literal, std::move(text)); }
+inline NodePtr function(std::string text) { return node(Kind::Function, std::move(text)); }
+inline NodePtr undefined() { return literal("undefined"); }
+
+inline NodePtr member(NodePtr object, std::string property) {
+    return node(Kind::Member, std::move(property), list(std::move(object)));
+}
+inline NodePtr index(NodePtr object, NodePtr key) {
+    return node(Kind::Index, {}, list(std::move(object), std::move(key)));
+}
+// `args` without the first `skip`.
+inline NodePtr call(NodePtr callee, std::vector<NodePtr> args, size_t skip = 0, Kind kind = Kind::Call) {
+    std::vector<NodePtr> kids;
+    kids.reserve(args.size() + 1);
+    kids.push_back(std::move(callee));
+    for (size_t i = skip; i < args.size(); i++) kids.push_back(std::move(args[i]));
+    return node(kind, {}, std::move(kids));
+}
+inline NodePtr construct(NodePtr callee, std::vector<NodePtr> args, size_t skip = 0) {
+    return call(std::move(callee), std::move(args), skip, Kind::New);
+}
+inline NodePtr unary(std::string op, NodePtr operand) {
+    return node(Kind::Unary, std::move(op), list(std::move(operand)));
+}
+inline NodePtr postfix(NodePtr operand, std::string op) {
+    return node(Kind::Postfix, std::move(op), list(std::move(operand)));
+}
+inline NodePtr binary(NodePtr left, std::string op, NodePtr right) {
+    return node(Kind::Binary, std::move(op), list(std::move(left), std::move(right)));
+}
+inline NodePtr typeIs(NodePtr operand, uint32_t mask) {
+    return node(Kind::TypeIs, {}, list(std::move(operand)), mask);
+}
+inline NodePtr conditional(NodePtr test, NodePtr then, NodePtr otherwise) {
+    return node(Kind::Conditional, {}, list(std::move(test), std::move(then), std::move(otherwise)));
+}
+inline NodePtr assign(NodePtr target, NodePtr value) {
+    return node(Kind::Assign, {}, list(std::move(target), std::move(value)));
+}
+inline NodePtr array(std::vector<NodePtr> elements) { return node(Kind::Array, {}, std::move(elements)); }
+inline NodePtr object(std::vector<NodePtr> properties) { return node(Kind::Object, {}, std::move(properties)); }
+inline NodePtr property(NodePtr key, NodePtr value, bool computed = false) {
+    return node(Kind::Property, computed ? "[" : "", list(std::move(key), std::move(value)));
+}
+inline NodePtr spread(NodePtr operand) { return node(Kind::Spread, {}, list(std::move(operand))); }
+inline NodePtr paren(NodePtr operand) { return node(Kind::Paren, {}, list(std::move(operand))); }
+inline NodePtr raw(std::string code, std::vector<NodePtr> kids = {}) {
+    return node(Kind::Raw, std::move(code), std::move(kids));
+}
+
+inline NodePtr expression(NodePtr e) { return node(Kind::Expression, {}, list(std::move(e))); }
+inline NodePtr comment(std::string text) { return node(Kind::Comment, std::move(text)); }
+inline NodePtr throwStatement(NodePtr value) { return node(Kind::Throw, {}, list(std::move(value))); }
+
+NodePtr clone(const Node& n);
+
+// `!(c)`, or c for a `c` that is already `!(...)`.
+NodePtr negate(NodePtr c);
+
+// The code of an expression or a statement, on one line.
+std::string print(const Node& n);
+
+// Test of a TypeOfIs / JmpTypeOfIs mask (TypeOfIsTypes in the Hermes source).
+std::string typeIsText(const std::string& value, uint32_t mask);
+
+} // namespace hbc::js

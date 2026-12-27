@@ -27,6 +27,7 @@ add_executable(hermit_tests
     unit/environments/test_environments.cpp
     unit/values/test_values.cpp
     unit/identifiers/test_identifiers.cpp
+    unit/decompiler/test_ast.cpp
     unit/decompiler/test_decompiler.cpp
     unit/patcher/test_encoder.cpp
     unit/patcher/test_module.cpp
