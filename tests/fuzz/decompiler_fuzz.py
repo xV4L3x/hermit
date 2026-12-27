@@ -137,6 +137,7 @@ function tag(s) {
   tag.seen[s[0]] = s;
   return [s.join('|'), s.raw.join('|'), again].concat([].slice.call(arguments, 1)).join();
 }
+var named = {tick: 1, shape: 2, same: 3, JSON: 4, String: 5, named: 6, drive: 7, tick_2: 8};
 function constructs(f) { try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
 // What an async function does goes on after the program ends: its log is compared
 // once more when nothing is left to run.
@@ -164,6 +165,9 @@ function results(f) {
   }).join(' ; ');
 }
 """
+
+
+NAMED = ["tick", "shape", "same", "JSON", "String", "named", "drive", "tick_2"]  # properties of `named`
 
 
 class Generator:
@@ -253,6 +257,8 @@ class Generator:
             return f"{self.target(names)} = {self.suspend(names)};"
         if rnd.random() < .06:
             return self.read_then_change(names, i)
+        if rnd.random() < .06:
+            return self.same_name(i)
         if depth < 3 and rnd.random() < .08:
             return self.loop_scope(names, depth, i)
         if depth < 3 and rnd.random() < .05:
@@ -298,6 +304,13 @@ class Generator:
         if k < .96:
             return f"o2[{self.expr(names)}] = {self.expr(names)};"
         return "log.push(J(this === undefined), J(o.m(1)));"
+
+    def same_name(self, i):
+        """Properties called like a global: the clean view names the variables after them."""
+        first, second = self.rnd.choices(NAMED, k=2)
+        look = self.rnd.choice(["typeof {0}", "(() => typeof {0})()", "(() => {{ var z = named.{0}; return J([z, typeof {1}, z]); }})()"])
+        return (f"var m{i} = named.{first}, n{i} = named.{second}; tick(); "
+                f"log.push(m{i}, n{i}, {look.format(first, second)}, m{i}, n{i}, typeof {second});")
 
     def loop_scope(self, names, depth, i):
         """Functions made in a loop that keep variables of their own turn."""

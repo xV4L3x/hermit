@@ -133,8 +133,8 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
      (done);
   3. shapes: `else if`, object literals, short `switch`, `[a, b] = o`, `f(...a)` (done);
   4. names and declarations: `const status = order.status` instead of `r2`. A variable
-     for each use of a register, `const` and `let` (done); names from the context, a map
-     from lines to offsets.
+     for each use of a register, `const` and `let`, names from the context (done); a map from
+     lines to offsets and registers.
 
   An expression is moved only when the order of getters, calls and exceptions
   provably stays the same (`tests/fuzz` checks it). The register-level view stays

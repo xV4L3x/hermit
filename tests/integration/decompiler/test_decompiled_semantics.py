@@ -1217,6 +1217,13 @@ CLEAN_SAMPLES = {
         " if (a === 0) { out.push('A'); } else if (a === 1) { out.push('B'); if (i === 3) break; } else if (a === null) { out.push('C'); }"
         " else if (a === undefined) out.push('U'); else if (a === NaN) out.push('N'); else if (a === 'x') return out; else out.push('D'); }"
         " return out; }", ["0", "1", "2", "null", "", "NaN", "'x'", "-0"]),
+    "names": (
+        "function f(o) { var log = [], next = o.next, map = new Map(o.pairs), keys = Object.keys(o); log.push(typeof next, map.size, keys.length, next, keys);"
+        " var tick = o.tick; log.push(String(tick), tick, typeof print, typeof JSON); var JSON_ = o.JSON, print_ = o.print; log.push(JSON_, print_, JSON.stringify([JSON_, print_]));"
+        " var inner = function (q) { var next = q.next, size = q.size; log.push(next, size, map.size, keys[0], String(size), typeof size_2, typeof length); return next; };"
+        " var size = o.size, length = o.length; log.push(size, length, size, inner({next: 7, size: 8}), size, length); try { o.fail(); } catch (e) { var error = o.error; log.push(error, String(e.name), error); }"
+        " for (var key in o) { var key2 = o[key]; log.push(key, typeof key2, key); } return log; }",
+        ["{next: 1, tick: 2, JSON: 3, print: 4, size: 5, length: 6, error: 7, pairs: [[1, 2]]}", "{pairs: [], size: [1], length: 'l'}"]),
     "register_reuse": (
         "function f(n, a, b) { var log = [], g = (x) => { log.push(x); return x + 1; }, h = (x) => { if (x === n) throw x; return g(x); }, last;"
         " var x = g(1); log.push(x, x); x = g(a); log.push(x, x); if (a > 3) { a = g(3); log.push(a); } b = b || g(4); log.push(a, b);"

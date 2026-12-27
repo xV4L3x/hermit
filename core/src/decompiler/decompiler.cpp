@@ -6,6 +6,7 @@
 #include "decompiler/expression.h"
 #include "decompiler/local_facts.h"
 #include "decompiler/loop_scopes.h"
+#include "decompiler/names.h"
 #include "decompiler/step_generator.h"
 #include "cfg/cfg.h"
 #include "analysis/dataflow.h"
@@ -235,6 +236,7 @@ struct NestedScopes {
     std::vector<std::pair<EnvKey, std::optional<EnvKey>>> standsFor;  // see enterCopy
     std::set<uint32_t> resumedWithFlag;  // generators written that way, see structureCFG
     std::set<EnvKey> declaredInLoop;     // see declareInLoop()
+    std::vector<NameSet> mentioned;      // for each active function, by the ones inside it
     std::set<EnvKey> unread;             // state of generators that keep it in registers now
 
 private:
@@ -922,12 +924,20 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
         !cfgData.blocks[cfgData.entryId].instructions.empty() &&
         cfgData.blocks[cfgData.entryId].instructions[0].mnemonic == "StartGenerator";
 
-    if (nest) nest->active.push_back(functionIndex);
+    if (nest) {
+        nest->active.push_back(functionIndex);
+        nest->mentioned.emplace_back();
+    }
     bool resumedWithFlag = false;
     Lines code =
         structureCFG(cfgData, handlers, srcLocs, ctx,
                      {isGenerator, lowered && lowered->async, lowered && lowered->setupYield}, &resumedWithFlag);
-    if (nest) nest->active.pop_back();
+    NameSet taken;  // the names in the functions inside this one, and then in this one
+    if (nest) {
+        nest->active.pop_back();
+        taken = std::move(nest->mentioned.back());
+        nest->mentioned.pop_back();
+    }
     bool sharedScope = false;
     std::string lastScopes;  // see declareInLoop
     for (uint32_t offset : loopScopes) {
@@ -944,10 +954,23 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
     if (lowered && resumedWithFlag) return nullptr;
     if (nest && resumedWithFlag) nest->resumedWithFlag.insert(functionIndex);
     std::string registers;  // to declare here
-    if (clean && !isUnstructured(code, false))
-        cleanUp(code, {regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor});
-    else if (clean)
-        registers = registersIn(code);
+    if (nest) {
+        declared = nest->declaredBy(functionIndex) + lastScopes;
+        if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
+    }
+    if (clean) {
+        const CleanupFacts facts{regNames, paramNames, fi.isStrictMode, ctx.inDerivedConstructor};
+        taken.addFrom(declared);
+        for (const auto& name : paramNames) taken.add(name);
+        taken.add(shown.name);  // else the function could not have it, see functionExpression()
+        if (!isUnstructured(code, false)) {
+            cleanUp(code, facts, taken);
+        } else {
+            registers = registersIn(code);
+            taken.addFrom(code, facts);
+        }
+        if (isInner) nest->mentioned.back().add(taken);
+    }
 
     const std::string keyword = lowered && lowered->async ? "async function" : isGenerator ? "function*" : "function";
     const auto [params, simpleParams] =
@@ -966,8 +989,6 @@ NodePtr decompileFunction(const HBCFile& self, uint32_t functionIndex, NestedSco
             if (simpleParams) body.push_back(js::line(js::expression(js::literal("\"use strict\""))));
             else strictAround = true;
         }
-        declared = nest->declaredBy(functionIndex) + lastScopes;
-        if (declared.rfind(", ", 0) == 0) declared.erase(0, 2);
         if (!clean) registers = mentionedRegisters(instrs, regNames, thisReg);
         if (!registers.empty()) body.push_back(js::line(js::node(js::Kind::Var, registers)));
         if (sharedScope)

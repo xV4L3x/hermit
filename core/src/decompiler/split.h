@@ -21,8 +21,4 @@ struct SplitRegisters {
 // in common with the others. A parameter keeps its name only for what the caller passed.
 SplitRegisters splitRegisters(js::Lines& code, const CleanupFacts& facts);
 
-// Writes the final names, r5 and then r5_2, r5_3... for the variables that come from r5, in
-// the order they appear in.
-void nameRegisters(js::Lines& code, const CleanupFacts& facts, const SplitRegisters& registers);
-
 } // namespace hbc

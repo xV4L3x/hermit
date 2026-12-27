@@ -8,6 +8,8 @@
 
 namespace hbc {
 
+class NameSet;
+
 // What cleanUp() has to know about the function.
 struct CleanupFacts {
     const std::vector<std::string>& regNames;    // see DecompileContext
@@ -24,8 +26,10 @@ struct CleanupFacts {
 // joins expressions and improves
 // the shapes (see joinExpressions() and improveShapes()). Functions inside this one are left alone: their
 // registers are other variables. The code must not be isUnstructured().
-// Last, it declares the registers, see declareRegisters().
-void cleanUp(js::Lines& code, const CleanupFacts& facts);
+// Last, it declares the registers and names them, see declareRegisters() and nameRegisters().
+// `taken`: names that its variables can't have, for what the functions inside mention, and for
+// what is declared elsewhere; adds the ones that the code mentions.
+void cleanUp(js::Lines& code, const CleanupFacts& facts, NameSet& taken);
 
 // `r0, r1, ...`: the registers that `code` mentions, without the functions inside it.
 std::string registersIn(const js::Lines& code);

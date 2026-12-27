@@ -28,6 +28,7 @@ add_library(hbc STATIC
     src/decompiler/declare.cpp
     src/decompiler/destructuring.cpp
     src/decompiler/join.cpp
+    src/decompiler/names.cpp
     src/decompiler/split.cpp
     src/decompiler/shapes.cpp
     src/decompiler/decompiler.cpp

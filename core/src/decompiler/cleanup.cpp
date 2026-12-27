@@ -6,6 +6,7 @@
 #include "decompiler/expression.h"
 #include "decompiler/join.h"
 #include "decompiler/shapes.h"
+#include "decompiler/names.h"
 #include "decompiler/split.h"
 #include "decompiler/variables.h"
 
@@ -626,7 +627,7 @@ void collectRegisters(const Node& n, std::set<uint32_t>& out) {
 
 } // namespace
 
-void cleanUp(Lines& code, const CleanupFacts& facts) {
+void cleanUp(Lines& code, const CleanupFacts& facts, NameSet& taken) {
     const bool usesArguments = !facts.isStrict && std::any_of(code.begin(), code.end(), [](const NodePtr& n) {
         return Variables::mentionsArguments(*n);
     });
@@ -635,7 +636,7 @@ void cleanUp(Lines& code, const CleanupFacts& facts) {
     const CleanupFacts split{registers.names, facts.paramNames, facts.isStrict, facts.derivedConstructor, usesArguments};
     Cleanup(split).run(code);
     declareRegisters(code, split);
-    nameRegisters(code, split, registers);
+    nameRegisters(code, split, registers, taken);
 }
 
 std::string registersIn(const Lines& code) {

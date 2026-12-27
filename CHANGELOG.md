@@ -11,7 +11,8 @@ The release workflow publishes the section of the version being released.
   step), and assignments that nothing in the function reads are left out. Calls, getters
   and exceptions stay in the same order. A register that Hermes uses for
   different things becomes a variable for each (`r5`, `r5_2`), declared with `const` or
-  `let` where it is first needed. It also writes `else if`, `switch`, object and
+  `let` where it is first needed, and named after its value when that says what it is:
+  `const queue = param_0.queue`. It also writes `else if`, `switch`, object and
   array literals, `[a, b] = o` and `f(...a, ...b)`, which the default output spells out. The default output,
   one line per instruction, is the same as before.
 - HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable

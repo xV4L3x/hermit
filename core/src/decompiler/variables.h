@@ -50,6 +50,20 @@ void forEachWord(const std::string& text, Use use) {
     }
 }
 
+// Replaces the words of a comment that `rename` has something for.
+template <typename Rename>
+void renameInComment(std::string& text, Rename rename) {
+    std::string out;
+    for (size_t i = 0; i <= text.size();) {
+        const size_t end = std::min(text.find(' ', i), text.size());
+        const std::string word = text.substr(i, end - i);
+        if (i) out += ' ';
+        out += rename(word);
+        i = end + 1;
+    }
+    text = std::move(out);
+}
+
 // Registers, parameters, `this` and `globalThis`, each with a number: a register its index.
 // Registers and names with the same text are the same variable.
 class Variables {

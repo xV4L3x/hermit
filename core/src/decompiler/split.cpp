@@ -26,20 +26,6 @@ using js::Node;
 
 constexpr uint32_t NONE = Variables::NONE;
 
-// Replaces the words of a comment that `rename` has something for.
-template <typename Rename>
-void renameInComment(std::string& text, Rename rename) {
-    std::string out;
-    for (size_t i = 0; i <= text.size();) {
-        const size_t end = std::min(text.find(' ', i), text.size());
-        const std::string word = text.substr(i, end - i);
-        if (i) out += ' ';
-        out += rename(word);
-        i = end + 1;
-    }
-    text = std::move(out);
-}
-
 class Splitter : private Walk<Splitter> {
     friend class Walk<Splitter>;
 
@@ -343,37 +329,5 @@ private:
 } // namespace
 
 SplitRegisters splitRegisters(Lines& code, const CleanupFacts& facts) { return Splitter(facts).run(code); }
-
-void nameRegisters(Lines& code, const CleanupFacts& facts, const SplitRegisters& registers) {
-    const Variables variables(facts);
-    std::vector<std::string> names(registers.names.size());  // the ones seen
-    std::vector<uint32_t> last(registers.names.size());
-    auto nameOf = [&](uint32_t v) -> const std::string& {
-        if (!names[v].empty()) return names[v];
-        const uint32_t r = registers.from[v];
-        names[v] = "r" + std::to_string(r);
-        if (++last[r] > 1) names[v] += "_" + std::to_string(last[r]);
-        return names[v];
-    };
-    auto visit = [&](auto&& self, Node& n) -> void {
-        if (n.kind == Kind::Function) return;
-        if (n.kind == Kind::Reg) {
-            if (const uint32_t v = variables.of(n); variables.isNumbered(v)) n.text = nameOf(v);
-        } else if (n.kind == Kind::Comment) {
-            renameInComment(n.text, [&](const std::string& word) {
-                const uint32_t v = variables.named(word);
-                return variables.isNumbered(v) ? nameOf(v) : word;
-            });
-        }
-        if (n.kind == Kind::Try) {
-            self(self, *n.kids[0]);
-            if (const uint32_t v = variables.named(n.text); variables.isNumbered(v)) n.text = nameOf(v);
-            self(self, *n.kids[1]);
-            return;
-        }
-        for (auto& k : n.kids) self(self, *k);
-    };
-    for (auto& n : code) visit(visit, *n);
-}
 
 } // namespace hbc

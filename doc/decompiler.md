@@ -55,6 +55,14 @@ clean view makes a variable of each: `r5`, then `r5_2`, `r5_3`, so the name stil
 which register to look for when patching. Two assignments stay one variable if some
 read can get either of them. `param_0` is only what the caller passed.
 
+A variable whose value says what it is takes the name from there: `queue` for
+`param_0.queue`, `user` for `getUser()`, `map` for `new Map()`, `error` for what a `catch`
+gets, `key` in a `for-in`. If it is assigned more than once, all the assignments have to agree,
+except for constants, new objects and `x = x + 1`. A second one is `queue_2`. A name is not
+used if it is a parameter or a captured variable, or if the function or the ones inside it
+mention something called that. The others keep the name of the register, and so does what comes from
+minified properties of one letter.
+
 It declares them too, nested or not: `const` for what is assigned once, `let` for the
 rest, in the smallest block that has all the uses and at the first assignment if that is
 a statement of the block. A variable that may keep its value from one turn of a
@@ -226,7 +234,8 @@ the functions that Babel makes of a class, and that is what hermit shows.
    language, and a value moves only if it can change places with all that is in between. `decompiler/destructuring.cpp` does not look for the shape of the code: it
    runs it on symbols, once for each number of items, and compares what happens with what
    the language says. `decompiler/shapes.cpp` does the rest, and `decompiler/declare.cpp`
-   finds where to declare each variable. It and the step that splits the registers go
+   finds where to declare each variable, and
+   `decompiler/names.cpp` names them. The first and the step that splits the registers go
    through the code with the same visitor (`decompiler/walk.h`).
 
 Differences between versions belong in the `FormatVersion` modules or in the

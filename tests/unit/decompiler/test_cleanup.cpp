@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "decompiler/cleanup.h"
 #include "decompiler/expression.h"
+#include "decompiler/names.h"
 
 #include <regex>
 
@@ -18,12 +19,13 @@ NodePtr use(NodePtr value) { return line(expression(call(name("f"), list(std::mo
 NodePtr ret(NodePtr value) { return line(node(Kind::Return, "", list(std::move(value)))); }
 
 std::string cleanDeclared(Lines code, bool strict = true, bool derived = false) {
-    cleanUp(code, {NAMES, PARAMS, strict, derived});
+    NameSet taken;
+    cleanUp(code, {NAMES, PARAMS, strict, derived}, taken);
     return printLines(code, 0);
 }
 // Without the declarations, which have a test of their own.
 std::string clean(Lines code, bool strict = true, bool derived = false) {
-    static const std::regex ALONE(" *let r[^=\\n]*;\\n"), WITH_VALUE("(const|let) (?=[r\\[])");
+    static const std::regex ALONE(" *let [^=\\n]*;\\n"), WITH_VALUE("(const|let) ");
     return std::regex_replace(std::regex_replace(cleanDeclared(std::move(code), strict, derived), ALONE, ""), WITH_VALUE, "");
 }
 
@@ -82,7 +84,8 @@ TEST_CASE("clean view: code with registers in its text", "[decompiler]") {
     // The registers of another function.
     auto inner = node(Kind::Function, "function() {", list(block(list(ret(r(0))))));
     auto code = list(set(0, literal("5")), ret(std::move(inner)));
-    cleanUp(code, {NAMES, PARAMS, true, false});
+    NameSet taken;
+    cleanUp(code, {NAMES, PARAMS, true, false}, taken);
     CHECK(registersIn(code).empty());
     CHECK(printLines(code, 0) == "return function() {\n  return r0;\n};\n");
 }
@@ -136,7 +139,7 @@ TEST_CASE("clean view: exceptions", "[decompiler]") {
           "try {\n  try {\n    f(r1);\n  } catch (e) {\n    r0 = g();\n    f(r2);\n    g();\n  }\n} catch (e) {\n  f(r0);\n}\n");
     // The parameter of the `catch` hides the register.
     CHECK(clean(list(set(0, r(1)), node(Kind::Try, "r0", list(block(list(use(r(2)))), block(list(use(r(0)))))))) ==
-          "try {\n  f(r2);\n} catch (r0) {\n  f(r0);\n}\n");
+          "try {\n  f(r2);\n} catch (error) {\n  f(error);\n}\n");
     auto caught = node(Kind::Name, "caught", {}, CAUGHT);
     CHECK(clean(list(node(Kind::Try, "caught", list(block(list(use(r(2)))), block(list(set(0, std::move(caught)))))))) ==
           "try {\n  f(r2);\n} catch (caught) {\n}\n");
@@ -183,7 +186,7 @@ TEST_CASE("clean view: values go into other blocks", "[decompiler]") {
               block(list(use(r(0)), set(0, g()), use(r(0)))), block(list(ret(binary(r(0), "+", r(2)))))))  )) ==
           "r0 = 1;\ntry {\n  f(1);\n  r0 = g();\n  f(r0);\n} catch (e) {\n  return r0 + 2;\n}\n");
     CHECK(clean(list(set(0, literal("1")), node(Kind::Try, "r0", list(block(list(use(r(0)))), block(list(use(r(0)))))))) ==
-          "try {\n  f(1);\n} catch (r0) {\n  f(r0);\n}\n");
+          "try {\n  f(1);\n} catch (error) {\n  f(error);\n}\n");
 
     // A case can be reached from the one above.
     auto oneCase = [](const char* value, Lines body) { return node(Kind::Case, "", list(literal(value), block(std::move(body)))); };
@@ -441,7 +444,7 @@ TEST_CASE("clean view: spread", "[decompiler]") {
     auto same = set(0, one());
     same->kids.push_back(expression(assign(r(4), from(literal("1")))));
     CHECK(clean(list(set(1, call(name("g"), {})), std::move(same), ret(array(list(r(0), r(4), r(4)))))) ==
-          "r0 = [1, ...g()]; r4 = r0.length;\nreturn [r0, r4, r4];\n");
+          "r0 = [1, ...g()]; length = r0.length;\nreturn [r0, length, length];\n");
     // Not at the end of the array.
     CHECK(clean(list(set(0, one()), set(2, from(literal("0"))), ret(r(0)))).find("reduce") != std::string::npos);
     CHECK(clean(list(set(0, array(list(spread(r(4))))), set(2, from(literal("1"))), ret(r(0)))).find("reduce") != std::string::npos);
@@ -483,7 +486,7 @@ TEST_CASE("clean view: a variable for each use of a register", "[decompiler]") {
     // The parameter of a `catch` is a variable of its own.
     auto caught = node(Kind::Try, "r0", list(block(list(set(0, get("a")), twice(0))), block(list(use(r(0))))));
     CHECK(clean(list(std::move(caught))) ==
-          "try {\n  r0 = a();\n  f([r0, r0]);\n} catch (r0_2) {\n  f(r0_2);\n}\n");
+          "try {\n  r0 = a();\n  f([r0, r0]);\n} catch (error) {\n  f(error);\n}\n");
     // What the caller passed, unless something else gets there.
     CHECK(clean(list(use(r(3)), set(3, get("a")), twice(3))) == "f(param_0);\nr3 = a();\nf([r3, r3]);\n");
     auto byDefault = node(Kind::If, "", list(r(1), block(list(set(3, get("a"))))));
@@ -535,7 +538,47 @@ TEST_CASE("clean view: declarations", "[decompiler]") {
 
     // The parameter of a `catch` is declared by it.
     CHECK(cleanDeclared(list(node(Kind::Try, "r0", list(block(list(use(literal("1")))), block(list(twice(0))))))) ==
-          "try {\n  f(1);\n} catch (r0) {\n  f([r0, r0]);\n}\n");
+          "try {\n  f(1);\n} catch (error) {\n  f([error, error]);\n}\n");
     auto both = line(expression(assign(array(list(r(0), r(2))), get("a"))));
     CHECK(cleanDeclared(list(std::move(both), twice(0), twice(2))) == "const [r0, r2] = a();\nf([r0, r0]);\nf([r2, r2]);\n");
+}
+
+TEST_CASE("clean view: names from the values", "[decompiler]") {
+    auto named = [](NodePtr value, std::vector<const char*> others = {}) {
+        NameSet taken;
+        for (const char* n : others) taken.add(n);
+        auto code = list(set(0, std::move(value)), use(array(list(r(0), r(0)))));
+        cleanUp(code, {NAMES, PARAMS, true, false}, taken);
+        const std::string text = printLines(code, 0);
+        return text.substr(6, text.find(" =") - 6);  // after "const "
+    };
+    auto of = [](const char* property) { return member(r(3), property); };
+    CHECK(named(of("queue")) == "queue");
+    CHECK(named(of("__owner")) == "owner");
+    CHECK(named(call(of("getUser"), {})) == "user");
+    CHECK(named(call(of("isOpen"), {})) == "isOpen");
+    CHECK(named(call(of("getURL"), {})) == "url");
+    CHECK(named(construct(name("Map"), {})) == "map");
+    CHECK(named(construct(name("XMLHttpRequest"), {})) == "xmlHttpRequest");
+    CHECK(named(unary("await ", call(of("fetchItems"), {}))) == "items");
+    CHECK(named(binary(of("list"), "||", array({}))) == "list");
+    // Nothing says what it is, or the name can't be a variable or looks like another one.
+    for (const char* bad : {"default", "a", "a-b", "r5", "param_1", "f1_slot2", "arguments", "undefined", "module_7"}) CHECK(named(of(bad)) == "r0");
+    CHECK(named(call(of("push"), {})) == "r0");
+    CHECK(named(call(of("getter"), {})) == "r0");
+    CHECK(named(call(of("useState"), {})) == "r0");
+    CHECK(named(member(name("globalThis"), "Object")) == "r0");
+    // A name with a meaning here.
+    CHECK(named(of("queue"), {"queue"}) == "queue_2");
+    CHECK(named(of("queue"), {"queue", "queue_2"}) == "queue_3");
+    CHECK(clean(list(set(0, of("print")), use(array(list(r(0), r(0), name("print")))))) == "print_2 = param_0.print;\nf([print_2, print_2, print]);\n");
+    CHECK(clean(list(set(0, of("f")), use(array(list(r(0), r(0)))))).rfind("r0 =", 0) == 0);
+    CHECK(clean(list(set(0, of("x1")), use(array(list(r(0), r(0), object(list(property(name("x1"), literal("1"))))))))).rfind("x1 =", 0) == 0);
+
+    auto when = [&](NodePtr value) { return node(Kind::If, "", list(name("param_1"), block(list(set(0, std::move(value)))))); };
+    auto twice = [] { return use(array(list(r(0), r(0)))); };
+    CHECK(clean(list(set(0, of("size")), when(literal("0")), twice())).rfind("size =", 0) == 0);
+    CHECK(clean(list(set(0, of("size")), when(of("width")), twice())).rfind("r0 =", 0) == 0);
+    CHECK(clean(list(set(0, of("size")), twice(), set(0, member(r(1), "size")), twice())) ==
+          "size = param_0.size;\nf([size, size]);\nsize_2 = r1.size;\nf([size_2, size_2]);\n");
 }
