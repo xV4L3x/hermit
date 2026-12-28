@@ -2,7 +2,7 @@
 
 The release workflow publishes the section of the version being released.
 
-## Unreleased
+## 0.6.0
 
 ### Decompiler
 
