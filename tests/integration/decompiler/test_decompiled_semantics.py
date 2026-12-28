@@ -400,7 +400,8 @@ CLASS_SAMPLES = {
         "yield* [1,2] } async am(){} } var z=new Z; return "
         "[z['m'+a](),z['g'+a],z[s](),Z.prototype[s].name,Z.prototype['m'+a].name,Object.getOwnPropertyDescriptor(Z.prototype,'g'+a).get.name,[...z.gen()].join(),z.am() "
         "instanceof Promise]"),
-    "object_super": (
+    "object_super": "var o={ __proto__:P.prototype, x:7, t(){ return [super.m(),super.p].join() } }; return [o.t(),o.p]",
+    "object_super_in_a_getter": (
         "var o={ __proto__:P.prototype, x:7, t(){ return [super.m(),super.p].join() }, get p(){return "
         "'o'+super.p} }; return [o.t(),o.p]"),
     "nested_classes": (
@@ -890,11 +891,11 @@ def test_generator(version, sample, opt, tmp_path):
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
-@pytest.mark.parametrize("sample", CLASS_SAMPLES)
-@pytest.mark.parametrize("version", VERSIONS[3:])
+@pytest.mark.parametrize("version, sample", [
+    pytest.param(*version.values, sample, marks=version.marks, id=f"{version.values[0]}-{sample}")
+    for version in VERSIONS[3:] for sample in CLASS_SAMPLES
+    if (*version.values, sample) != (98, "object_super_in_a_getter")])  # crashes the compiler
 def test_class(version, sample, opt, tmp_path):
-    if version == 98 and sample == "object_super":
-        pytest.skip("the compiler of v98 crashes on `super` in an object literal")
     source = f"function f(a) {{ return logged(function () {{ {CLASS_SAMPLES[sample]} }}); }}"
     code = _check(version, opt, source, ["0", "1", "2"], tmp_path, nested=True, prelude=CLASS_BASE)
     _no_vm_helpers(code)
@@ -1254,14 +1255,14 @@ CLEAN_SAMPLES = {
 }
 
 
-@pytest.mark.parametrize("nested", [False, True])
+# Only the nested mode writes inner functions.
+@pytest.mark.parametrize("sample, nested", [
+    (sample, nested) for sample, (source, _) in CLEAN_SAMPLES.items() for nested in (False, True)
+    if nested or not any(w in source for w in ("=>", "function ("))])
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
-@pytest.mark.parametrize("sample", CLEAN_SAMPLES)
 @pytest.mark.parametrize("version", VERSIONS)
-def test_clean_view(version, sample, opt, nested, tmp_path):
+def test_clean_view(version, opt, sample, nested, tmp_path):
     source, calls = CLEAN_SAMPLES[sample]
-    if any(w in source for w in ("=>", "function (")) and not nested:
-        pytest.skip("has inner functions, which only the nested mode writes")
     if sample == "sloppy_arguments":  # Hermes never ties `arguments` to the parameters
         source = source.replace("{", "{ 'use strict';", 1)
     _check(version, opt, source, calls, tmp_path, nested=nested)

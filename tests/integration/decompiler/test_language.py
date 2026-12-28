@@ -51,10 +51,6 @@ SAMPLES = {
     'async arrow this': (
         'function f(a){return (function(){return (async()=>{await 1;return this.q})()}).call({q:a})}',
         '5'),
-    'async generator': (
-        'async function f(a){async function*g(){yield a;yield await a+1}var r=[];'
-        'for await(var x of g())r.push(x);return r}',
-        '4'),
     'class': (
         'function f(a){class A{constructor(x){this.x=x}m(){return this.x}static s(){return 3}'
         'get g(){return this.x+1}}return [new A(a).m(),A.s(),new A(a).g,Object.keys(A.prototype),A.name]}',
@@ -369,17 +365,24 @@ SAMPLES = {
 # name -> HBC versions
 UNSUPPORTED = {}
 
+# What only some of the compilers accept: name -> HBC versions. No version compiles
+# `await` in an async generator.
+_CLASSES = ["class", "class extends", "class default ctor", "class new required", "this before super"]
+COMPILED_BY = dict.fromkeys(_CLASSES, (96, 98, 99)) | dict.fromkeys(
+    ["class fields/private", "computed method super", "async arrow this"], (98, 99))
+CASES = [pytest.param(*version.values, name, marks=version.marks, id=f"{version.values[0]}-{name}")
+         for version in VERSIONS for name in SAMPLES if version.values[0] in COMPILED_BY.get(name, version.values)]
+
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
-@pytest.mark.parametrize("name", SAMPLES)
-@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("version, name", CASES)
 def test_construct(version, name, opt, tmp_path, request):
     source, arguments = SAMPLES[name]
     exe = _hermes(version)
     src, hbc = tmp_path / "sample.js", tmp_path / "sample.hbc"
     src.write_text(source + "\nglobalThis.f = f;\n")
-    if subprocess.run([exe, opt, "-w", "-emit-binary", "-out", hbc, src], capture_output=True).returncode:
-        pytest.skip(f"this Hermes doesn't compile {name}")
+    accept = ["-Xes6-class"] if version == 96 and name in _CLASSES else []
+    subprocess.run([exe, opt, "-w", *accept, "-emit-binary", "-out", hbc, src], check=True)
     if version in UNSUPPORTED.get(name, ()):
         request.applymarker(pytest.mark.xfail(strict=True, reason="not supported yet"))
 
@@ -390,7 +393,7 @@ def test_construct(version, name, opt, tmp_path, request):
                         "\n;(function () { var show = function (x) { print(JSON.stringify(x)); };"
                         f" try {{ var r = f({arguments}); if (r && r.then) r.then(show, function (e) {{ print('rejected ' + e); }});"
                         " else show(r); } catch (e) { print('threw ' + e); } })();\n")
-        r = subprocess.run([exe, "-O0", "-w", *flags, path], capture_output=True, text=True, timeout=5)
+        r = subprocess.run([exe, "-O0", "-w", *accept, *flags, path], capture_output=True, text=True, timeout=5)
         return r.stdout or r.stderr
 
     f = _libhbc.HBCFile.open(str(hbc))
