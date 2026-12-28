@@ -206,7 +206,7 @@ ask before the others.
 | `get_string_xrefs` | `string, hbc_id=None, limit=500, offset=0` | Every instruction that references a string (index or exact value), array and object literal elements included: `kind` is `Operand`, `ArrayElement`, `ObjectKey` or `ObjectValue`. |
 | `list_literal_sites` | `hbc_id=None, func=None, kind=None, filter=None, decode=True, limit=100, offset=0` | Array and object literal sites decoded from the SLP buffers. `kind` is `"array"` or `"object"`; `func` restricts to one function; `filter` is a case-insensitive substring of the elements. `index` is the `site` argument of the literal editing tools. |
 | `disassemble` | `func, hbc_id=None, limit=500, offset=0` | Disassembly of a function (index or name). Table switches carry their targets and, for strings, the labels. |
-| `decompile` | `func, nested=False, limit=1500, offset=0, hbc_id=None` | JavaScript of one function, from the built-in [decompiler](decompiler.md). `nested=true` writes the inner functions in place and declares every variable, for code that can be run. `limit`/`offset` count lines. |
+| `decompile` | `func, nested=False, registers=False, limit=1500, offset=0, hbc_id=None` | JavaScript of one function, from the built-in [decompiler](decompiler.md). `nested=true` writes the inner functions in place and declares every variable, for code that can be run. `registers=true` writes one line per instruction, by register: read it before patching. `limit`/`offset` count lines. |
 | `get_cfg` | `func, dot=False, with_instructions=False, hbc_id=None, limit=200, offset=0` | Control-flow graph: basic blocks and edges. `dot=true` also returns Graphviz DOT. |
 | `get_call_graph` | `func=None, direction=None, hbc_id=None, limit=500, offset=0` | Call graph. With `func`, the edges around it (`direction`: `"callers"`, `"callees"` or `"both"`); without it, a whole-graph summary. |
 | `get_resolved_calls` | `func, direction="callees", hbc_id=None, limit=500, offset=0` | Calls whose target the value analysis proves, through registers, closure variables and module exports, across modules. `direction` is `"callees"` or `"callers"`. The first `"callers"` request indexes the whole file, which can take tens of seconds on a large bundle. |
@@ -214,7 +214,7 @@ ask before the others.
 | `get_environments` | `func, hbc_id=None` | Closure environments: those the function creates (slots with variable name, proven value, loads and stores), the one it captures, and its own accesses. |
 | `list_modules` | `hbc_id=None, limit=500, offset=0` | Metro modules (`__d` pattern) and native CJS modules; `limit`/`offset` apply to each list. |
 | `get_module` | `module, hbc_id=None` | One Metro module: factory, functions, dependencies, exports and the modules that include it. |
-| `decompile_module` | `module, nested=False, limit=50, offset=0, hbc_id=None` | Decompiled JavaScript of the functions of a Metro module, paginated. `nested=true` returns its factory only, with every inner function in place. |
+| `decompile_module` | `module, nested=False, registers=False, limit=50, offset=0, hbc_id=None` | Decompiled JavaScript of the functions of a Metro module, paginated. `nested=true` returns its factory only, with every inner function in place. `registers=true` as in `decompile`. |
 | `get_source_locations` | `func, hbc_id=None, limit=500, offset=0` | Debug source locations (address → line/column) of a function. |
 | `opcode_table` | `version=None, hbc_id=None` | Complete opcode table for an HBC version (default: the active project's version, else 96). |
 

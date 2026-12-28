@@ -429,14 +429,16 @@ def register(server) -> None:
         }
 
     @tool
-    def decompile(func: Any, nested: bool = False, limit: int = 1500, offset: int = 0,
-                  hbc_id: Optional[str] = None) -> dict[str, Any]:
+    def decompile(func: Any, nested: bool = False, registers: bool = False, limit: int = 1500,
+                  offset: int = 0, hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Decompiled JavaScript of one function (deterministic, no AI).
         ``nested=true`` writes the inner functions in place and declares every
-        variable: JavaScript that can be run. ``limit``/``offset`` count lines."""
+        variable: JavaScript that can be run. ``registers=true`` writes one line per
+        instruction, by register: the view to read before patching.
+        ``limit``/``offset`` count lines."""
         project = session.get(hbc_id)
         f = resolve_func(project, func)
-        lines = project.hbc.decompile(f.index, nested=nested).split("\n")
+        lines = project.hbc.decompile(f.index, nested=nested, clean=not registers).split("\n")
         rows, total = serde.paginate(lines, limit, offset)
         return {"function_index": f.index, "name": f.name, "total_lines": total,
                 "offset": max(0, offset or 0), "limit": limit, "javascript": "\n".join(rows)}
@@ -599,11 +601,12 @@ def register(server) -> None:
         }
 
     @tool
-    def decompile_module(module: Any, nested: bool = False, limit: int = 50, offset: int = 0,
-                         hbc_id: Optional[str] = None) -> dict[str, Any]:
+    def decompile_module(module: Any, nested: bool = False, registers: bool = False,
+                         limit: int = 50, offset: int = 0, hbc_id: Optional[str] = None) -> dict[str, Any]:
         """Decompiled JavaScript of the functions of a Metro module (by id), in
         index order, paginated with ``limit``/``offset``. ``nested=true`` returns
-        its factory only, with every inner function written in place."""
+        its factory only, with every inner function written in place.
+        ``registers=true`` writes one line per instruction, by register."""
         project = session.get(hbc_id)
         mod = resolve_module(project, module)
         indices = [mod.function_index] if nested else _module_functions(project, mod)
@@ -615,7 +618,7 @@ def register(server) -> None:
             "offset": max(0, offset or 0),
             "limit": limit,
             "functions": [{"function_index": i, "name": funcs[i].name,
-                           "javascript": project.hbc.decompile(i, nested=nested)}
+                           "javascript": project.hbc.decompile(i, nested=nested, clean=not registers)}
                           for i in page],
         }
 

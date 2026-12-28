@@ -117,7 +117,7 @@ TEST_CASE("bigint: bigint.hbc entries equal the printed values", "[bigint]") {
 
 TEST_CASE("bigint: the decompiler prints the real value", "[bigint][decompiler]") {
     auto f = hbc::HBCFile::open(BIGINT);
-    const std::string js = f.decompile(f.header().globalCodeIndex);
+    const std::string js = f.decompile(f.header().globalCodeIndex, false, false);
     CHECK(js.find("r1 = 127n;") != std::string::npos);
     CHECK(js.find("= 123456789012345678901234567890n;") != std::string::npos);
     CHECK(js.find("= 1606938044258990275541962092341162602522202993782792835301376n;")

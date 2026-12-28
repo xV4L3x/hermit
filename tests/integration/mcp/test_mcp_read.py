@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import _libhbc
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HELLO = REPO_ROOT / "tests" / "fixtures" / "hello.hbc"
 
@@ -88,6 +90,9 @@ def test_disassemble_and_decompile(call):
     dec = call("decompile", func="func:0")
     assert dec["function_index"] == 0
     assert "javascript" in dec and dec["javascript"].strip()
+    hbc = _libhbc.HBCFile.open(str(HELLO))
+    assert dec["javascript"] == hbc.decompile(0)
+    assert call("decompile", func=0, registers=True)["javascript"] == hbc.decompile(0, clean=False) != hbc.decompile(0)
 
 
 def test_list_strings_and_xrefs(call):

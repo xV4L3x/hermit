@@ -38,7 +38,7 @@ def snapshot(path):
     for nested in (False, True):
         for i in range(0, count, 20 if nested and count > 2000 else 1):
             try:
-                text = f.decompile(i, nested=nested)
+                text = f.decompile(i, nested=nested, clean=False)
             except Exception as e:
                 text = f"{type(e).__name__}: {e}"
             out[f"{i} nested" if nested else str(i)] = hashlib.blake2b(

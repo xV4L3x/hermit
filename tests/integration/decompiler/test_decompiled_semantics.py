@@ -800,7 +800,7 @@ def _run_both(version, opt, source, calls, tmp_path, flags, run_flags):
     subprocess.run([exe, opt, *flags, "-emit-binary", "-out", str(hbc), str(js)], check=True)
     f = _libhbc.HBCFile.open(str(hbc))
     index = next(i for i, fn in enumerate(f.functions()) if fn.name == "f")
-    code, clean = f.decompile(index, nested=True), f.decompile(index, nested=True, clean=True)
+    code, clean = f.decompile(index, nested=True, clean=False), f.decompile(index, nested=True, clean=True)
     out = []
     for text, how in ((source, flags), (code, run_flags), (clean, run_flags)):
         js.write_text(text + f"\nglobalThis.f = f; print(JSON.stringify([{', '.join(calls)}]));")
@@ -1089,7 +1089,7 @@ def test_yield_keeps_the_sent_value(tmp_path):
     src.write_text("function* g(a) { var x = yield a; var y = yield x * 2; return x + y; }\nglobalThis.g = g;\n")
     subprocess.run([exe, "-O", "-emit-binary", "-out", str(hbc), str(src)], check=True, timeout=60)
     f = _libhbc.HBCFile.open(str(hbc))
-    code = next(c for c in (f.decompile(i) for i in range(len(f.functions()))) if "function*" in c)
+    code = next(c for c in (f.decompile(i, clean=False) for i in range(len(f.functions()))) if "function*" in c)
     assert len(re.findall(r"^\s*\S+ = yield \S+;$", code, re.M)) == 2, code
 
 

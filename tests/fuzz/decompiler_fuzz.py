@@ -755,7 +755,7 @@ def fuzz_with(flags, version, opt, seed, indices):
         for n, function in enumerate(f.functions()):
             m = re.fullmatch(r"t(\d+)", function.name)
             if m and int(m[1]) not in decompiled:  # a generator's body has the same name
-                decompiled[int(m[1])] = f.decompile(n, nested=True)
+                decompiled[int(m[1])] = f.decompile(n, nested=True, clean=False)
                 clean[int(m[1])] = f.decompile(n, nested=True, clean=True)
         left_out = {i: why for i, code in decompiled.items() if (why := incomplete(code))}
         expected = run(exe, opt, {i: s for i, s in sources.items() if i not in left_out}, tmp / "original.js", flags)

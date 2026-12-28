@@ -55,7 +55,7 @@ static bool contains(const std::string& haystack, const std::string& needle) {
 TEST_CASE("decompile: linear function produces non-empty output with return", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(CONTROL_FLOW_HBC);
     const auto& fn = findFunc(hbc, "max");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK_FALSE(code.empty());
     CHECK(contains(code, "return"));
     CHECK(contains(code, "function"));
@@ -64,7 +64,7 @@ TEST_CASE("decompile: linear function produces non-empty output with return", "[
 TEST_CASE("decompile: rebuilds if/else (max)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(CONTROL_FLOW_HBC);
     const auto& fn = findFunc(hbc, "max");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "if ("));
     CHECK(contains(code, "else"));
     // paramCount includes `this` - 2 JS parameters, not 3
@@ -75,7 +75,7 @@ TEST_CASE("decompile: rebuilds if/else (max)", "[decompiler]") {
 TEST_CASE("decompile: rebuilds a loop (sumTo)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(CONTROL_FLOW_HBC);
     const auto& fn = findFunc(hbc, "sumTo");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     bool hasLoop = contains(code, "while (") || contains(code, "while(");
     CHECK(hasLoop);
 }
@@ -88,7 +88,7 @@ TEST_CASE("decompile: rebuilds a loop (sumTo)", "[decompiler]") {
 
 TEST_CASE("decompile: bottom-test loop becomes do-while (sumDoWhile)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "sumDoWhile").index);
+    std::string code = hbc.decompile(findFunc(hbc, "sumDoWhile").index, false, false);
     CHECK(contains(code, "do {"));
     CHECK(contains(code, "} while ("));
     CHECK_FALSE(contains(code, "// unstructured region"));
@@ -97,7 +97,7 @@ TEST_CASE("decompile: bottom-test loop becomes do-while (sumDoWhile)", "[decompi
 
 TEST_CASE("decompile: a for with continue stays structured (sumOdd)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "sumOdd").index);
+    std::string code = hbc.decompile(findFunc(hbc, "sumOdd").index, false, false);
     CHECK((contains(code, "while (") || contains(code, "do {")));
     CHECK_FALSE(contains(code, "// unstructured region"));
     CHECK_FALSE(contains(code, "/* Jmp"));
@@ -105,7 +105,7 @@ TEST_CASE("decompile: a for with continue stays structured (sumOdd)", "[decompil
 
 TEST_CASE("decompile: a loop with an early exit keeps its test in the loop (findIndex)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "findIndex").index);
+    std::string code = hbc.decompile(findFunc(hbc, "findIndex").index, false, false);
     // The element is read again on every iteration: its load must come after the
     // loop opens, not be hoisted above a `while (cond)` that never changes.
     const size_t loop = code.find("do {");
@@ -118,7 +118,7 @@ TEST_CASE("decompile: a loop with an early exit keeps its test in the loop (find
 
 TEST_CASE("decompile: nested loops both structure (nestedMul)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "nestedMul").index);
+    std::string code = hbc.decompile(findFunc(hbc, "nestedMul").index, false, false);
     // two loop constructs (outer + inner), each a while/do.
     size_t loops = 0;
     for (size_t p = code.find("while ("); p != std::string::npos; p = code.find("while (", p + 1))
@@ -131,7 +131,7 @@ TEST_CASE("decompile: nested loops both structure (nestedMul)", "[decompiler]") 
 TEST_CASE("decompile: no raw jumps or unstructured regions in any loop sample", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(LOOPS_HBC);
     for (const auto& f : hbc.functions()) {
-        std::string code = hbc.decompile(f.index);
+        std::string code = hbc.decompile(f.index, false, false);
         INFO("function: " << f.name);
         CHECK_FALSE(contains(code, "// unstructured region"));
         CHECK_FALSE(contains(code, "/* Jmp"));
@@ -146,7 +146,7 @@ TEST_CASE("decompile: no raw jumps or unstructured regions in any loop sample", 
 
 TEST_CASE("decompile: dense switch with returning cases rebuilds switch (classify)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SWITCH_DENSE_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "classify").index);
+    std::string code = hbc.decompile(findFunc(hbc, "classify").index, false, false);
     CHECK(contains(code, "switch ("));
     CHECK(contains(code, "case 0:"));
     CHECK(contains(code, "case 11:"));
@@ -158,7 +158,7 @@ TEST_CASE("decompile: dense switch with returning cases rebuilds switch (classif
 
 TEST_CASE("decompile: dense switch with break, fall-through and default body (route)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SWITCH_DENSE_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "route").index);
+    std::string code = hbc.decompile(findFunc(hbc, "route").index, false, false);
     CHECK(contains(code, "switch ("));
     // grouped labels (case 0 and case 1 share a body)
     CHECK(contains(code, "case 0:"));
@@ -174,7 +174,7 @@ TEST_CASE("decompile: dense switch with break, fall-through and default body (ro
 TEST_CASE("decompile: no raw jumps or unstructured regions in any switch sample", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SWITCH_DENSE_HBC);
     for (const auto& f : hbc.functions()) {
-        std::string code = hbc.decompile(f.index);
+        std::string code = hbc.decompile(f.index, false, false);
         INFO("function: " << f.name);
         CHECK_FALSE(contains(code, "// unstructured region"));
         CHECK_FALSE(contains(code, "/* Jmp"));
@@ -191,7 +191,7 @@ TEST_CASE("decompile: no raw jumps or unstructured regions in any switch sample"
 
 TEST_CASE("decompile: generator reconstructs function* and yield (genFn)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(INVOKE_KINDS_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_genFn").index);
+    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_genFn").index, false, false);
     CHECK(contains(code, "function*"));
     CHECK(contains(code, "yield "));
     CHECK_FALSE(contains(code, "// unstructured region"));
@@ -204,7 +204,7 @@ TEST_CASE("decompile: generator reconstructs function* and yield (genFn)", "[dec
 
 TEST_CASE("decompile: generator with two yields stays structured (env_chain gen)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(ENV_CHAIN_G_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_gen").index);
+    std::string code = hbc.decompile(findFunc(hbc, "?anon_0_gen").index, false, false);
     CHECK(contains(code, "function*"));
     size_t yields = 0;
     for (size_t p = code.find("yield "); p != std::string::npos; p = code.find("yield ", p + 1))
@@ -217,7 +217,7 @@ TEST_CASE("decompile: generator with two yields stays structured (env_chain gen)
 
 TEST_CASE("decompile: a non-generator keeps the plain function keyword (max)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(CONTROL_FLOW_HBC);
-    std::string code = hbc.decompile(findFunc(hbc, "max").index);
+    std::string code = hbc.decompile(findFunc(hbc, "max").index, false, false);
     CHECK_FALSE(contains(code, "function*"));
     CHECK_FALSE(contains(code, "yield "));
 }
@@ -225,7 +225,7 @@ TEST_CASE("decompile: a non-generator keeps the plain function keyword (max)", "
 TEST_CASE("decompile: rebuilds try/catch (safeDivide)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(EXCEPTIONS_HBC);
     const auto& fn = findFunc(hbc, "safeDivide");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "try {"));
     CHECK(contains(code, "catch ("));
     // The throw branch and the normal branch (a / b) must both appear
@@ -236,7 +236,7 @@ TEST_CASE("decompile: rebuilds try/catch (safeDivide)", "[decompiler]") {
 TEST_CASE("decompile: closure signature for functions with an inferred name", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(FUNCTIONS_HBC);
     const auto& fn = findFunc(hbc, "double");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     // "double" doesn't start with anonymous_func_ -> the real name must appear,
     // as a closure (const double = function...), not a function declaration.
     CHECK(contains(code, "const double = function"));
@@ -251,7 +251,7 @@ TEST_CASE("decompile: never an assignment to `this` (SyntaxError)", "[decompiler
                               ARRAY_OBJECT_LITERALS_HBC, ARRAY_OBJECT_LITERALS_LONG_HBC, SHOW_SOURCE_HBC}) {
         auto hbc = hbc::HBCFile::open(path);
         for (const auto& f : hbc.functions()) {
-            std::string code = hbc.decompile(f.index);
+            std::string code = hbc.decompile(f.index, false, false);
             CHECK_FALSE(contains(code, "this = "));
         }
     }
@@ -267,7 +267,7 @@ TEST_CASE("decompile: no exception across all functions in the corpus", "[decomp
                               ARRAY_OBJECT_LITERALS_HBC, ARRAY_OBJECT_LITERALS_LONG_HBC, SHOW_SOURCE_HBC}) {
         auto hbc = hbc::HBCFile::open(path);
         for (const auto& f : hbc.functions()) {
-            CHECK_NOTHROW(hbc.decompile(f.index));
+            CHECK_NOTHROW(hbc.decompile(f.index, false, false));
         }
     }
 }
@@ -286,7 +286,7 @@ TEST_CASE("decompile: no exception across all functions in the corpus", "[decomp
 TEST_CASE("decompile: resolves array literal buffer content", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(ARRAY_OBJECT_LITERALS_HBC);
     const auto& fn = findFunc(hbc, "global");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "[1, 2.5, \"three\", true, false, null]"));
     CHECK_FALSE(contains(code, "content not resolved"));
 }
@@ -294,7 +294,7 @@ TEST_CASE("decompile: resolves array literal buffer content", "[decompiler]") {
 TEST_CASE("decompile: resolves object literal buffer content", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(ARRAY_OBJECT_LITERALS_HBC);
     const auto& fn = findFunc(hbc, "global");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "{\"a\": 1, \"b\": \"two\", \"c\": false}"));
 }
 
@@ -324,7 +324,7 @@ TEST_CASE("decompile: resolves array literal buffer content (Long variant)", "[d
         if (instr.mnemonic == "NewArrayWithBufferLong") sawLong = true;
     REQUIRE(sawLong);
 
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "[7, 8, 9]"));
     CHECK_FALSE(contains(code, "content not resolved"));
 }
@@ -338,7 +338,7 @@ TEST_CASE("decompile: resolves object literal buffer content (Long variant)", "[
         if (instr.mnemonic == "NewObjectWithBufferLong") sawLong = true;
     REQUIRE(sawLong);
 
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "{\"x\": 1, \"y\": 2}"));
 }
 
@@ -438,7 +438,7 @@ TEST_CASE("debug_strings: file order of the debug string table", "[decompiler]")
 TEST_CASE("decompile: real variable names when available (scope_variables wired up)", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(CLOSURE_SCOPE_HBC);
     const auto& fn = findFunc(hbc, "makeCounter");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "count"));
     CHECK(contains(code, "let count"));  // explicit declaration, not just usage
 }
@@ -456,7 +456,7 @@ TEST_CASE("decompile: real variable names when available (scope_variables wired 
 TEST_CASE("decompile: returns verbatim original source for a \"show source\" function", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SHOW_SOURCE_HBC);
     const auto& fn = findFunc(hbc, "withComment");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
 
     CHECK(contains(code, "ORIGINAL SOURCE"));
     CHECK(contains(code, "NOT decompiled"));
@@ -474,7 +474,7 @@ TEST_CASE("decompile: returns verbatim original source for a \"show source\" fun
 TEST_CASE("decompile: works on the \"show source\" arrow function too", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SHOW_SOURCE_HBC);
     const auto& fn = findFunc(hbc, "arrowShow");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "ORIGINAL SOURCE"));
     CHECK(contains(code, "() => {"));
     CHECK(contains(code, "return 42;"));
@@ -484,7 +484,7 @@ TEST_CASE("decompile: \"hide source\"/\"sensitive\" functions decompile normally
     auto hbc = hbc::HBCFile::open(SHOW_SOURCE_HBC);
     for (const char* name : {"hidden", "sensitiveFn"}) {
         const auto& fn = findFunc(hbc, name);
-        std::string code = hbc.decompile(fn.index);
+        std::string code = hbc.decompile(fn.index, false, false);
         CHECK(contains(code, "decompiled by hermit"));
         CHECK_FALSE(contains(code, "ORIGINAL SOURCE"));
     }
@@ -493,7 +493,7 @@ TEST_CASE("decompile: \"hide source\"/\"sensitive\" functions decompile normally
 TEST_CASE("decompile: a function with no directive decompiles normally", "[decompiler]") {
     auto hbc = hbc::HBCFile::open(SHOW_SOURCE_HBC);
     const auto& fn = findFunc(hbc, "normal");
-    std::string code = hbc.decompile(fn.index);
+    std::string code = hbc.decompile(fn.index, false, false);
     CHECK(contains(code, "decompiled by hermit"));
     CHECK_FALSE(contains(code, "ORIGINAL SOURCE"));
 }
@@ -509,7 +509,7 @@ TEST_CASE("decompile: a function with no directive decompiles normally", "[decom
 
 TEST_CASE("decompile: Metro factory with module values", "[decompiler]") {
     auto f = testutil::openOrSkip(std::string(HBC_CORPUS_DIR) + "/hermitvault.hbc");
-    const std::string code = f.decompile(83);
+    const std::string code = f.decompile(83, false, false);
     CHECK(contains(code, "function(global, require, importDefault, importAll, module, exports, dependencyMap)"));
     CHECK(contains(code, "= require(dependencyMap[0]);  // module_1"));
     CHECK(contains(code, "= module_1(module_513);  // -> func[86] _interopRequireDefault"));
@@ -518,7 +518,7 @@ TEST_CASE("decompile: Metro factory with module values", "[decompiler]") {
     CHECK_FALSE(contains(code, "param_"));
 
     // the arrow function reads the factory's slot 0
-    const std::string arrow = f.decompile(84);
+    const std::string arrow = f.decompile(84, false, false);
     CHECK(contains(arrow, "= module_513;  // f83_slot0"));
     CHECK(contains(arrow, "return module_513.default;"));
 }
@@ -529,7 +529,7 @@ TEST_CASE("decompile: outer scope variables named from debug info", "[decompiler
     uint32_t inc = 0;
     for (const auto& fi : f.functions())
         if (fi.name == "increment") inc = fi.index;
-    const std::string code = f.decompile(inc);
+    const std::string code = f.decompile(inc, false, false);
     CHECK(contains(code, "= count;"));
     CHECK(contains(code, "count = "));
     CHECK_FALSE(contains(code, "envSlot_"));
@@ -539,7 +539,7 @@ TEST_CASE("decompile: reserved words never become variable names", "[decompiler]
     // hermitvault: debug info names some slots `in` / `catch`
     auto f = testutil::openOrSkip(std::string(HBC_CORPUS_DIR) + "/hermitvault.hbc");
     for (uint32_t fn : {1947u, 1995u, 3465u, 3483u}) {
-        const std::string code = f.decompile(fn);
+        const std::string code = f.decompile(fn, false, false);
         CHECK_FALSE(contains(code, "= in;"));
         CHECK_FALSE(contains(code, "= catch;"));
     }

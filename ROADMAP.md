@@ -119,25 +119,13 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   `new C(...a)`, `{...o}` when the array or object is built in one basic block;
   otherwise `Reflect.apply` / `Reflect.construct` and explicit stores. Remaining:
   object rest is spelled out instead of `{a, ...rest} = o`.
-- **[wip]** `B53` build a JavaScript AST instead of text, to clean the code up
-  before it is printed. Today each instruction becomes a string and the structurer
-  concatenates strings, so nothing can be simplified afterwards. The AST is built
-  straight from the bytecode, not by parsing the emitted JS: that would lose the
-  registers each instruction reads and writes and what can throw or have side
-  effects. Steps:
-  1. nodes and printer, with the output unchanged byte for byte (done, inner
-     closures and captured variables included);
-  2. pruning, with `--clean` until step 5: constants and copies moved to where
-     they are used, dead stores removed, expressions with side effects joined
-     (done);
-  3. shapes: `else if`, object literals, short `switch`, `[a, b] = o`, `f(...a)` (done);
-  4. names and declarations: `const status = order.status` instead of `r2`. A variable
-     for each use of a register, `const` and `let`, names from the context (done).
-  5. `--clean` as the default view, the current one with `--registers`.
-
-  An expression is moved only when the order of getters, calls and exceptions
-  provably stays the same (`tests/fuzz` checks it). The register-level view stays
-  available for patching.
+- **[done]** `B53` a JavaScript AST built from the bytecode, to clean the code up before it
+  is printed: values written where they are used, dead stores removed, `else if`, object
+  literals, short `switch`, `[a, b] = o`, `f(...a)`, `const` and `let`, and names from the
+  context (`const status = order.status` instead of `r2`). An expression is moved only
+  when the order of getters, calls and exceptions provably stays the same (`tests/fuzz`
+  checks it). It is the default view; `--registers` gives one line per instruction, for
+  patching.
 - **[planned]** `B54` disassembly and clean view side by side in an interactive editor,
   with a map from each line to the offsets and registers it comes from. Computed only
   there, so that decompiling costs nothing more.

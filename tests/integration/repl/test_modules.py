@@ -378,7 +378,7 @@ def test_decompiled_rows_preserved_source():
 
 def test_decompiled_rows_failure_is_a_red_row():
     class Broken:
-        def decompile(self, idx):
+        def decompile(self, idx, **options):
             raise RuntimeError("boom")
 
     class Func:

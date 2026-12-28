@@ -90,19 +90,20 @@ def _run(exe, source, path):
     return r.stdout
 
 
-def _decompiled(exe, source, opt, tmp_path):
+def _decompiled(exe, source, opt, tmp_path, clean=True):
     js, hbc = tmp_path / "in.js", tmp_path / "in.hbc"
     js.write_text(source)
     subprocess.run([exe, opt, "-w", "-emit-binary", "-out", str(hbc), str(js)], check=True)
     f = _libhbc.HBCFile.open(str(hbc))
-    return f, f.decompile(f.header().global_code_index, nested=True)
+    return f, f.decompile(f.header().global_code_index, nested=True, clean=clean)
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
 @pytest.mark.parametrize("version", VERSIONS)
-def test_bundle(version, opt, tmp_path):
+@pytest.mark.parametrize("clean", [True, False])
+def test_bundle(clean, version, opt, tmp_path):
     exe = _hermes(version)
-    f, code = _decompiled(exe, BUNDLE, opt, tmp_path)
+    f, code = _decompiled(exe, BUNDLE, opt, tmp_path, clean)
     if opt == "-O":  # as every release build; -O0 is only recognised from v98 on
         assert len(f.recover_modules()) == 4
     expected = _run(exe, RUNTIME + BUNDLE, tmp_path / "original.js")
@@ -114,19 +115,21 @@ def test_bundle(version, opt, tmp_path):
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
 @pytest.mark.parametrize("version", VERSIONS)
-def test_read_then_changed(version, opt, tmp_path):
+@pytest.mark.parametrize("clean", [True, False])
+def test_read_then_changed(clean, version, opt, tmp_path):
     exe = _hermes(version)
-    _, code = _decompiled(exe, READ_THEN_CHANGED, opt, tmp_path)
+    _, code = _decompiled(exe, READ_THEN_CHANGED, opt, tmp_path, clean)
     expected = _run(exe, READ_THEN_CHANGED, tmp_path / "original.js")
     assert _run(exe, code + "\nglobal.call(globalThis);", tmp_path / "decompiled.js") == expected, code
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-def test_one_function_does_not_name_a_changed_value(version, tmp_path):
+@pytest.mark.parametrize("clean", [True, False])
+def test_one_function_does_not_name_a_changed_value(clean, version, tmp_path):
     """Without the inner functions the names stand for the registers, but not when
     the function changes what they name."""
     f, _ = _decompiled(_hermes(version), READ_THEN_CHANGED + BUNDLE, "-O", tmp_path)
-    text = {x.name: f.decompile(x.index) for x in f.functions()}
+    text = {x.name: f.decompile(x.index, clean=clean) for x in f.functions()}
     assert "= one();" not in text["callOld"], text["callOld"]
     factory = {m.module_id: m.function_index for m in f.recover_modules()}
-    assert "\n  module = " not in f.decompile(factory[1])
+    assert "\n  module = " not in f.decompile(factory[1], clean=clean)

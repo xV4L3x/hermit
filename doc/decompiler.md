@@ -1,10 +1,10 @@
 # The decompiler
 
 hermit turns the bytecode of a function into JavaScript. The result is
-deterministic and works at register level: it keeps the registers of the VM
-(`r0`, `r1`, ...) as variables, so each line can be traced back to the
-instructions it comes from. The aim is that **the output behaves like the
-bytecode**. Readability comes second, and is still limited.
+deterministic. The default is the clean view, made to be read. The register view keeps
+the registers of the VM (`r0`, `r1`, ...) as variables, one line per instruction, so
+each line can be traced back to the instructions it comes from. The aim of both is that
+**the output behaves like the bytecode**. Readability comes second.
 
 - [Usage](#usage)
 - [What is reconstructed](#what-is-reconstructed)
@@ -20,30 +20,31 @@ bytecode**. Readability comes second, and is still limited.
 In the REPL:
 
 ```
-decompile func:<N|name> [--nested] [--clean]
-decompile module:<id> [--clean]
-decompile all [--output=<dir>] [--clean]
+decompile func:<N|name> [--nested] [--registers]
+decompile module:<id> [--registers]
+decompile all [--output=<dir>] [--registers]
 ```
 
-In Python: `HBCFile.decompile(func_index, nested=False, clean=False)`.
+In Python: `HBCFile.decompile(func_index, nested=False, clean=True)`. The
+register view is `clean=False`, and `registers=true` in the MCP server.
 
 | Mode | Inner functions | Variables | Use |
 |---|---|---|---|
-| default | named, not shown | not declared | reading one function |
-| nested | written in place | registers and captured variables declared | running the code, or reading a function with its closures |
+| default | named, not shown | captured variables not declared | reading one function |
+| nested | written in place | everything declared | running the code, or reading a function with its closures |
 
-Both show one line per instruction, which is what to read when patching. The clean
-view, in either mode, writes values in the place where they are used, and leaves out
-the assignments that nothing reads any more:
+The register view, in either mode, shows one line per instruction, which is what to read
+when patching. It declares the registers only if nested. The clean view writes values in the
+place where they are used, and leaves out the assignments that nothing reads any more:
 
 ```js
-r3 = param_1;             // default
+r3 = param_1;             // registers
 param_0 = 3;
 if (r3 > param_0) {
 
 if (param_1 > 3) {        // clean
 
-r5 = param_0.list;        // default
+r5 = param_0.list;        // registers
 r3 = g(param_0.a);
 r3 = r5.push.call(r5, r3);
 
@@ -91,7 +92,7 @@ The clean view also writes `else if`, and tests without needless negations: `a !
 for `!(a === b)`, but `!(a < b)` stays, because `a >= b` is not the same with `NaN`. An
 `if` with a negative test and an `else` has its branches swapped. Three or more tests
 of one variable with `===` in a row become a `switch`: Hermes compiles a short one to
-the same instructions as the `if`s. `[a, b] = o` and the spreads that the default view
+the same instructions as the `if`s. `[a, b] = o` and the spreads that the register view
 spells out, as in `f(...a, ...b)`, are written as in the language.
 
 Nested output can be run when it starts from the outermost function involved. A
@@ -108,22 +109,12 @@ gives, in nested mode:
 
 ```js
 const ping = async function(param_0) {
-  var r0, r8, r9, r11, r12, r23;
   try {
-    r9 = globalThis;
-    r8 = undefined;
-    r12 = param_0;
     // line 1
-    r11 = globalThis.send;
-    r12 = send(r12);
-    r0 = await r12;
-    // line 1
-    return r0;
+    return await send(param_0);
   } catch (caught) {
-    r11 = caught;
-    r11 = null;
     // line 1
-    return r11;
+    return null;
   }
 }
 ```
@@ -159,11 +150,11 @@ the functions that Babel makes of a class, and that is what hermit shows.
   S of the environment of function F.
 - In a Metro module the parameters are `global`, `require`, `importDefault`,
   `importAll`, `module`, `exports` and `dependencyMap`, and `module_N` is what
-  `require` returns for module N. In default mode these names, and paths such as
+  `require` returns for module N. Without `--nested` these names, and paths such as
   `module_2.AppRegistry`, are written in place of the register that holds the
   value, unless the function may have changed that property after reading it. In
   nested mode they are comments (`r4 = require(dependencyMap[1]);  // module_2`)
-  and the code uses the register: reading the property again could give another
+  and the code uses the value that was read: reading the property again could give another
   value, or run a getter twice.
 - A global that the bundle itself declares is read as `globalThis.name`:
   `const f = function...` alone does not make one, so code that calls `f` by name
@@ -274,7 +265,7 @@ written. The type of the error doesn't.
   closures made in different places.
 - **`f.call(o, a)`** is how a call with an explicit `this` is written, even if `f`
   has a `call` property of its own.
-- **A setter added to `Object.prototype` or `Array.prototype`**: the default view writes
+- **A setter added to `Object.prototype` or `Array.prototype`**: the register view writes
   `r1.a = r2` for a property of an object literal, which would call it. The clean view
   writes the literal, except for what is added out of order.
 - v98 and v99, a class with private methods in a `finally`: Hermes writes the block
@@ -302,13 +293,14 @@ the Hermes VM of that version. Results, and the order of side effects, must matc
 | `tests/fuzz/decompiler_fuzz.py` | random programs; not part of the pytest suite |
 | `tests/unit/decompiler/test_cleanup.cpp` | the clean view, on small trees made by hand |
 
-The samples of `test_decompiled_semantics.py` and the fuzzer run the clean view too.
+The tests that run code, and the fuzzer, do it with both views.
 
 `UNSUPPORTED` in `test_language.py` lists what doesn't work yet. Those tests are
 expected to fail, and one that starts to pass must be taken off the list.
 
 A change that should not alter the output can be checked on real bundles, byte for
-byte, with `tests/fuzz/decompiler_snapshot.py`: `save` before it, `check` after.
+byte, with `tests/fuzz/decompiler_snapshot.py`: `save` before it, `check` after. It
+compares the register view.
 
 Run the fuzzer after any change to the decompiler, on seeds not used before:
 

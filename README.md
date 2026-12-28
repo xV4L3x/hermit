@@ -256,9 +256,9 @@ by index or value (`string:42`, `string:"hello"`), literal sites by index
 | `xrefs string:<value\|N>` | Every instruction that uses a string. |
 | `xrefs func:<N\|name> [--callees]` | Callers of a function (who creates or calls it); `--callees` for what it creates or calls. |
 | `xrefs module:<id> [--callees]` | Modules that include a Metro module (with its position in their dependencyMap); `--callees` for the modules it includes. |
-| `decompile func:<N\|name> [--nested] [--clean]` | Decompiled JavaScript. `--nested` writes inner functions in place and declares every variable, so the output can be run. `--clean` writes values where they are used and leaves out assignments that nothing reads, instead of one line per instruction. |
-| `decompile module:<id>` | Decompiled JavaScript of every function of a Metro module in sequence, each under a `[N] name  # module X` header. |
-| `decompile all [--output=<dir>]` | Decompile every function to `.js` files. |
+| `decompile func:<N\|name> [--nested] [--registers]` | Decompiled JavaScript. `--nested` writes inner functions in place and declares every variable, so the output can be run. `--registers` writes one line per instruction, by register, to know what to patch; the default writes values where they are used and names variables after them. |
+| `decompile module:<id> [--registers]` | Decompiled JavaScript of every function of a Metro module in sequence, each under a `[N] name  # module X` header. |
+| `decompile all [--output=<dir>] [--registers]` | Decompile every function to `.js` files. |
 | `edit func:<N\|name\|new>` | Bytecode editor; `func:new` builds a new function. |
 | `edit string:<idx\|value\|new>` | String editor; `string:new` adds a string. On an Identifier it renames the property at every site, or at one chosen site (`O` in the prompt). |
 | `edit identifier:new` | Adds an Identifier (a property or global name for `GetById`/`PutById`/...). |

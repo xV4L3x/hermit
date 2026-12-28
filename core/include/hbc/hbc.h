@@ -603,9 +603,9 @@ public:
     std::vector<SourceLocation>      source_locations(uint32_t functionIndex) const;
     // `nested`: write every closure in place, as a function expression, and
     // declare registers and captured variables, so the output is self-contained.
-    // `clean`: write constants and copies where they are used, instead of one line
-    // per instruction.
-    std::string                      decompile(uint32_t functionIndex, bool nested = false, bool clean = false) const;
+    // `clean`: write values where they are used and name the variables after them.
+    // If false, one line per instruction, by register: the view to patch from.
+    std::string                      decompile(uint32_t functionIndex, bool nested = false, bool clean = true) const;
     DebugInfoHeader                  debug_info_header()            const;
     std::vector<ScopeVariable>       scope_variables(uint32_t functionIndex)   const;
     std::vector<TextifiedCallee>     textified_callees(uint32_t functionIndex) const;

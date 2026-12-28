@@ -439,8 +439,8 @@ class HBCFile:
         ...
     def debug_strings(self) -> list[str]:
         ...
-    def decompile(self, function_index: int, nested: bool = False) -> str:
-        """Pseudo-JS of one function. nested=True writes its closures in place and declares every variable, for a self-contained result."""
+    def decompile(self, function_index: int, nested: bool = False, clean: bool = True) -> str:
+        """Pseudo-JS of one function. nested=True writes its closures in place and declares every variable, for a self-contained result. clean=False writes one line per instruction, by register, instead of values where they are used."""
     def disasm(self, arg0: int) -> list[Instruction]:
         ...
     def env_accesses(self, function_index: int) -> list[EnvAccess]:

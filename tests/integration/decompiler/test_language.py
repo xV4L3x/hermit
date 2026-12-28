@@ -395,10 +395,12 @@ def test_construct(version, name, opt, tmp_path, request):
 
     f = _libhbc.HBCFile.open(str(hbc))
     # The functions of the sample's top level, `f` included.
-    code = "\n".join(f.decompile(i, nested=True) for i, fn in enumerate(f.functions())
-                     if fn.name == "f" or (fn.name == "run" and source.startswith(_RUN)))
-    # Decompiled code needs a variable per turn where the bytecode has one.
-    assert run(code, *(["-Xes6-block-scoping"] if version >= 98 else [])) == run(source), code
+    top = [i for i, fn in enumerate(f.functions()) if fn.name == "f" or (fn.name == "run" and source.startswith(_RUN))]
+    expected = run(source)
+    for clean in (True, False):
+        code = "\n".join(f.decompile(i, nested=True, clean=clean) for i in top)
+        # Decompiled code needs a variable per turn where the bytecode has one.
+        assert run(code, *(["-Xes6-block-scoping"] if version >= 98 else [])) == expected, code
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])

@@ -8,13 +8,13 @@ from cli import modules_view
 
 class DecompileCommand:
     def cmd_decompile(self, args: list[str]) -> None:
-        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]; all take --clean  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place; --clean: values written where they are used)"""
+        """decompile func:<N|name> [--nested] | decompile module:<id> | decompile all [--output=<dir>]; all take --registers  - decompiles to pseudo-JS (module: every function of a Metro module in sequence; --nested: inner functions written in place; --registers: one line per instruction, to patch from)"""
         proj = self._require_project()
         if not args:
             self.console.print("Usage: decompile func:<N|name> [--nested]  |  decompile module:<id>  |  "
-                               "decompile all [--output=<dir>]  (each also with --clean)")
+                               "decompile all [--output=<dir>]  (each also with --registers)")
             return
-        clean = "--clean" in args[1:]
+        clean = "--registers" not in args[1:]
 
         if args[0] == "all":
             output_dir = next(

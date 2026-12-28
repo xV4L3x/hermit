@@ -6,21 +6,24 @@ The release workflow publishes the section of the version being released.
 
 ### Decompiler
 
-- `decompile --clean`, and `decompile(..., clean=True)` in Python: values are
+- **The output of `decompile` is new, in the REPL, in Python and in the MCP server.** Values are
   written where they are used (`param_0.list.push(g(1))` instead of a register for each
   step), and assignments that nothing in the function reads are left out. Calls, getters
   and exceptions stay in the same order. A register that Hermes uses for
   different things becomes a variable for each (`r5`, `r5_2`), declared with `const` or
   `let` where it is first needed, and named after its value when that says what it is:
   `const queue = param_0.queue`. It also writes `else if`, `switch`, object and
-  array literals, `[a, b] = o` and `f(...a, ...b)`, which the default output spells out. The default output,
-  one line per instruction, is the same as before.
+  array literals, `[a, b] = o` and `f(...a, ...b)`.
+  The previous output, one line per instruction, is the one to read before patching:
+  `decompile --registers`, `decompile(..., clean=False)` in Python and
+  `registers=true` in the MCP server.
 - HBC 94 to 96: an `else` was lost when the branch before it ended with an assignment to a variable
   whose name begins with `return`, `break` or `continue`, such as `returnCode`: the
   code of both branches ran. Such names come from the debug info.
 - `decompile --nested` of a large bundle takes about half the time: for each function it
   went through the captured variables of all the others.
-- Decompiling takes about 15% less time, and `build_caller_index` almost 20% less.
+- `build_caller_index` takes almost 20% less time, and decompiling with `--registers` about
+  15% less. The new default output takes about 10% more than the previous one did.
 - A regular expression with the character U+0001 in it was written with a line break
   instead, which is not valid code.
 

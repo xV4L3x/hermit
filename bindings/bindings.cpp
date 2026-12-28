@@ -414,10 +414,10 @@ PYBIND11_MODULE(_libhbc, m) {
         .def("source_files", [](const hbc::HBCFile& self) { return decodeUtf8List(self.source_files()); })
         .def("source_locations", &hbc::HBCFile::source_locations)
         .def("decompile",        &hbc::HBCFile::decompile,
-             py::arg("function_index"), py::arg("nested") = false, py::arg("clean") = false,
+             py::arg("function_index"), py::arg("nested") = false, py::arg("clean") = true,
              "Pseudo-JS of one function. nested=True writes its closures in place "
-             "and declares every variable, for a self-contained result. clean=True writes constants and "
-             "copies where they are used, instead of one line per instruction.")
+             "and declares every variable, for a self-contained result. clean=False writes one line "
+             "per instruction, by register, instead of values where they are used.")
         .def("debug_info_header",   &hbc::HBCFile::debug_info_header)
         .def("scope_variables",     &hbc::HBCFile::scope_variables)
         .def("textified_callees",   &hbc::HBCFile::textified_callees)
