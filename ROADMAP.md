@@ -123,22 +123,24 @@ How it works, what it covers and its limits: [`doc/decompiler.md`](doc/decompile
   before it is printed. Today each instruction becomes a string and the structurer
   concatenates strings, so nothing can be simplified afterwards. The AST is built
   straight from the bytecode, not by parsing the emitted JS: that would lose the
-  registers each instruction reads and writes, what can throw or have side effects,
-  and the bytecode offsets. Each node keeps its offsets, so that a line of clean
-  code still leads to the instructions to patch. Steps:
+  registers each instruction reads and writes and what can throw or have side
+  effects. Steps:
   1. nodes and printer, with the output unchanged byte for byte (done, inner
      closures and captured variables included);
-  2. pruning, with `--clean` until step 4 is done: constants and copies moved to where
+  2. pruning, with `--clean` until step 5: constants and copies moved to where
      they are used, dead stores removed, expressions with side effects joined
      (done);
   3. shapes: `else if`, object literals, short `switch`, `[a, b] = o`, `f(...a)` (done);
   4. names and declarations: `const status = order.status` instead of `r2`. A variable
-     for each use of a register, `const` and `let`, names from the context (done); a map from
-     lines to offsets and registers.
+     for each use of a register, `const` and `let`, names from the context (done).
+  5. `--clean` as the default view, the current one with `--registers`.
 
   An expression is moved only when the order of getters, calls and exceptions
   provably stays the same (`tests/fuzz` checks it). The register-level view stays
   available for patching.
+- **[planned]** `B54` disassembly and clean view side by side in an interactive editor,
+  with a map from each line to the offsets and registers it comes from. Computed only
+  there, so that decompiling costs nothing more.
 - **[planned]** `B25` recognise and suppress the `ThrowIfHasRestrictedGlobalProperty`
   engine guard paired with `DeclareGlobalVar`.
 - **[planned]** `B22` JS semantics for the WASM/asm.js opcodes (`0xC0`–`0xCD`).
