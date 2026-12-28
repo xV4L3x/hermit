@@ -354,6 +354,28 @@ def test_decompile_func_opens_full_screen_viewer(viewer_calls):
     assert strip_ansi(rows[-1]).rstrip() == expected.rstrip().split("\n")[-1].rstrip()
 
 
+@pytest.mark.parametrize("option, clean", [("", True), (" --registers", False), (" --nested --registers", False)])
+def test_decompile_func_views(option, clean, viewer_calls):
+    r = open_repl("hello.hbc")
+    r._dispatch("decompile func:0" + option)
+    text = "\n".join(strip_ansi(x).rstrip() for x in viewer_calls[0][1])
+    code = r.project.hbc.decompile(0, nested="--nested" in option, clean=clean)
+    assert text == "\n".join(x.rstrip() for x in code.rstrip().split("\n") if not x.startswith("//"))
+
+
+@pytest.mark.parametrize("option, clean", [("", True), (" --registers", False)])
+def test_decompile_module_views(option, clean, viewer_calls):
+    r = open_repl("hermitvault.hbc")
+    hbc = r.project.hbc
+    factory = _module(hbc.recover_modules(), 0).function_index
+    r._dispatch("decompile module:0" + option)
+    rows = [strip_ansi(x).rstrip() for x in viewer_calls[0][1]]
+    lines = {view: hbc.decompile(factory, clean=view).rstrip().split("\n") for view in (True, False)}
+    body = {view: [x.rstrip() for x in code if not x.startswith("//")] for view, code in lines.items()}
+    assert body[True] != body[False]
+    assert "\n".join(body[clean]) in "\n".join(rows) and "\n".join(body[not clean]) not in "\n".join(rows)
+
+
 def test_decompile_module_shows_every_function(viewer_calls):
     r = open_repl("hermitvault.hbc")
     hbc = r.project.hbc

@@ -71,6 +71,9 @@ def test_module_functions_and_decompilation(bundle):
         assert [f["function_index"] for f in res["functions"]] == ids
         assert res["functions"][0]["javascript"] == \
             bundle("decompile", func=ids[0])["javascript"]
+        by_register = bundle("decompile_module", module=module, registers=True)["functions"][0]["javascript"]
+        assert by_register == bundle("decompile", func=ids[0], registers=True)["javascript"]
+        assert by_register != res["functions"][0]["javascript"]
     page = bundle("decompile_module", module=0, limit=1, offset=1)
     assert page["total"] == 2 and len(page["functions"]) == 1
     outside = bundle("get_function", func="__d")["function"]["index"]
