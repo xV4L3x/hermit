@@ -178,11 +178,11 @@ A React Native app ships its bundle as a plain file:
 | iOS (`.ipa`, a zip) | `Payload/<App>.app/main.jsbundle` |
 
 If the file starts with the bytes `C6 1F BC 03 C1 03 19 1F`, it is Hermes
-bytecode. The REPL only opens files with the `.hbc` extension, so rename it:
+bytecode, and hermit opens it whatever its extension:
 
 ```bash
-unzip -p app.apk assets/index.android.bundle > app.hbc
-xxd app.hbc | head -1      # c61f bc03 c103 191f ...
+unzip -p app.apk assets/index.android.bundle > app.bundle
+xxd app.bundle | head -1      # c61f bc03 c103 191f ...
 ```
 
 Only analyse apps you are allowed to study, for example your own, or

@@ -168,16 +168,17 @@ def register(server) -> None:
 
     @tool
     def open_hbc(path: str, permissive: bool = False) -> dict[str, Any]:
-        """Open an HBC file. Returns its
-        id ("hbc1", ...) and a header summary. Files are keyed by absolute path,
+        """Open a Hermes bytecode file, whatever its extension (main.jsbundle,
+        index.android.bundle, app.hbc). Returns its ``hbc_id`` ("hbc1", ...), which the
+        other tools take, and a header summary. Files are keyed by absolute path,
         so reopening the same file re-selects it and keeps its edits. Open only
-        files you trust: a crafted .hbc can crash the server or exhaust memory.
+        files you trust: a crafted one can crash the server or exhaust memory.
         ``permissive`` opens a file whose string table is malformed, for analysis
         only: every edit on it is refused."""
         hbc_id, project = session.open(path, permissive)
         h = project.hbc.header()
         return {
-            "id": hbc_id,
+            "hbc_id": hbc_id,
             "path": project.hbc_path,
             "name": os.path.splitext(os.path.basename(project.hbc_path))[0],
             "version": project.hbc.version(),
@@ -190,7 +191,7 @@ def register(server) -> None:
 
     @tool
     def list_open_files() -> dict[str, Any]:
-        """List the open HBC files with their id, path and a short summary."""
+        """List the open HBC files with their hbc_id, path and a short summary."""
         return {"files": session.list(), "active": session.active_id}
 
     @server.tool(annotations=annotations(read_only=False, destructive=True))
@@ -208,7 +209,7 @@ def register(server) -> None:
         """Summary of a file: header, number of Metro/CJS modules (list_modules
         lists them), number of source files and the first ones, debug info."""
         project = session.get(hbc_id)
-        return {"id": session.id_of(hbc_id), "path": project.hbc_path,
+        return {"hbc_id": session.id_of(hbc_id), "path": project.hbc_path,
                 **serde.file_summary(project.hbc), "is_patched": project.is_patched}
 
     @tool
@@ -326,7 +327,8 @@ def register(server) -> None:
                      offset: int = 0) -> dict[str, Any]:
         """String table entries (value, kind, encoding), paginated. ``kind`` is
         "string" or "identifier"; ``filter`` is
-        a case-insensitive substring of the value."""
+        a case-insensitive substring of the value. Property names are here too, as
+        identifiers."""
         project = session.get(hbc_id)
         f = project.hbc
         strings = list(f.strings())
@@ -362,7 +364,10 @@ def register(server) -> None:
     def get_string_xrefs(string: Any, hbc_id: Optional[str] = None,
             limit: int = 500, offset: int = 0) -> dict[str, Any]:
         """Every instruction that references a string (index or exact value),
-        array and object literal elements included (``kind`` of each site)."""
+        array and object literal elements included (``kind`` of each site).
+        Also finds where a property or global is read or written, by name:
+        ``string="getHost"`` gives the GetById and PutById of ``x.getHost``. For a
+        part of a name, search it with list_strings first."""
         project = session.get(hbc_id)
         idx = resolve_string(project, string)
         xref = project.hbc.string_xrefs(string_index=idx)

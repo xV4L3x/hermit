@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import _libhbc
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -28,19 +30,19 @@ def test_open_and_list(call):
     assert res["version"] == 96
     assert res["function_count"] == 2
     assert res["string_count"] == 8
-    assert res["id"].startswith("hbc")
+    assert res["hbc_id"].startswith("hbc")
     assert res["path"] == str(HELLO)
 
     files = call("list_open_files")
-    assert files["active"] == res["id"]
+    assert files["active"] == res["hbc_id"]
     assert len(files["files"]) == 1
     assert files["files"][0]["name"] == "hello"
     assert files["files"][0]["path"] == str(HELLO)
 
 
 def test_open_is_idempotent(call):
-    a = call("open_hbc", path=str(HELLO))["id"]
-    b = call("open_hbc", path=str(HELLO))["id"]
+    a = call("open_hbc", path=str(HELLO))["hbc_id"]
+    b = call("open_hbc", path=str(HELLO))["hbc_id"]
     assert a == b
     assert len(call("list_open_files")["files"]) == 1
 
@@ -188,12 +190,26 @@ def test_error_missing_file(call):
     assert res["error_type"] == "FileNotFoundError"
 
 
-def test_error_bad_extension(call, tmp_path):
-    bad = tmp_path / "not.hbc.txt"
-    bad.write_text("hello")
-    res = call("open_hbc", path=str(bad))
-    assert "error" in res
-    assert "extension" in res["error"]
+@pytest.mark.parametrize("name", ["main.jsbundle", "index.android.bundle", "noextension"])
+def test_open_with_any_extension(name, call, tmp_path):
+    (tmp_path / name).write_bytes(HELLO.read_bytes())
+    link = tmp_path / "link.hbc"
+    link.symlink_to(tmp_path / name)
+    for path in (tmp_path / name, link):
+        assert call("open_hbc", path=str(path))["function_count"] == 2
+
+
+@pytest.mark.parametrize("content", [b"", b"var a = 1;", b"\xc6\x1f\xbc"])
+def test_error_not_bytecode(content, call, tmp_path):
+    (tmp_path / "plain.hbc").write_bytes(content)
+    for permissive in (False, True):
+        assert "not Hermes bytecode" in call("open_hbc", path=str(tmp_path / "plain.hbc"), permissive=permissive)["error"]
+
+
+def test_property_xrefs_by_name(call):
+    call("open_hbc", path=str(HELLO))
+    sites = call("get_string_xrefs", string="greet")["sites"]
+    assert any(s["mnemonic"].startswith(("PutById", "GetById")) for s in sites), sites
 
 
 def test_error_unknown_function(call):
@@ -217,7 +233,7 @@ def test_error_no_open_file(call):
 
 
 def test_close_hbc(call):
-    hbc_id = call("open_hbc", path=str(HELLO))["id"]
+    hbc_id = call("open_hbc", path=str(HELLO))["hbc_id"]
     closed = call("close_hbc")
     assert closed["closed"] == hbc_id
     assert closed["active"] is None

@@ -150,7 +150,7 @@ For a server started with `--transport http`, in OpenCode:
 
 ## Session model
 
-`open_hbc` gives each open file a short id (`hbc1`, `hbc2`, …) and makes it the
+`open_hbc` gives each open file a short `hbc_id` (`hbc1`, `hbc2`, …) and makes it the
 active one. An `hbc_id` argument can be:
 
 - that id;
@@ -177,7 +177,8 @@ with a plain index/name:
 
 An ambiguous name (several matches) is an error; use an index.
 
-A failed call has `isError` set, with the reason as text.
+A failed call has `isError` set, with the reason as text. An argument that the tool does
+not have is an error, and the reason lists the ones it takes.
 
 Listings take `limit` and `offset` and report the `total`. A response over 200,000
 characters is refused, with a request to narrow it: one function of a real bundle can
@@ -193,8 +194,8 @@ ask before the others.
 
 | Tool | Parameters (defaults) | Description |
 |---|---|---|
-| `open_hbc` | `path, permissive=False` | Open an `.hbc` file (analysis + in-memory editing). Returns its `id`, path, name, version and header counts. Reopening the same file re-selects it and keeps its edits. `permissive=true` opens a file whose string table is malformed; every edit on it is refused. |
-| `list_open_files` | | List the open files with id, path and a short summary; also reports the active id. |
+| `open_hbc` | `path, permissive=False` | Open a Hermes bytecode file, whatever its extension (analysis + in-memory editing). Returns its `hbc_id`, path, name, version and header counts. Reopening the same file re-selects it and keeps its edits. `permissive=true` opens a file whose string table is malformed; every edit on it is refused. |
+| `list_open_files` | | List the open files with `hbc_id`, path and a short summary; also reports the active id. |
 | `close_hbc` | `hbc_id=None` | Close an open file (active by default). Unsaved in-memory edits are discarded. |
 | `hbc_info` | `hbc_id=None` | Summary: header, number of Metro/CJS modules, number of source files and the first 20, debug-info header. |
 | `section_map` | `hbc_id=None` | Every section with its absolute offset, size and alignment. |
@@ -203,7 +204,7 @@ ask before the others.
 | `get_function` | `func, hbc_id=None` | Full metadata of one function (index or name), exception handlers included. |
 | `function_ir` | `func, hbc_id=None, limit=500, offset=0` | Current body of a function as an editable IR list, ready to be modified and sent back to `assemble_function`, which needs all of its instructions. |
 | `list_strings` | `hbc_id=None, kind=None, filter=None, limit=100, offset=0` | String-table entries (value, kind, encoding), paginated. `kind` is `"string"` or `"identifier"`; `filter` is a case-insensitive substring of the value. |
-| `get_string_xrefs` | `string, hbc_id=None, limit=500, offset=0` | Every instruction that references a string (index or exact value), array and object literal elements included: `kind` is `Operand`, `ArrayElement`, `ObjectKey` or `ObjectValue`. |
+| `get_string_xrefs` | `string, hbc_id=None, limit=500, offset=0` | Every instruction that references a string (index or exact value): also where a property or global with that name is read or written (`GetById`, `PutById`). Array and object literal elements are included: `kind` is `Operand`, `ArrayElement`, `ObjectKey` or `ObjectValue`. |
 | `list_literal_sites` | `hbc_id=None, func=None, kind=None, filter=None, decode=True, limit=100, offset=0` | Array and object literal sites decoded from the SLP buffers. `kind` is `"array"` or `"object"`; `func` restricts to one function; `filter` is a case-insensitive substring of the elements. `index` is the `site` argument of the literal editing tools. |
 | `disassemble` | `func, hbc_id=None, limit=500, offset=0` | Disassembly of a function (index or name). Table switches carry their targets and, for strings, the labels. |
 | `decompile` | `func, nested=False, registers=False, limit=1500, offset=0, hbc_id=None` | JavaScript of one function, from the built-in [decompiler](decompiler.md). `nested=true` writes the inner functions in place and declares every variable, for code that can be run. `registers=true` writes one line per instruction, by register: read it before patching. `limit`/`offset` count lines. |
@@ -257,7 +258,7 @@ this list and pass it (or the equivalent tuples
 ### Typical workflow
 
 ```text
-open_hbc("/path/to/app.hbc")        -> id "hbc1"
+open_hbc("/path/to/app.hbc")        -> hbc_id "hbc1"
 list_functions(filter="isPremium")
 decompile(func="func:isPremium")
 patch_instruction(func=12, offset=0x1a, opcode="LoadConstTrue", operands=[0])
@@ -271,11 +272,11 @@ Complete views of an open file, refused when it is too large (use the tools inst
 
 | URI | Content |
 |---|---|
-| `hbc://{id}/info` | The payload of `hbc_info`. |
-| `hbc://{id}/functions` | The function table. |
-| `hbc://{id}/strings` | The string table with kinds. |
+| `hbc://{hbc_id}/info` | The payload of `hbc_info`. |
+| `hbc://{hbc_id}/functions` | The function table. |
+| `hbc://{hbc_id}/strings` | The string table with kinds. |
 
-`{id}` is the id returned by `open_hbc`, e.g. `hbc://hbc1/functions`.
+`{hbc_id}` is the one returned by `open_hbc`, e.g. `hbc://hbc1/functions`.
 
 ## Prompts
 
@@ -288,9 +289,9 @@ Only open files you trust, and use a disposable virtual machine or container for
 others. Names and strings of a file also reach the model: they may contain text
 written to influence it.
 
-Reads accept any existing `.hbc` file. Only `write_hbc` touches the disk:
+Reads accept any existing file that starts as Hermes bytecode does. Only `write_hbc` touches the disk:
 
-- it creates a new `.hbc` file, and refuses an existing path, open or not. A write
+- it creates a new `.hbc`, `.jsbundle` or `.bundle` file, and refuses an existing path, open or not. A write
   that fails leaves no partial file;
 - the file must be inside the write root, `--root` or `$HERMIT_MCP_ROOT`. Without one
   every write is refused.

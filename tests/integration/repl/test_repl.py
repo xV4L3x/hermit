@@ -95,6 +95,17 @@ def test_open_missing_file_raises():
         r._dispatch("open /nonexistent/path/x.hbc")
 
 
+def test_open_with_any_extension(tmp_path):
+    bundle, plain = tmp_path / "main.jsbundle", tmp_path / "plain.hbc"
+    bundle.write_bytes(corpus_path("hello.hbc").read_bytes())
+    plain.write_text("var a = 1;\n" * 100)
+    r = HermitREPL()
+    r._dispatch(f"open {bundle}")
+    assert r.project.hbc_path == str(bundle)
+    with pytest.raises(Exception, match="Not a valid HBC file"):
+        r._dispatch(f"open {plain}")
+
+
 def test_open_and_info():
     r = _repl()
     assert r.project is not None

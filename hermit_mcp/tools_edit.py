@@ -435,7 +435,7 @@ def register(server) -> None:
             disk = fh.read()
         changed = sum(1 for a, b in zip(image, disk) if a != b) + abs(len(image) - len(disk))
         return {
-            "id": session.id_of(hbc_id),
+            "hbc_id": session.id_of(hbc_id),
             "path": project.hbc_path,
             "is_patched": project.is_patched,
             "byte_identical": image == disk,
@@ -461,7 +461,7 @@ def register(server) -> None:
         """Drop every in-memory edit and reload the file from disk."""
         hbc_id_out = session.discard(hbc_id)
         project = session.get(hbc_id_out)
-        return {"id": hbc_id_out, "is_patched": project.is_patched, "discarded": True}
+        return {"hbc_id": hbc_id_out, "is_patched": project.is_patched, "discarded": True}
 
 
 def _to_asm(ir: list, version: int) -> list:

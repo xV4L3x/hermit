@@ -364,10 +364,10 @@ def test_write_hbc_never_overwrites(call, hello):
         path.write_bytes(HELLO.read_bytes())
     link.symlink_to(other)
     call("open_hbc", path=str(opened))
-    call("close_hbc", hbc_id=call("open_hbc", path=str(closed))["id"])
-    call("add_string", value="edited", hbc_id=hello["id"])
+    call("close_hbc", hbc_id=call("open_hbc", path=str(closed))["hbc_id"])
+    call("add_string", value="edited", hbc_id=hello["hbc_id"])
     for target in (opened, closed, other, link):
-        res = call("write_hbc", out_path=str(target), hbc_id=hello["id"])
+        res = call("write_hbc", out_path=str(target), hbc_id=hello["hbc_id"])
         assert res["error_type"] == "PermissionDenied", target
         assert target.read_bytes() == HELLO.read_bytes()
 
@@ -455,6 +455,7 @@ def test_write_hbc_refuses_bad_extension(call, hello):
     res = call("write_hbc", out_path=str(call.root / "out.txt"))
     assert "error" in res
     assert "extension" in res["error"]
+    assert "error" not in call("write_hbc", out_path=str(call.root / "main.jsbundle"))
 
 
 def test_discard_edits(call, hello):

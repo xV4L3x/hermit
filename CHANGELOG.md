@@ -27,6 +27,16 @@ The release workflow publishes the section of the version being released.
 - A regular expression with the character U+0001 in it was written with a line break
   instead, which is not valid code.
 
+### MCP server and REPL
+
+- Files open whatever their extension, such as `main.jsbundle` and `index.android.bundle`: what
+  counts is that they start as Hermes bytecode does. `write_hbc` also takes these two extensions.
+- A tool refuses an argument that it does not have, and lists the ones it takes. It was
+  ignored: `list_strings(contains=...)` gave every string, and `id=` instead of
+  `hbc_id=` worked on the active file, editing tools included.
+- `open_hbc` and the other tools return `hbc_id`, the name of the argument, instead of `id`. The
+  resources too.
+
 ### Patcher
 
 - An edit that needs more registers is refused in a function with a `Call`,

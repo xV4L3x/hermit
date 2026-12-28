@@ -8,11 +8,11 @@ from cli.project import HermitProject
 
 class OpenCommand:
     def cmd_open(self, args: list[str]) -> None:
-        """open [--permissive] <file.hbc>  - opens an HBC file (permissive: read-only, tolerates bad string entries)"""
+        """open [--permissive] <file>  - opens a Hermes bytecode file, whatever its extension (permissive: read-only, tolerates bad string entries)"""
         permissive = "--permissive" in args
         args = [a for a in args if a != "--permissive"]
         if len(args) != 1:
-            self.console.print("Usage: open [--permissive] <file.hbc>")
+            self.console.print("Usage: open [--permissive] <file>")
             return
         self._open_file(args[0], permissive)
 
@@ -21,9 +21,6 @@ class OpenCommand:
         if not os.path.exists(path):
             raise FileNotFoundError(f"File not found: {path}")
 
-        ext = os.path.splitext(path)[1].lower()
-        if ext != ".hbc":
-            raise ValueError(f"Unknown extension {ext!r} - expected .hbc")
         proj = HermitProject.from_hbc(path, permissive)
         try:
             proj.hbc.string_entries()   # strict: fail here, not at the first command

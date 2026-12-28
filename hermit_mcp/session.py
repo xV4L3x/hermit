@@ -151,7 +151,7 @@ class Session:
             for key, project in self._projects.items():
                 hdr = project.hbc.header()
                 out.append({
-                    "id": self._ids[key],
+                    "hbc_id": self._ids[key],
                     "path": key,
                     "name": os.path.splitext(os.path.basename(key))[0],
                     "active": key == self._active,

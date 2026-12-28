@@ -17,6 +17,7 @@ import pytest
 import hermit_mcp.session as session_mod
 from cli._version import __version__
 from hermit_mcp._sdk import ToolError
+from hermit_mcp._sdk import ToolError
 from hermit_mcp.server import build_server
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -95,15 +96,43 @@ def test_list_tools_includes_edit_tools(server):
     assert edit_names <= names, f"missing from list_tools: {edit_names - names}"
 
 
+def _call(server, name, **arguments):
+    """As a client does. The ``call`` fixture runs the Python function, without the SDK."""
+    try:
+        run(server.call_tool(name, arguments))
+    except ToolError as exc:
+        return str(exc)
+    return None
+
+
+def test_unknown_argument_is_refused_by_every_tool(opened):
+    server, hbc_id = opened
+    for tool in run(server.list_tools()):
+        schema = field(tool, "input_schema")
+        assert schema["additionalProperties"] is False, tool.name
+        error = _call(server, tool.name, **{name: "0" for name in schema.get("required", [])}, contains="x")
+        assert f"{tool.name} has no argument 'contains'. It takes: " in error, error
+        assert all(name in error for name in schema["properties"]), error
+
+
+def test_wrong_name_of_the_file_argument(opened):
+    """It must not fall back on the active file."""
+    server, hbc_id = opened
+    assert "It takes: hbc_id" in _call(server, "hbc_info", id="hbc9")
+    assert "It takes: func, " in _call(server, "decompile", index=0)
+    assert _call(server, "hbc_info", hbc_id=hbc_id) is None
+    assert _call(server, "decompile", func="0", registers=True) is None
+
+
 def test_list_resource_templates(server):
     templates = {field(t, "uri_template") for t in run(server.list_resource_templates())}
-    assert templates == {"hbc://{id}/info", "hbc://{id}/functions", "hbc://{id}/strings"}
+    assert templates == {"hbc://{hbc_id}/info", "hbc://{hbc_id}/functions", "hbc://{hbc_id}/strings"}
 
 
 def test_read_info_resource(opened):
     server, hbc_id = opened
     info = _read_json(server, f"hbc://{hbc_id}/info")
-    assert info["id"] == hbc_id
+    assert info["hbc_id"] == hbc_id
     assert info["version"] == 96
     assert info["header"]["function_count"] == 2
     assert info["header"]["string_count"] == 8
@@ -114,7 +143,7 @@ def test_read_info_resource(opened):
 def test_read_functions_resource(opened):
     server, hbc_id = opened
     data = _read_json(server, f"hbc://{hbc_id}/functions")
-    assert data["id"] == hbc_id
+    assert data["hbc_id"] == hbc_id
     assert data["total"] == 2
     names = {f["name"] for f in data["functions"]}
     assert "global" in names
@@ -236,13 +265,13 @@ def test_stdio_transport_end_to_end(tmp_path):
 
                 templates = {field(t, "uri_template") for t in field(
                     await client.list_resource_templates(), "resource_templates")}
-                assert "hbc://{id}/info" in templates
+                assert "hbc://{hbc_id}/info" in templates
 
                 prompts = {p.name for p in (await client.list_prompts()).prompts}
                 assert "analyze_function" in prompts
 
                 call = await client.call_tool("open_hbc", {"path": str(HELLO)})
-                hbc_id = field(call, "structured_content")["id"]
+                hbc_id = field(call, "structured_content")["hbc_id"]
 
                 info = await client.read_resource(f"hbc://{hbc_id}/info")
                 assert json.loads(info.contents[0].text)["version"] == 96
@@ -339,7 +368,7 @@ def test_http_clients_must_name_their_file(server):
     """Clients share the session: no implicit file, which another may have opened."""
     session_mod.get_session().shared = True
     tools = server._tool_manager._tools
-    hbc_id = tools["open_hbc"].fn(path=str(HELLO))["id"]
+    hbc_id = tools["open_hbc"].fn(path=str(HELLO))["hbc_id"]
     for name, kwargs in (("add_string", {"value": "x"}), ("close_hbc", {})):
         with pytest.raises(ToolError, match="hbc_id is required"):
             tools[name].fn(**kwargs)

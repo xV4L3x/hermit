@@ -1,6 +1,6 @@
 """Path checks for reading HBC files and writing patched copies.
 
-Reads accept existing ``.hbc`` files anywhere. Writes must stay within the
+Reads accept existing Hermes bytecode files anywhere, whatever their name. Writes must stay within the
 configured root and never replace an existing file; without a root they are refused.
 """
 
@@ -9,6 +9,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Optional
+
+
+MAGIC = bytes.fromhex("c61fbc03c103191f")  # how a Hermes bytecode file starts
+WRITABLE = (".hbc", ".jsbundle", ".bundle")
 
 
 class PermissionDenied(Exception):
@@ -34,18 +38,21 @@ class Permissions:
         self._root = _resolve(root) if root else None
 
     def check_read(self, path: str | os.PathLike[str]) -> Path:
-        """Resolved path of an existing ``.hbc`` file."""
+        """Resolved path of an existing Hermes bytecode file. Checked before reading the
+        rest of it: apps call theirs main.jsbundle or index.android.bundle."""
         p = _resolve(path)
         if not p.exists():
             raise FileNotFoundError(f"file not found: {p}")
         if not p.is_file():
             raise ValueError(f"not a regular file: {p}")
-        if p.suffix.lower() != ".hbc":
-            raise ValueError(f"unknown extension {p.suffix!r} - expected .hbc")
+        with open(p, "rb") as fh:
+            if fh.read(len(MAGIC)) != MAGIC:
+                raise ValueError(f"not Hermes bytecode: {p} does not start with {MAGIC.hex(' ')}. "
+                                 "A bundle that is plain JavaScript can be read as text")
         return p
 
     def check_write(self, out_path: str | os.PathLike[str]) -> Path:
-        """Resolved output path: a ``.hbc`` file under the root."""
+        """Resolved output path: a new bytecode file under the root."""
         if self._root is None:
             raise PermissionDenied(
                 "no write root is configured: start the server with --root or HERMIT_MCP_ROOT")
@@ -55,8 +62,8 @@ class Permissions:
                 f"write path {out} is outside the authorised root {self._root} "
                 f"(set HERMIT_MCP_ROOT or --root to allow it)"
             )
-        if out.suffix.lower() != ".hbc":
-            raise ValueError(f"output extension {out.suffix!r} - expected .hbc")
+        if out.suffix.lower() not in WRITABLE:
+            raise ValueError(f"output extension {out.suffix!r} - expected one of {', '.join(WRITABLE)}")
         return out
 
     def write_new(self, out_path: str | os.PathLike[str], data: bytes) -> Path:
